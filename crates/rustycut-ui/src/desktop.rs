@@ -1,0 +1,169 @@
+//! Talks to the desktop app. In the browser and on phones there are no local projects, so nothing
+//! here is used.
+
+use crate::api::Installed;
+use rustycut::{Command, Project, ProjectKind};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+
+fn tauri_core() -> Option<JsValue> {
+    let get = |object: &JsValue, key: &str| {
+        js_sys::Reflect::get(object, &key.into())
+            .ok()
+            .filter(|v| !v.is_undefined() && !v.is_null())
+    };
+    get(&get(&web_sys::window()?.into(), "__TAURI__")?, "core")
+}
+
+/// Whether this is an app rather than a website. Apps have to be told where the server is.
+pub fn is_app() -> bool {
+    tauri_core().is_some()
+}
+
+fn method(name: &str) -> Option<(JsValue, js_sys::Function)> {
+    let core = tauri_core()?;
+    let function = js_sys::Reflect::get(&core, &name.into()).ok()?;
+    Some((core, function.dyn_into().ok()?))
+}
+
+async fn invoke<T: DeserializeOwned>(command: &str, args: Value) -> Result<T, String> {
+    let (core, function) = method("invoke").ok_or("this needs the desktop app")?;
+    let args = args
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(|e| e.to_string())?;
+    let text = |e: JsValue| e.as_string().unwrap_or_else(|| format!("{e:?}"));
+    let promise: js_sys::Promise = function
+        .call2(&core, &command.into(), &args)
+        .map_err(text)?
+        .dyn_into()
+        .map_err(text)?;
+    let value = JsFuture::from(promise).await.map_err(text)?;
+    serde_wasm_bindgen::from_value(value).map_err(|e| e.to_string())
+}
+
+/// Address under which the app can show a file from the disk.
+pub fn file_url(path: &str) -> String {
+    method("convertFileSrc")
+        .and_then(|(core, f)| f.call1(&core, &path.into()).ok()?.as_string())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RecentProject {
+    pub path: String,
+    pub name: String,
+    pub kind: ProjectKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmSettings {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct LocalMedia {
+    pub thumbnail: Option<String>,
+    pub playable: String,
+    /// Whether `playable` is the small preview copy rather than the original.
+    pub ready: bool,
+}
+
+/// Whether projects can be stored on this device.
+pub async fn has_local_projects() -> bool {
+    is_app()
+        && invoke("has_local_projects", json!({}))
+            .await
+            .unwrap_or(false)
+}
+
+pub async fn recent_projects() -> Result<Vec<RecentProject>, String> {
+    invoke("recent_projects", json!({})).await
+}
+
+pub async fn pick_folder() -> Result<Option<String>, String> {
+    invoke("pick_folder", json!({})).await
+}
+
+/// Creates a folder for the project inside `parent` and returns its path.
+pub async fn create_project(parent: &str, name: &str, kind: ProjectKind) -> Result<String, String> {
+    invoke(
+        "create_project",
+        json!({"parent": parent, "name": name, "kind": kind}),
+    )
+    .await
+}
+
+pub async fn open_project(path: &str) -> Result<Project, String> {
+    invoke("open_project", json!({ "path": path })).await
+}
+
+pub async fn apply(command: &Command) -> Result<(), String> {
+    invoke("apply", json!({ "command": command })).await
+}
+
+/// The project, if another program changed it or files were added to the folder.
+pub async fn changes() -> Result<Option<Project>, String> {
+    invoke("changes", json!({})).await
+}
+
+/// Lets the user choose files and copies them into the project folder.
+pub async fn import_media() -> Result<(), String> {
+    invoke("import_media", json!({})).await
+}
+
+/// The first call returns the original file and starts making the preview copy.
+pub async fn media(asset_id: &str) -> Result<LocalMedia, String> {
+    invoke("media", json!({ "assetId": asset_id })).await
+}
+
+/// Runs the assistant, a smart edit or reels, and returns the result.
+pub async fn run<T: DeserializeOwned>(kind: &str, options: &Value) -> Result<T, String> {
+    invoke("run", json!({"kind": kind, "options": options})).await
+}
+
+/// Asks where to save and renders. Returns the file, or nothing if the user cancelled.
+pub async fn export(
+    sequence_id: &str,
+    quality: &str,
+    encoder: &str,
+) -> Result<Option<String>, String> {
+    invoke(
+        "export",
+        json!({"sequenceId": sequence_id, "options": {"quality": quality, "encoder": encoder}}),
+    )
+    .await
+}
+
+pub async fn progress() -> Result<f64, String> {
+    invoke("progress", json!({})).await
+}
+
+pub async fn cancel_export() -> Result<(), String> {
+    invoke("cancel_export", json!({})).await
+}
+
+pub async fn installed() -> Result<Installed, String> {
+    invoke("installed", json!({})).await
+}
+
+pub async fn download_speech_model() -> Result<(), String> {
+    invoke("download_speech_model", json!({})).await
+}
+
+pub async fn llm_settings() -> Result<LlmSettings, String> {
+    invoke("llm_settings", json!({})).await
+}
+
+pub async fn save_llm_settings(settings: &LlmSettings) -> Result<(), String> {
+    invoke("save_llm_settings", json!({ "settings": settings })).await
+}
+
+/// Copies the open project to a server and returns its id there.
+pub async fn publish(server: &str, token: &str) -> Result<String, String> {
+    invoke("publish", json!({"server": server, "token": token})).await
+}

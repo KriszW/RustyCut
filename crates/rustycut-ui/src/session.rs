@@ -1,0 +1,743 @@
+//! The open project. Screens read signals and submit commands; whether the project is a folder on
+//! this computer or shared through a server only matters in here.
+
+use crate::api::{Account, Installed, Job, ProjectAccess};
+use crate::desktop;
+use crate::ui::Toasts;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use futures::future::{Either, select};
+use futures::{SinkExt, StreamExt};
+use gloo_net::websocket::{Message, WebSocketError, futures::WebSocket};
+use gloo_timers::future::TimeoutFuture;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use rustycut::replica::{ClientMessage, Member, Outgoing, Presence, ServerMessage};
+use rustycut::{
+    Asset, AssetKind, Clip, Command, Ms, Project, ProjectKind, Replica, Sequence, Track,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The server closes a connection with this code if trying again is pointless.
+const NOT_ALLOWED: u16 = 4403;
+
+#[derive(Clone, PartialEq)]
+pub enum Source {
+    Local(String),
+    Cloud { id: String, account: Account },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Connection {
+    Opening,
+    Live,
+    /// Edits are kept and sent when the server can be reached again.
+    Reconnecting,
+    Failed(String),
+}
+
+/// Where to load an asset from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaLinks {
+    pub thumbnail: Option<String>,
+    pub playable: String,
+    pub ready: bool,
+}
+
+enum Send {
+    Edit(Outgoing),
+    Presence(Presence),
+}
+
+#[derive(Clone, Copy)]
+pub struct Session {
+    pub source: StoredValue<Source>,
+    replica: RwSignal<Option<Replica>>,
+    /// An edit that is still being dragged. It is shown but not stored.
+    draft: RwSignal<Option<Command>>,
+    /// The project including the draft.
+    pub project: Memo<Arc<Project>>,
+    pub sequence_id: RwSignal<String>,
+    pub sequence: Memo<Arc<Sequence>>,
+    pub selected: RwSignal<String>,
+    pub clip: Memo<Option<Clip>>,
+    pub playhead: RwSignal<Ms>,
+    pub playing: RwSignal<bool>,
+    pub connection: RwSignal<Connection>,
+    pub can_edit: RwSignal<bool>,
+    pub members: RwSignal<Vec<Member>>,
+    pub pointer: RwSignal<Option<(f64, f64)>>,
+    pub media: RwSignal<HashMap<String, MediaLinks>>,
+    pub installed: RwSignal<Installed>,
+    sender: StoredValue<Option<UnboundedSender<Send>>>,
+    toasts: Toasts,
+}
+
+impl Session {
+    pub fn open(source: Source) -> Session {
+        let replica = RwSignal::new(None::<Replica>);
+        let draft = RwSignal::new(None::<Command>);
+        let project = Memo::new(move |_| {
+            let mut project = replica.with(|r| match r {
+                Some(r) => r.project().clone(),
+                None => Project::new("", ProjectKind::Vertical),
+            });
+            if let Some(command) = draft.get() {
+                let _ = project.apply(&command);
+            }
+            Arc::new(project)
+        });
+        let sequence_id = RwSignal::new(String::new());
+        let sequence = Memo::new(move |_| {
+            let project = project.get();
+            let found = sequence_id.with(|id| project.sequence(id).cloned());
+            Arc::new(found.unwrap_or_else(|| project.sequences[0].clone()))
+        });
+        let selected = RwSignal::new(String::new());
+        let clip = Memo::new(move |_| {
+            let sequence = sequence.get();
+            selected.with(|id| {
+                let mut clips = sequence.tracks.iter().flat_map(|t| &t.clips);
+                clips.find(|c| c.id == *id).cloned()
+            })
+        });
+        let (sender, receiver) = unbounded();
+        let session = Session {
+            source: StoredValue::new(source.clone()),
+            replica,
+            draft,
+            project,
+            sequence_id,
+            sequence,
+            selected,
+            clip,
+            playhead: RwSignal::new(0),
+            playing: RwSignal::new(false),
+            connection: RwSignal::new(Connection::Opening),
+            can_edit: RwSignal::new(true),
+            members: RwSignal::new(Vec::new()),
+            pointer: RwSignal::new(None),
+            media: RwSignal::new(HashMap::new()),
+            installed: RwSignal::new(Installed::default()),
+            sender: StoredValue::new(Some(sender)),
+            toasts: expect_context(),
+        };
+        // Without a sender the loops below end.
+        on_cleanup(move || session.sender.set_value(None));
+        match source {
+            Source::Local(path) => spawn_local(session.run_local(path, receiver)),
+            Source::Cloud { id, account } => {
+                spawn_local(session.run_cloud(id, account, receiver));
+                spawn_local(session.report_presence());
+            }
+        }
+        spawn_local(session.keep_media_ready());
+        session.refresh_installed();
+        session
+    }
+
+    /// False once the editor was closed. Signals must not be used after that.
+    fn is_open(self) -> bool {
+        self.sender.try_with_value(Option::is_some) == Some(true)
+    }
+
+    fn send(self, message: Send) {
+        self.sender.with_value(|s| {
+            if let Some(sender) = s {
+                let _ = sender.unbounded_send(message);
+            }
+        });
+    }
+
+    pub fn account(self) -> Option<(String, Account)> {
+        self.source.with_value(|s| match s {
+            Source::Cloud { id, account } => Some((id.clone(), account.clone())),
+            Source::Local(_) => None,
+        })
+    }
+
+    /// Shows an edit without storing it, for example while dragging.
+    pub fn preview(self, command: Command) {
+        if self.can_edit.get_untracked() {
+            self.draft.set(Some(command));
+        }
+    }
+
+    pub fn cancel_preview(self) {
+        self.draft.set(None);
+    }
+
+    /// Makes an edit. It appears at once and is sent to everybody else.
+    pub fn apply(self, command: Command) -> bool {
+        self.change(|replica| replica.submit(command).map(Some))
+    }
+
+    pub fn undo(self) {
+        self.change(Replica::undo);
+    }
+
+    pub fn redo(self) {
+        self.change(Replica::redo);
+    }
+
+    pub fn can_undo(self) -> bool {
+        self.replica
+            .with(|r| r.as_ref().is_some_and(Replica::can_undo))
+    }
+
+    pub fn can_redo(self) -> bool {
+        self.replica
+            .with(|r| r.as_ref().is_some_and(Replica::can_redo))
+    }
+
+    fn change(
+        self,
+        edit: impl FnOnce(&mut Replica) -> Result<Option<Outgoing>, rustycut::EditError>,
+    ) -> bool {
+        self.draft.set(None);
+        if !self.can_edit.get_untracked() {
+            self.toasts.error("You can only view this project");
+            return false;
+        }
+        let result = self
+            .replica
+            .try_update(|r| r.as_mut().map(edit))
+            .flatten()
+            .unwrap_or(Ok(None));
+        match result {
+            Ok(Some(out)) => {
+                self.send(Send::Edit(out));
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                self.toasts.error(e.to_string());
+                false
+            }
+        }
+    }
+
+    fn load(self, project: Project, revision: u64) {
+        self.replica.update(|r| match r {
+            Some(replica) => replica.reset(project, revision),
+            None => *r = Some(Replica::new(project, revision)),
+        });
+        self.connection.set(Connection::Live);
+    }
+
+    fn rejected(self, request_id: &str, error: &str) {
+        self.replica.update(|r| {
+            if let Some(r) = r {
+                r.on_rejected(request_id);
+            }
+        });
+        self.toasts.error(error);
+    }
+
+    async fn run_local(self, path: String, mut edits: UnboundedReceiver<Send>) {
+        let mut revision = 0;
+        match desktop::open_project(&path).await {
+            Ok(project) if self.is_open() => self.load(project, revision),
+            Ok(_) => return,
+            Err(e) => {
+                if self.is_open() {
+                    self.connection.set(Connection::Failed(e));
+                }
+                return;
+            }
+        }
+        loop {
+            let next = select(edits.next(), TimeoutFuture::new(1500)).await;
+            match next {
+                Either::Left((None, _)) => return,
+                Either::Left((Some(Send::Presence(_)), _)) => {}
+                Either::Left((Some(Send::Edit(out)), _)) => {
+                    let result = desktop::apply(&out.command).await;
+                    if !self.is_open() {
+                        return;
+                    }
+                    match result {
+                        Ok(()) => {
+                            revision += 1;
+                            self.replica.update(|r| {
+                                if let Some(r) = r {
+                                    let id = Some(out.request_id.as_str());
+                                    let _ = r.on_applied(revision, id, &out.command);
+                                }
+                            });
+                        }
+                        Err(e) => self.rejected(&out.request_id, &e),
+                    }
+                }
+                Either::Right(_) => {
+                    let changed = desktop::changes().await;
+                    if !self.is_open() {
+                        return;
+                    }
+                    if let Ok(Some(project)) = changed {
+                        revision += 1;
+                        self.load(project, revision);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_cloud(self, id: String, account: Account, mut edits: UnboundedReceiver<Send>) {
+        let mut delay = 500;
+        loop {
+            let was_live = self.connect(&id, &account, &mut edits).await;
+            if !self.is_open() || matches!(self.connection.get_untracked(), Connection::Failed(_)) {
+                return;
+            }
+            delay = if was_live {
+                500
+            } else {
+                (delay * 2).min(10_000)
+            };
+            self.connection.set(Connection::Reconnecting);
+            self.members.set(Vec::new());
+            TimeoutFuture::new(delay).await;
+            if !self.is_open() {
+                return;
+            }
+        }
+    }
+
+    /// Stays connected until something fails. Returns whether the connection worked at all.
+    async fn connect(
+        self,
+        id: &str,
+        account: &Account,
+        edits: &mut UnboundedReceiver<Send>,
+    ) -> bool {
+        let Ok(socket) = WebSocket::open(&account.socket_url(id)) else {
+            return false;
+        };
+        let (mut write, mut read) = socket.split();
+        let text = |m: &ClientMessage| Message::Text(json!(m).to_string());
+        let auth = ClientMessage::Auth {
+            token: account.token.clone(),
+        };
+        if write.send(text(&auth)).await.is_err() {
+            return false;
+        }
+        let mut live = false;
+        loop {
+            let message = match select(read.next(), edits.next()).await {
+                Either::Left((Some(Ok(Message::Text(message))), _)) => message,
+                Either::Left((Some(Err(WebSocketError::ConnectionClose(e))), _))
+                    if e.code == NOT_ALLOWED =>
+                {
+                    if self.is_open() {
+                        let text = "You no longer have access to this project.";
+                        self.connection.set(Connection::Failed(text.into()));
+                    }
+                    return live;
+                }
+                Either::Left((Some(Ok(Message::Bytes(_))), _)) => continue,
+                Either::Left(_) => return live,
+                Either::Right((None, _)) => return live,
+                // Edits made while offline are still pending and are sent after the welcome.
+                Either::Right((Some(_), _)) if !live => continue,
+                Either::Right((Some(out), _)) => {
+                    let message = match out {
+                        Send::Edit(out) => ClientMessage::Apply {
+                            request_id: out.request_id,
+                            command: Box::new(out.command),
+                        },
+                        Send::Presence(presence) => ClientMessage::Presence { presence },
+                    };
+                    if write.send(text(&message)).await.is_err() {
+                        return live;
+                    }
+                    continue;
+                }
+            };
+            if !self.is_open() {
+                return live;
+            }
+            let Ok(message) = serde_json::from_str::<ServerMessage>(&message) else {
+                self.toasts
+                    .error("The server sent something unexpected. Is it up to date?");
+                continue;
+            };
+            let mut answers = Vec::new();
+            match message {
+                ServerMessage::Welcome {
+                    revision,
+                    project,
+                    can_edit,
+                    members,
+                    ..
+                } => {
+                    self.load(project, revision);
+                    self.can_edit.set(can_edit);
+                    self.members.set(members);
+                    live = true;
+                    self.replica.with_untracked(|r| {
+                        for p in r.iter().flat_map(Replica::pending) {
+                            answers.push(ClientMessage::Apply {
+                                request_id: p.request_id.clone(),
+                                command: Box::new(p.command.clone()),
+                            });
+                        }
+                    });
+                }
+                ServerMessage::Applied {
+                    revision,
+                    request_id,
+                    command,
+                    ..
+                } => {
+                    let missed = self
+                        .replica
+                        .try_update(|r| {
+                            r.as_mut().is_some_and(|r| {
+                                r.on_applied(revision, request_id.as_deref(), &command)
+                                    .is_err()
+                            })
+                        })
+                        .unwrap_or(false);
+                    if missed {
+                        answers.push(ClientMessage::Resync);
+                    }
+                }
+                ServerMessage::Duplicate { request_id } => self.replica.update(|r| {
+                    if let Some(r) = r {
+                        r.on_duplicate(&request_id);
+                    }
+                }),
+                ServerMessage::Rejected { request_id, error } => self.rejected(&request_id, &error),
+                ServerMessage::Joined { member } => {
+                    self.toasts.info(format!("{} joined", member.name));
+                    self.members.update(|m| m.push(member));
+                }
+                ServerMessage::Left { member_id } => {
+                    self.members.update(|m| m.retain(|x| x.id != member_id));
+                }
+                ServerMessage::Presence {
+                    member_id,
+                    presence,
+                } => self.members.update(|m| {
+                    if let Some(member) = m.iter_mut().find(|x| x.id == member_id) {
+                        member.presence = presence;
+                    }
+                }),
+            }
+            for answer in &answers {
+                if write.send(text(answer)).await.is_err() {
+                    return live;
+                }
+            }
+        }
+    }
+
+    async fn report_presence(self) {
+        let mut last = Presence::default();
+        loop {
+            TimeoutFuture::new(100).await;
+            if !self.is_open() {
+                return;
+            }
+            let now = Presence {
+                sequence_id: self.sequence.get_untracked().id.clone(),
+                playhead_ms: self.playhead.get_untracked(),
+                clip_id: self.selected.get_untracked(),
+                pointer: self.pointer.get_untracked(),
+            };
+            if now != last && self.connection.get_untracked() == Connection::Live {
+                self.send(Send::Presence(now.clone()));
+                last = now;
+            }
+        }
+    }
+
+    /// Looks up where media can be loaded from, until the preview copies are finished.
+    async fn keep_media_ready(self) {
+        // Links from the server expire after twelve hours.
+        const RENEW_AFTER: u32 = 6 * 60 * 60 / 2;
+        let mut age = RENEW_AFTER;
+        loop {
+            if !self.is_open() {
+                return;
+            }
+            if self.connection.get_untracked() == Connection::Opening {
+                TimeoutFuture::new(100).await;
+                continue;
+            }
+            let project = self.project.get_untracked();
+            let known = self.media.get_untracked();
+            let unfinished: Vec<Asset> = project
+                .assets
+                .iter()
+                .filter(|a| !a.missing && !known.get(&a.id).is_some_and(|m| m.ready))
+                .cloned()
+                .collect();
+            if let Some((id, account)) = self.account() {
+                if !unfinished.is_empty() || age >= RENEW_AFTER {
+                    let access = account
+                        .get::<ProjectAccess>(&format!("/projects/{id}"))
+                        .await;
+                    if !self.is_open() {
+                        return;
+                    }
+                    if let Ok(access) = access {
+                        let renew = age >= RENEW_AFTER;
+                        self.store_links(&id, &account, &project, &access, renew);
+                        age = 0;
+                    }
+                }
+            } else {
+                for asset in unfinished {
+                    let Ok(m) = desktop::media(&asset.id).await else {
+                        continue;
+                    };
+                    if !self.is_open() {
+                        return;
+                    }
+                    let links = MediaLinks {
+                        thumbnail: m.thumbnail.map(|p| desktop::file_url(&p)),
+                        playable: desktop::file_url(&m.playable),
+                        ready: m.ready,
+                    };
+                    if self
+                        .media
+                        .with_untracked(|all| all.get(&asset.id) != Some(&links))
+                    {
+                        self.media.update(|all| {
+                            all.insert(asset.id.clone(), links);
+                        });
+                    }
+                }
+            }
+            TimeoutFuture::new(2000).await;
+            age += 1;
+        }
+    }
+
+    fn store_links(
+        self,
+        id: &str,
+        account: &Account,
+        project: &Project,
+        access: &ProjectAccess,
+        renew: bool,
+    ) {
+        let mut all = self.media.get_untracked();
+        for status in &access.media {
+            let ready = status.status != "preparing";
+            if !renew && all.get(&status.asset_id).is_some_and(|m| m.ready == ready) {
+                continue;
+            }
+            // An upload can finish before its edit arrives. The next round picks it up.
+            let Some(kind) = project.asset(&status.asset_id).map(|a| a.kind) else {
+                continue;
+            };
+            let link = |variant: &str| {
+                let path = format!("/projects/{id}/media/{}/{variant}", status.asset_id);
+                format!("{}?{}", account.url(&path), access.media_query)
+            };
+            let done = status.status == "ready";
+            all.insert(
+                status.asset_id.clone(),
+                MediaLinks {
+                    thumbnail: (done && kind != AssetKind::Audio).then(|| link("thumbnail")),
+                    playable: link(if done && kind != AssetKind::Image {
+                        "proxy"
+                    } else {
+                        "original"
+                    }),
+                    ready,
+                },
+            );
+        }
+        if self.media.with_untracked(|old| *old != all) {
+            self.media.set(all);
+        }
+    }
+
+    pub fn refresh_installed(self) {
+        spawn_local(async move {
+            let result = match self.account() {
+                Some((_, account)) => account.installed().await,
+                None => desktop::installed().await,
+            };
+            if let (Ok(installed), true) = (result, self.is_open()) {
+                self.installed.set(installed);
+            }
+        });
+    }
+
+    /// Runs the assistant, a smart edit or reels. New sequences are part of the project when this
+    /// returns. The edits of the assistant still have to be applied.
+    pub async fn run_job(
+        self,
+        kind: &str,
+        options: Value,
+        progress: RwSignal<Option<u32>>,
+    ) -> Result<Value, String> {
+        progress.set(Some(0));
+        let result = match self.account() {
+            Some((id, account)) => {
+                self.run_on_server(&id, &account, kind, options, progress)
+                    .await
+            }
+            None => desktop::run::<Value>(kind, &options).await,
+        };
+        if !self.is_open() {
+            return Err("the project was closed".into());
+        }
+        progress.set(None);
+        let result = result?;
+        if self.account().is_some() || kind == "assistant" {
+            return Ok(result);
+        }
+        let command: Command =
+            serde_json::from_value(result["command"].clone()).map_err(|e| e.to_string())?;
+        let ids = added_sequences(&command);
+        if self.apply(command) {
+            Ok(json!({ "sequence_ids": ids }))
+        } else {
+            Err("the project changed in the meantime; try again".into())
+        }
+    }
+
+    async fn run_on_server(
+        self,
+        id: &str,
+        account: &Account,
+        kind: &str,
+        options: Value,
+        progress: RwSignal<Option<u32>>,
+    ) -> Result<Value, String> {
+        let job = self.start_job(id, account, kind, options).await?;
+        let job = self.wait_for_job(id, account, job, progress).await?;
+        Ok(job.result.unwrap_or_default())
+    }
+
+    pub async fn start_job(
+        self,
+        id: &str,
+        account: &Account,
+        kind: &str,
+        options: Value,
+    ) -> Result<Job, String> {
+        let body = json!({"kind": kind, "options": options});
+        account.post(&format!("/projects/{id}/jobs"), body).await
+    }
+
+    pub async fn wait_for_job(
+        self,
+        id: &str,
+        account: &Account,
+        mut job: Job,
+        progress: RwSignal<Option<u32>>,
+    ) -> Result<Job, String> {
+        let mut failures = 0;
+        loop {
+            match job.status.as_str() {
+                "done" => return Ok(job),
+                "queued" | "running" => progress.set(Some(job.progress)),
+                "cancelled" => return Err("cancelled".into()),
+                _ => return Err(job.error.unwrap_or_else(|| "this did not work".into())),
+            }
+            TimeoutFuture::new(600).await;
+            if !self.is_open() {
+                return Err("the project was closed".into());
+            }
+            match account
+                .get(&format!("/projects/{id}/jobs/{}", job.id))
+                .await
+            {
+                Ok(next) => {
+                    job = next;
+                    failures = 0;
+                }
+                Err(e) if failures > 10 => return Err(e),
+                Err(_) => failures += 1,
+            }
+        }
+    }
+
+    pub fn select_sequence(self, id: &str) {
+        self.playing.set(false);
+        self.playhead.set(0);
+        self.selected.set(String::new());
+        self.sequence_id.set(id.to_string());
+    }
+
+    pub fn seek(self, ms: Ms) {
+        let end = self.sequence.with_untracked(|s| s.duration_ms());
+        self.playhead.set(ms.clamp(0, end));
+    }
+
+    /// Adds a clip near the playhead, on the first track where it fits without moving anything.
+    /// If there is none, a new track is added on top.
+    pub fn add_clip(self, mut clip: Clip, audio: bool, overlay: bool) {
+        use rustycut::TrackKind::{Audio, Visual};
+        let sequence = self.sequence.get_untracked();
+        let kind = if audio { Audio } else { Visual };
+        let at = self.playhead.get_untracked();
+        let fits = |t: &&Track| {
+            t.kind == kind && !t.locked && t.free_start(at, clip.duration_ms, None) == at
+        };
+        let mut candidates = sequence.tracks.iter().filter(fits);
+        let track = if overlay {
+            // Overlays belong above whatever is already there.
+            let covered = sequence.tracks.iter().rposition(|t| {
+                t.kind == kind
+                    && t.clips
+                        .iter()
+                        .any(|c| c.start_ms < at + clip.duration_ms && c.end_ms() > at)
+            });
+            let above = covered.map_or(1, |i| i + 1);
+            sequence.tracks.iter().skip(above).find(fits)
+        } else {
+            candidates.next()
+        };
+        clip.start_ms = at;
+        let clip_id = clip.id.clone();
+        let command = match track {
+            Some(track) => Command::AddClip {
+                track_id: track.id.clone(),
+                clip,
+            },
+            None if !audio && !overlay => {
+                let Some(track) = sequence.tracks.iter().find(|t| t.kind == kind && !t.locked)
+                else {
+                    self.toasts.error("All video tracks are locked");
+                    return;
+                };
+                clip.start_ms = track.free_start(at, clip.duration_ms, None);
+                Command::AddClip {
+                    track_id: track.id.clone(),
+                    clip,
+                }
+            }
+            None => {
+                let count = sequence.tracks.iter().filter(|t| t.kind == kind).count();
+                let name = if audio { "Audio" } else { "Overlay" };
+                let mut track = Track::new(format!("{name} {}", count + 1), kind);
+                track.clips.push(clip);
+                Command::AddTrack {
+                    sequence_id: sequence.id.clone(),
+                    track,
+                    index: None,
+                }
+            }
+        };
+        if self.apply(command) {
+            self.selected.set(clip_id);
+        }
+    }
+}
+
+fn added_sequences(command: &Command) -> Vec<String> {
+    match command {
+        Command::Batch { commands, .. } => commands.iter().flat_map(added_sequences).collect(),
+        Command::AddSequence { sequence } => vec![sequence.id.clone()],
+        _ => Vec::new(),
+    }
+}
