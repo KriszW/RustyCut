@@ -1,0 +1,126 @@
+"""Runs the headless Rust editing library."""
+
+import asyncio
+import json
+import os
+from collections.abc import Callable
+from typing import Any
+
+from .config import Settings
+
+_LINE_LIMIT = 256 * 1024 * 1024
+"""Projects are sent as a single line of JSON."""
+
+
+class EngineError(Exception):
+    """The engine refused a request. The message is meant for users."""
+
+
+class EngineCrashed(Exception):
+    pass
+
+
+class Engine:
+    """One project held in memory by its own process."""
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        self._process = process
+
+    @classmethod
+    async def start(cls, settings: Settings) -> "Engine":
+        return cls(
+            await asyncio.create_subprocess_exec(
+                settings.cli,
+                "engine",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                limit=_LINE_LIMIT,
+            )
+        )
+
+    async def request(self, method: str, **arguments: Any) -> Any:
+        """Only one request may be in progress at a time. Actors guarantee that."""
+        assert self._process.stdin and self._process.stdout  # noqa: S101
+        line = json.dumps({"method": method, **arguments}) + "\n"
+        try:
+            self._process.stdin.write(line.encode())
+            await self._process.stdin.drain()
+            answer = await self._process.stdout.readline()
+        except (BrokenPipeError, ConnectionResetError) as e:
+            raise EngineCrashed from e
+        if not answer:
+            raise EngineCrashed
+        message = json.loads(answer)
+        if "error" in message:
+            raise EngineError(message["error"])
+        return message["ok"]
+
+    async def close(self) -> None:
+        if self._process.stdin:
+            self._process.stdin.close()
+        try:
+            await asyncio.wait_for(self._process.wait(), 5)
+        except TimeoutError:
+            self._process.kill()
+            await self._process.wait()
+
+
+async def run_cli(
+    settings: Settings,
+    *arguments: str,
+    stdin: str | None = None,
+    progress: Callable[[int], None] | None = None,
+) -> Any:
+    """Runs one command and returns the JSON it prints. Cancelling the task stops the program."""
+    process = await asyncio.create_subprocess_exec(
+        settings.cli,
+        *arguments,
+        stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=_LINE_LIMIT,
+        env={**os.environ, "RUSTYCUT_WHISPER_MODEL": str(settings.speech_model)},
+        # A separate group, so that FFmpeg can be stopped together with the program.
+        start_new_session=os.name == "posix",
+    )
+    assert process.stdout and process.stderr  # noqa: S101
+    error = ""
+
+    async def read_messages() -> None:
+        nonlocal error
+        async for line in process.stderr:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                message = {"error": line.decode(errors="replace").strip()}
+            if progress and "progress" in message:
+                progress(message["progress"])
+            error = message.get("error", error)
+
+    async def write_input() -> None:
+        if stdin is not None and process.stdin:
+            process.stdin.write(stdin.encode())
+            await process.stdin.drain()
+            process.stdin.close()
+
+    try:
+        output, *_ = await asyncio.gather(process.stdout.read(), read_messages(), write_input())
+        code = await process.wait()
+    except asyncio.CancelledError:
+        _kill(process)
+        await process.wait()
+        raise
+    if code != 0:
+        raise EngineError(error or f"the editing engine stopped with code {code}")
+    return json.loads(output) if output.strip() else None
+
+
+def _kill(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is not None:
+        return
+    if os.name == "posix":
+        import signal
+
+        os.killpg(process.pid, signal.SIGKILL)
+    else:
+        process.kill()

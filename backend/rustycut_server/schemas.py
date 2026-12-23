@@ -1,0 +1,160 @@
+"""Request, response and live message formats."""
+
+from datetime import datetime
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+Email = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True, to_lower=True, max_length=320, pattern=r"^[^@\s]+@[^@\s]+$"
+    ),
+]
+Password = Annotated[str, StringConstraints(min_length=10, max_length=200)]
+Role = Literal["editor", "viewer"]
+JobKind = Literal["export", "smart_edit", "reels", "assistant"]
+
+
+class Out(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+class RegisterIn(BaseModel):
+    email: Email
+    name: Name
+    password: Password
+    invite: str = ""
+
+
+class LoginIn(BaseModel):
+    email: Email
+    password: str = Field(max_length=200)
+
+
+class UserOut(Out):
+    id: str
+    email: str
+    name: str
+    is_admin: bool
+
+
+class SignedIn(BaseModel):
+    token: str
+    user: UserOut
+
+
+class ServerInfo(BaseModel):
+    version: str
+    needs_first_account: bool
+    assistant: bool
+    speech_model: bool
+
+
+class InviteIn(BaseModel):
+    project_id: str | None = None
+    role: Role = "editor"
+
+
+class InviteOut(BaseModel):
+    token: str
+    expires_at: datetime
+
+
+class ProjectIn(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    kind: Literal["vertical", "horizontal"]
+
+
+class ProjectOut(BaseModel):
+    id: str
+    name: str
+    kind: str
+    role: str
+    updated_at: datetime
+
+
+class MediaStatus(Out):
+    asset_id: str
+    status: str
+
+
+class ProjectAccess(ProjectOut):
+    media_query: str
+    """Appended to media links, because players cannot send an Authorization header."""
+    media: list[MediaStatus]
+
+
+class MemberIn(BaseModel):
+    email: Email
+    role: Role = "editor"
+
+
+class MemberOut(BaseModel):
+    user_id: str
+    name: str
+    email: str
+    role: str
+
+
+class UploadIn(BaseModel):
+    file_name: Annotated[str, StringConstraints(min_length=1, max_length=255)]
+    size: int = Field(gt=0)
+
+
+class UploadOut(BaseModel):
+    id: str
+    received: int
+    size: int
+    asset: dict[str, Any] | None = None
+    """Set once the whole file has arrived and is part of the project."""
+
+
+class JobIn(BaseModel):
+    kind: JobKind
+    options: dict[str, Any] = {}
+
+
+class JobOut(Out):
+    id: str
+    kind: str
+    status: str
+    progress: int
+    result: dict[str, Any] | None
+    error: str | None
+    created_at: datetime
+
+
+class Presence(BaseModel):
+    sequence_id: str = Field("", max_length=64)
+    playhead_ms: int = 0
+    clip_id: str = Field("", max_length=64)
+    pointer: tuple[float, float] | None = None
+
+
+class AuthMessage(BaseModel):
+    type: Literal["auth"]
+    token: str
+
+
+class ApplyMessage(BaseModel):
+    type: Literal["apply"]
+    request_id: str = Field(min_length=1, max_length=64)
+    command: dict[str, Any]
+    """Checked by the editing engine, which owns the rules."""
+
+
+class PresenceMessage(BaseModel):
+    type: Literal["presence"]
+    presence: Presence
+
+
+class ResyncMessage(BaseModel):
+    type: Literal["resync"]
+
+
+ClientMessage = Annotated[
+    AuthMessage | ApplyMessage | PresenceMessage | ResyncMessage, Field(discriminator="type")
+]
+client_message: TypeAdapter[ClientMessage] = TypeAdapter(ClientMessage)
