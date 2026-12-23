@@ -1,0 +1,533 @@
+//! The project document. Everything here is plain data that serialises to JSON and compiles to
+//! WebAssembly, so the desktop app, the web app, the server and headless agents share it.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Milliseconds. Timeline positions are integers so every replica agrees on them exactly.
+pub type Ms = i64;
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+pub fn new_id(prefix: &str) -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    format!("{prefix}_{}", &id[..12])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    /// 9:16 video for Shorts, Reels and TikTok.
+    Vertical,
+    /// 16:9 video.
+    Horizontal,
+}
+
+impl ProjectKind {
+    pub fn canvas(self) -> (u32, u32) {
+        match self {
+            ProjectKind::Vertical => (1080, 1920),
+            ProjectKind::Horizontal => (1920, 1080),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Project {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub kind: ProjectKind,
+    #[serde(default)]
+    pub assets: Vec<Asset>,
+    /// The first sequence is the main video. Smart edits and reels are added as extra sequences.
+    pub sequences: Vec<Sequence>,
+}
+
+impl Project {
+    pub fn new(name: impl Into<String>, kind: ProjectKind) -> Self {
+        Project {
+            schema_version: SCHEMA_VERSION,
+            id: new_id("prj"),
+            name: name.into(),
+            kind,
+            assets: Vec::new(),
+            sequences: vec![Sequence::new("Main", kind)],
+        }
+    }
+
+    pub fn asset(&self, id: &str) -> Option<&Asset> {
+        self.assets.iter().find(|a| a.id == id)
+    }
+
+    pub fn sequence(&self, id: &str) -> Option<&Sequence> {
+        self.sequences.iter().find(|s| s.id == id)
+    }
+
+    /// Finds a clip together with the sequence and track that contain it.
+    pub fn find_clip(&self, clip_id: &str) -> Option<(&Sequence, &Track, &Clip)> {
+        self.sequences.iter().find_map(|s| {
+            s.tracks
+                .iter()
+                .find_map(|t| t.clips.iter().find(|c| c.id == clip_id).map(|c| (s, t, c)))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    Video,
+    Audio,
+    Image,
+}
+
+/// A media file inside the project folder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Asset {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    /// Path relative to the project folder, always with forward slashes.
+    pub path: String,
+    pub kind: AssetKind,
+    /// Zero for images.
+    #[serde(default)]
+    pub duration_ms: Ms,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub has_audio: bool,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub color_space: String,
+    #[serde(default)]
+    pub missing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Sequence {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    #[serde(default = "black")]
+    pub background: String,
+    /// Bottom to top: later tracks are drawn over earlier ones.
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    /// Present when the sequence was generated as a reel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reel: Option<ReelInfo>,
+}
+
+fn black() -> String {
+    "#000000".into()
+}
+
+impl Sequence {
+    pub fn new(name: impl Into<String>, kind: ProjectKind) -> Self {
+        let (width, height) = kind.canvas();
+        Sequence {
+            id: new_id("seq"),
+            name: name.into(),
+            width,
+            height,
+            fps: 30,
+            background: black(),
+            tracks: vec![
+                Track::new("Video", TrackKind::Visual),
+                Track::new("Overlay", TrackKind::Visual),
+                Track::new("Audio", TrackKind::Audio),
+            ],
+            reel: None,
+        }
+    }
+
+    pub fn duration_ms(&self) -> Ms {
+        self.tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .map(Clip::end_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn track(&self, id: &str) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKind {
+    /// Holds video, image, text and shape clips.
+    Visual,
+    Audio,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Track {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub kind: TrackKind,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub locked: bool,
+    /// Sorted by start time. Clips on one track never overlap.
+    #[serde(default)]
+    pub clips: Vec<Clip>,
+}
+
+impl Track {
+    pub fn new(name: impl Into<String>, kind: TrackKind) -> Self {
+        Track {
+            id: new_id("trk"),
+            name: name.into(),
+            kind,
+            muted: false,
+            hidden: false,
+            locked: false,
+            clips: Vec::new(),
+        }
+    }
+
+    /// The start closest to `wanted` where a clip of `duration` fits without overlapping.
+    pub fn free_start(&self, wanted: Ms, duration: Ms, ignore: Option<&str>) -> Ms {
+        let wanted = wanted.max(0);
+        let others: Vec<(Ms, Ms)> = self
+            .clips
+            .iter()
+            .filter(|c| Some(c.id.as_str()) != ignore)
+            .map(|c| (c.start_ms, c.end_ms()))
+            .collect();
+        let fits = |s: Ms| s >= 0 && others.iter().all(|&(a, b)| s + duration <= a || s >= b);
+        others
+            .iter()
+            .flat_map(|&(a, b)| [a - duration, b])
+            .chain([wanted])
+            .filter(|&s| fits(s))
+            .min_by_key(|&s| (s - wanted).abs())
+            .unwrap_or(wanted)
+    }
+
+    pub fn end_ms(&self) -> Ms {
+        self.clips.last().map(Clip::end_ms).unwrap_or(0)
+    }
+}
+
+/// Declares a settings struct plus a patch struct where every field is optional. Applying a patch
+/// returns the patch that undoes it.
+macro_rules! patchable {
+    ($(#[$meta:meta])* $target:ident, $patch:ident {
+        $($(#[$fmeta:meta])* $field:ident : $ty:ty = $default:expr),* $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+        #[serde(default)]
+        pub struct $target { $($(#[$fmeta])* pub $field: $ty),* }
+
+        impl Default for $target {
+            fn default() -> Self { $target { $($field: $default),* } }
+        }
+
+        /// Only the fields that are present are changed.
+        #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $patch {
+            $($(#[$fmeta])* #[serde(skip_serializing_if = "Option::is_none")] pub $field: Option<$ty>),*
+        }
+
+        impl $patch {
+            pub fn apply(&self, target: &mut $target) -> $patch {
+                $patch {
+                    $($field: self.$field.as_ref()
+                        .map(|v| std::mem::replace(&mut target.$field, v.clone()))),*
+                }
+            }
+        }
+    };
+}
+
+patchable! {
+    /// Placement of a clip on the canvas.
+    Transform, TransformPatch {
+        /// Horizontal centre offset as a fraction of canvas width. 0 is centred, 0.5 is the right edge.
+        x: f64 = 0.0,
+        /// Vertical centre offset as a fraction of canvas height. 0 is centred, 0.5 is the bottom edge.
+        y: f64 = 0.0,
+        /// 1 is the natural size.
+        scale: f64 = 1.0,
+        /// Clockwise degrees.
+        rotation: f64 = 0.0,
+        /// 0 to 1.
+        opacity: f64 = 1.0,
+        flip_h: bool = false,
+        flip_v: bool = false,
+        /// Fraction cut from the left, 0 to 0.95.
+        crop_left: f64 = 0.0,
+        crop_right: f64 = 0.0,
+        crop_top: f64 = 0.0,
+        crop_bottom: f64 = 0.0,
+    }
+}
+
+patchable! {
+    /// Colour and blur effects. They match the CSS filters of the same name.
+    Effects, EffectsPatch {
+        /// 0 to 2, 1 is unchanged.
+        brightness: f64 = 1.0,
+        /// 0 to 2, 1 is unchanged.
+        contrast: f64 = 1.0,
+        /// 0 (greyscale) to 2, 1 is unchanged.
+        saturation: f64 = 1.0,
+        /// Hue shift in degrees, -180 to 180.
+        hue: f64 = 0.0,
+        /// Blur radius in canvas pixels, 0 to 100.
+        blur: f64 = 0.0,
+    }
+}
+
+patchable! {
+    AudioProps, AudioPatch {
+        /// 0 to 2, 1 is unchanged.
+        volume: f64 = 1.0,
+        muted: bool = false,
+        fade_in_ms: Ms = 0,
+        fade_out_ms: Ms = 0,
+    }
+}
+
+patchable! {
+    /// Text on screen. Colours are `#rrggbb` or `#rrggbbaa`; an empty colour means none.
+    TextProps, TextPatch {
+        text: String = "Text".into(),
+        font: Font = Font::Poppins,
+        /// Font size in canvas pixels.
+        size: f64 = 96.0,
+        color: String = "#ffffff".into(),
+        /// Box behind the text. Empty for none.
+        background: String = String::new(),
+        stroke_color: String = "#000000".into(),
+        stroke_width: f64 = 0.0,
+        shadow: bool = false,
+        align: Align = Align::Center,
+        line_height: f64 = 1.2,
+    }
+}
+
+patchable! {
+    ShapeProps, ShapePatch {
+        shape: ShapeKind = ShapeKind::Rectangle,
+        /// Width in canvas pixels.
+        width: f64 = 480.0,
+        /// Height in canvas pixels.
+        height: f64 = 270.0,
+        fill: String = "#ec4899".into(),
+        stroke_color: String = String::new(),
+        stroke_width: f64 = 0.0,
+        corner_radius: f64 = 0.0,
+    }
+}
+
+patchable! {
+    /// How a media clip reads its source file.
+    MediaProps, MediaPatch {
+        asset_id: String = String::new(),
+        /// Where in the source file the clip begins.
+        source_in_ms: Ms = 0,
+        /// 0.1 to 10.
+        speed: f64 = 1.0,
+        fit: Fit = Fit::Contain,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Font {
+    Poppins,
+    Anton,
+    BebasNeue,
+    Pacifico,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeKind {
+    Rectangle,
+    Ellipse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    /// The whole picture is visible, with bars if the shape differs.
+    Contain,
+    /// The picture fills the canvas and its edges may be cut off.
+    Cover,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClipContent {
+    Media(MediaProps),
+    Text(TextProps),
+    Shape(ShapeProps),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    Fade,
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    Zoom,
+}
+
+/// How a clip enters. If another clip ends exactly where this one starts, its last frame is held
+/// underneath for the length of the transition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Transition {
+    pub kind: TransitionKind,
+    pub duration_ms: Ms,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyframeProperty {
+    X,
+    Y,
+    Scale,
+    Rotation,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Easing {
+    Linear,
+    #[default]
+    EaseInOut,
+    /// Jump to the next value without moving in between.
+    Hold,
+}
+
+/// Animates one property. Keyframes replace the static transform value of that property.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Keyframe {
+    pub property: KeyframeProperty,
+    /// Relative to the start of the clip. May lie outside the clip after trimming or splitting.
+    pub at_ms: Ms,
+    pub value: f64,
+    /// Movement from this keyframe to the next one.
+    #[serde(default)]
+    pub easing: Easing,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Clip {
+    /// Leave empty when adding a clip; an id is assigned.
+    #[serde(default)]
+    pub id: String,
+    pub start_ms: Ms,
+    pub duration_ms: Ms,
+    pub content: ClipContent,
+    #[serde(default)]
+    pub transform: Transform,
+    #[serde(default)]
+    pub effects: Effects,
+    #[serde(default)]
+    pub audio: AudioProps,
+    #[serde(default)]
+    pub fade_in_ms: Ms,
+    #[serde(default)]
+    pub fade_out_ms: Ms,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<Keyframe>,
+}
+
+impl Clip {
+    pub fn new(start_ms: Ms, duration_ms: Ms, content: ClipContent) -> Self {
+        Clip {
+            id: new_id("clip"),
+            start_ms,
+            duration_ms,
+            content,
+            transform: Transform::default(),
+            effects: Effects::default(),
+            audio: AudioProps::default(),
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            transition: None,
+            keyframes: Vec::new(),
+        }
+    }
+
+    pub fn end_ms(&self) -> Ms {
+        self.start_ms + self.duration_ms
+    }
+
+    pub fn media(&self) -> Option<&MediaProps> {
+        match &self.content {
+            ClipContent::Media(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self, project: &Project) -> String {
+        match &self.content {
+            ClipContent::Media(m) => project
+                .asset(&m.asset_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "Missing media".into()),
+            ClipContent::Text(t) => t.text.lines().next().unwrap_or("Text").to_string(),
+            ClipContent::Shape(s) => match s.shape {
+                ShapeKind::Rectangle => "Rectangle".into(),
+                ShapeKind::Ellipse => "Ellipse".into(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReelInfo {
+    pub source_asset_id: String,
+    pub source_start_ms: Ms,
+    pub source_end_ms: Ms,
+    pub score: ViralityScore,
+}
+
+/// A heuristic from 0 to 100. It ranks moments within one video; it does not predict views.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ViralityScore {
+    pub total: u32,
+    /// How strongly the first three seconds start.
+    pub hook: u32,
+    pub energy: u32,
+    pub pace: u32,
+    /// Whether it starts and ends at natural breaks.
+    pub completeness: u32,
+    pub length: u32,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}

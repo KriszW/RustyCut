@@ -1,0 +1,16 @@
+[package]
+name = "rustycut"
+description = "Shared video editing library of RustyCut"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1", features = ["v4", "js"] }
