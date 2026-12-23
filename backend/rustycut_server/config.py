@@ -1,0 +1,64 @@
+"""Settings, read from environment variables that start with RUSTYCUT_."""
+
+import os
+import secrets
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="RUSTYCUT_", extra="ignore")
+
+    data_dir: Path = Path("data")
+    database_url: str = ""
+    """Defaults to an SQLite file in the data folder."""
+    secret_key: str = ""
+    """Signs media links. Generated and stored in the data folder if empty."""
+    cli: str = "rustycut"
+    """The headless editing program."""
+    web_dir: Path | None = None
+    """Folder with the built web interface."""
+    cors_origins: list[str] = [
+        # The desktop and mobile apps.
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ]
+    max_upload_gb: float = 20
+    parallel_jobs: int = 1
+    export_days: int = 7
+    session_days: int = 30
+    llm_base_url: str = ""
+    llm_model: str = ""
+
+    @property
+    def projects_dir(self) -> Path:
+        return self.data_dir / "projects"
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.data_dir / "uploads"
+
+    @property
+    def exports_dir(self) -> Path:
+        return self.data_dir / "exports"
+
+    @property
+    def speech_model(self) -> Path:
+        path = os.environ.get("RUSTYCUT_WHISPER_MODEL")
+        return Path(path) if path else self.data_dir / "models" / "ggml-base.bin"
+
+    def prepare(self) -> None:
+        """Creates folders and fills in values that depend on them."""
+        self.data_dir = self.data_dir.resolve()
+        for folder in (self.projects_dir, self.uploads_dir, self.exports_dir):
+            folder.mkdir(parents=True, exist_ok=True)
+        if not self.database_url:
+            self.database_url = f"sqlite+aiosqlite:///{(self.data_dir / 'rustycut.db').as_posix()}"
+        if not self.secret_key:
+            file = self.data_dir / "secret.key"
+            if not file.exists():
+                file.touch(mode=0o600)
+                file.write_text(secrets.token_urlsafe(48))
+            self.secret_key = file.read_text().strip()
