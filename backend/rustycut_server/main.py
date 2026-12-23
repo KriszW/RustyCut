@@ -158,7 +158,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def _serve_web(api: FastAPI, folder: Path) -> None:
-    files = {f"/{f.relative_to(folder).as_posix()}": f for f in folder.rglob("*") if f.is_file()}
+    files = {
+        f"/{f.relative_to(folder).as_posix()}": f
+        for f in folder.rglob("*")
+        if f.is_file() and not f.name.startswith(".")
+    }
 
     @api.get("/{path:path}", include_in_schema=False)
     async def web(path: str) -> Response:
