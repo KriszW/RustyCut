@@ -5,7 +5,9 @@
 pub mod command;
 pub mod evaluate;
 pub mod model;
+pub mod replica;
 pub mod svg;
 
 pub use command::{Command, EditError};
 pub use model::*;
+pub use replica::Replica;
