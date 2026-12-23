@@ -178,7 +178,23 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                         </button>
                     </Show>
                     <Show when=move || cloud && finished.get().is_some()>
-                        <a class="button" href=move || finished.get() download="">
+                        <a
+                            class="button"
+                            href=move || finished.get()
+                            download=""
+                            on:click=move |ev| {
+                                // Apps leave downloads to the browser.
+                                if desktop::is_app() {
+                                    ev.prevent_default();
+                                    let url = finished.get_untracked().unwrap_or_default();
+                                    spawn_local(async move {
+                                        if let Err(e) = desktop::open_link(&url).await {
+                                            toasts.error(e);
+                                        }
+                                    });
+                                }
+                            }
+                        >
                             <IconView icon=Icon::Download />
                             "Download"
                         </a>

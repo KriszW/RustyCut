@@ -163,6 +163,11 @@ pub async fn save_llm_settings(settings: &LlmSettings) -> Result<(), String> {
     invoke("save_llm_settings", json!({ "settings": settings })).await
 }
 
+/// Opens a web address in the browser of the system.
+pub async fn open_link(url: &str) -> Result<(), String> {
+    invoke("open_link", json!({ "url": url })).await
+}
+
 /// Copies the open project to a server and returns its id there.
 pub async fn publish(server: &str, token: &str) -> Result<String, String> {
     invoke("publish", json!({"server": server, "token": token})).await
