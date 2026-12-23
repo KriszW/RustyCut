@@ -49,10 +49,15 @@ class Settings(BaseSettings):
         path = os.environ.get("RUSTYCUT_WHISPER_MODEL")
         return Path(path) if path else self.data_dir / "models" / "ggml-base.bin"
 
+    @property
+    def skills_dir(self) -> Path:
+        path = os.environ.get("RUSTYCUT_SKILLS_DIR")
+        return Path(path) if path else self.data_dir / "skills"
+
     def prepare(self) -> None:
         """Creates folders and fills in values that depend on them."""
         self.data_dir = self.data_dir.resolve()
-        for folder in (self.projects_dir, self.uploads_dir, self.exports_dir):
+        for folder in (self.projects_dir, self.uploads_dir, self.exports_dir, self.skills_dir):
             folder.mkdir(parents=True, exist_ok=True)
         if not self.database_url:
             self.database_url = f"sqlite+aiosqlite:///{(self.data_dir / 'rustycut.db').as_posix()}"

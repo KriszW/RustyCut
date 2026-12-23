@@ -127,3 +127,16 @@ def test_failed_jobs_explain_why(anna: Person):
     project = anna.create_project()
     assert "empty" in anna.finish_job(project, "export")["error"]
     assert "not set up" in anna.finish_job(project, "assistant", message="hi")["error"]
+
+
+def test_skills_from_the_server_folder_are_listed(anna: Person):
+    folder = anna.client.app.state.rustycut.settings.skills_dir
+    for name, text in {
+        "brand": "---\nname: brand\ndescription: Our look\n---\nUse red.",
+        "broken": "no header",
+    }.items():
+        (folder / name).mkdir()
+        (folder / name / "SKILL.md").write_text(text)
+    assert anna.request("GET", "/skills") == [
+        {"name": "brand", "description": "Our look", "instructions": "Use red."}
+    ]

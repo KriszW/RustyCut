@@ -79,7 +79,11 @@ async def run_cli(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         limit=_LINE_LIMIT,
-        env={**os.environ, "RUSTYCUT_WHISPER_MODEL": str(settings.speech_model)},
+        env={
+            **os.environ,
+            "RUSTYCUT_WHISPER_MODEL": str(settings.speech_model),
+            "RUSTYCUT_SKILLS_DIR": str(settings.skills_dir),
+        },
         # A separate group, so that FFmpeg can be stopped together with the program.
         start_new_session=os.name == "posix",
     )

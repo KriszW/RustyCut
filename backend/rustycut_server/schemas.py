@@ -52,6 +52,12 @@ class ServerInfo(BaseModel):
     speech_model: bool
 
 
+class Skill(BaseModel):
+    name: str
+    description: str
+    instructions: str
+
+
 class InviteIn(BaseModel):
     project_id: str | None = None
     role: Role = "editor"

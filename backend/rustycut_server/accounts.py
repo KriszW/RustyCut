@@ -13,7 +13,7 @@ from . import __version__
 from .deps import App, AppState, CurrentUser, Db, client_address
 from .engine import EngineError, run_cli
 from .models import Invite, Member, Session, User, now
-from .schemas import InviteIn, InviteOut, LoginIn, RegisterIn, ServerInfo, SignedIn, UserOut
+from .schemas import InviteIn, InviteOut, LoginIn, RegisterIn, ServerInfo, SignedIn, Skill, UserOut
 from .security import hash_password, hash_token, new_token, verify_password
 
 router = APIRouter(tags=["accounts"])
@@ -117,6 +117,12 @@ async def invite(body: InviteIn, db: Db, user: CurrentUser) -> InviteOut:
     )
     await db.commit()
     return InviteOut(token=token, expires_at=expires)
+
+
+@router.get("/skills")
+async def installed_skills(app: AppState, user: CurrentUser) -> list[Skill]:
+    """Skills for everybody on this server, from the skills folder."""
+    return [Skill(**s) for s in await run_cli(app.settings, "skills")]
 
 
 @router.post("/speech-model", status_code=204)
