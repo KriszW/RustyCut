@@ -1,0 +1,376 @@
+//! End-to-end checks with real files. They need FFmpeg 7 or newer on the PATH.
+
+use resvg::tiny_skia::Pixmap;
+use rustycut::evaluate::layers_at;
+use rustycut::folder::Folder;
+use rustycut::media::{self, Cancel};
+use rustycut::render::{self, ExportOptions};
+use rustycut::workspace::Workspace;
+use rustycut::*;
+use std::path::Path;
+
+fn ffmpeg(args: &[&str], output: &Path) {
+    media::run(media::ffmpeg().args(args).arg(output), &Cancel::default()).unwrap();
+}
+
+fn project() -> (tempfile::TempDir, Folder, Project) {
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, mut project) =
+        Folder::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    let seq = &mut project.sequences[0];
+    (seq.width, seq.height, seq.fps) = (320, 180, 30);
+    (dir, folder, project)
+}
+
+fn rect(start: Ms, duration: Ms, fill: &str, width: f64, height: f64) -> Clip {
+    Clip::new(
+        start,
+        duration,
+        ClipContent::Shape(ShapeProps {
+            fill: fill.into(),
+            width,
+            height,
+            ..Default::default()
+        }),
+    )
+}
+
+fn media_clip(asset: &str, start: Ms, duration: Ms, source: Ms, speed: f64) -> Clip {
+    Clip::new(
+        start,
+        duration,
+        ClipContent::Media(MediaProps {
+            asset_id: asset.into(),
+            source_in_ms: source,
+            speed,
+            fit: Fit::Contain,
+        }),
+    )
+}
+
+fn add(p: &mut Project, track: usize, clip: Clip) {
+    let track_id = p.sequences[0].tracks[track].id.clone();
+    p.apply(&Command::AddClip { track_id, clip }).unwrap();
+}
+
+fn frame(folder: &Folder, p: &Project, at: Ms) -> Pixmap {
+    let out = folder.root().join("frame.png.tmp");
+    render::frame(folder, p, &p.sequences[0], at, 320, &out).unwrap();
+    Pixmap::decode_png(&std::fs::read(out).unwrap()).unwrap()
+}
+
+fn rgb(p: &Pixmap, x: u32, y: u32) -> [i32; 3] {
+    let c = p.pixel(x, y).unwrap();
+    [c.red() as i32, c.green() as i32, c.blue() as i32]
+}
+
+fn close(a: [i32; 3], b: [i32; 3], tolerance: i32) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= tolerance)
+}
+
+/// Average colour of every frame.
+fn frame_colors(file: &Path) -> Vec<[i32; 3]> {
+    let mut c = media::ffmpeg();
+    c.arg("-i").arg(file).args([
+        "-vf",
+        "scale=1:1:flags=area:in_color_matrix=bt709,format=rgb24",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]);
+    media::output(&mut c)
+        .unwrap()
+        .chunks(3)
+        .map(|p| [p[0] as i32, p[1] as i32, p[2] as i32])
+        .collect()
+}
+
+fn export(folder: &Folder, p: &Project) -> std::path::PathBuf {
+    let out = folder.export_path("out.mp4").unwrap();
+    let mut last = 0.0;
+    render::export(
+        folder,
+        p,
+        &p.sequences[0],
+        &ExportOptions::default(),
+        &out,
+        &Cancel::default(),
+        |v| {
+            assert!(v >= last, "progress went backwards");
+            last = v;
+        },
+    )
+    .unwrap();
+    assert_eq!(last, 1.0);
+    out
+}
+
+/// More clips than fit into one piece, so this also checks the joins between pieces.
+#[test]
+fn every_frame_of_a_long_edit_shows_the_right_clip() {
+    let (_dir, folder, mut p) = project();
+    let palette = ["#c81414", "#14c814", "#1414c8", "#c8c814", "#c814c8"];
+    let colors = [
+        [200, 20, 20],
+        [20, 200, 20],
+        [20, 20, 200],
+        [200, 200, 20],
+        [200, 20, 200],
+    ];
+    // 170 ms is not a whole number of frames.
+    for i in 0..50 {
+        add(
+            &mut p,
+            0,
+            rect(i * 170, 170, palette[i as usize % 5], 320.0, 180.0),
+        );
+    }
+    let frames = frame_colors(&export(&folder, &p));
+    assert_eq!(frames.len(), 255);
+    for (n, got) in frames.iter().enumerate() {
+        let clip = (0..50)
+            .rfind(|i| ((i * 170) as f64 * 0.03).round() as usize <= n)
+            .unwrap();
+        let want = colors[clip as usize % 5];
+        assert!(
+            close(*got, want, 12),
+            "frame {n}: {got:?}, expected {want:?}"
+        );
+    }
+}
+
+#[test]
+fn source_position_speed_and_sound_are_exact() {
+    let (_dir, folder, mut p) = project();
+    // Every frame is brighter than the one before, and a tone plays from 1.0 to 1.5 s.
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=320x180:r=30:d=3,format=gray,geq=lum='20+2*N'",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=1000:r=48000:d=3,volume='if(between(t,1,1.5),4,0)':eval=frame",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        &folder.root().join("ramp.mkv"),
+    );
+    folder.rescan(&mut p).unwrap();
+    let asset = p.assets[0].clone();
+    assert_eq!((asset.kind, asset.duration_ms), (AssetKind::Video, 3000));
+    add(&mut p, 0, media_clip(&asset.id, 500, 1000, 700, 1.0));
+    add(&mut p, 0, media_clip(&asset.id, 2000, 500, 1000, 2.0));
+    let out = export(&folder, &p);
+
+    let brightness: Vec<i32> = frame_colors(&out).iter().map(|c| c[0]).collect();
+    assert_eq!(brightness.len(), 75);
+    let ramp = |n: i32| 20 + 2 * n;
+    let expected = [(15, 21), (30, 36), (44, 50), (60, 30), (65, 40), (74, 58)];
+    for (at, source) in expected {
+        let (got, want) = (brightness[at], ramp(source));
+        // At double speed a source frame can fall halfway between two output frames.
+        let tolerance = if at < 60 { 1 } else { 3 };
+        assert!(
+            (got - want).abs() <= tolerance,
+            "frame {at}: {got}, expected {want}"
+        );
+    }
+    assert!(brightness[14] < 5 && brightness[45] < 5, "gaps are black");
+
+    // The tone starts 300 ms into the first clip, and lasts half as long in the fast one.
+    let loud: Vec<usize> = media::rms_windows(&out, 50, None)
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v > 0.1)
+        .map(|(i, _)| i * 50)
+        .collect();
+    let first: Vec<usize> = loud.iter().copied().filter(|t| *t < 1700).collect();
+    let second: Vec<usize> = loud.iter().copied().filter(|t| *t >= 1700).collect();
+    assert!((750..=850).contains(&first[0]) && (1200..=1300).contains(first.last().unwrap()));
+    assert!((1950..=2050).contains(&second[0]) && (2150..=2300).contains(second.last().unwrap()));
+}
+
+/// The preview places layers with `layers_at`; the exporter uses FFmpeg expressions. Both must
+/// agree for static values, keyframes and transitions.
+#[test]
+fn preview_and_export_agree_on_positions() {
+    let (_dir, folder, mut p) = project();
+    let key = |property, at_ms, value| Keyframe {
+        property,
+        at_ms,
+        value,
+        easing: Easing::EaseInOut,
+    };
+    let mut moving = rect(0, 2000, "#ff0000", 40.0, 40.0);
+    moving.keyframes = vec![
+        key(KeyframeProperty::X, 200, -0.3),
+        key(KeyframeProperty::X, 1800, 0.3),
+        key(KeyframeProperty::Scale, 0, 0.5),
+        key(KeyframeProperty::Scale, 2000, 1.5),
+    ];
+    moving.transform.y = -0.2;
+    add(&mut p, 0, moving);
+    let mut sliding = rect(500, 1500, "#00ff00", 40.0, 40.0);
+    sliding.transform.y = 0.25;
+    sliding.transition = Some(Transition {
+        kind: TransitionKind::SlideLeft,
+        duration_ms: 600,
+    });
+    add(&mut p, 1, sliding);
+
+    for at in [0, 400, 700, 1000, 1500, 1900] {
+        let picture = frame(&folder, &p, at);
+        for layer in layers_at(&p.sequences[0], at) {
+            let green = layer.y > 0.0;
+            let row = ((0.5 + layer.y) * 180.0) as u32;
+            let hits: Vec<u32> = (0..320)
+                .filter(|&x| rgb(&picture, x, row)[green as usize] > 128)
+                .collect();
+            let center = (0.5 + layer.x) * 320.0;
+            let half = 20.0 * layer.scale;
+            let (left, right) = ((center - half).max(0.0), (center + half).min(320.0));
+            if right <= left {
+                assert!(hits.is_empty());
+                continue;
+            }
+            let (got_left, got_right) = (hits[0] as f64, *hits.last().unwrap() as f64 + 1.0);
+            assert!(
+                (got_left - left).abs() <= 1.6 && (got_right - right).abs() <= 1.6,
+                "{at} ms: drawn {got_left}-{got_right}, expected {left}-{right}"
+            );
+        }
+    }
+}
+
+#[test]
+fn effects_follow_the_css_filter_formulas() {
+    let (_dir, folder, mut p) = project();
+    add(&mut p, 0, rect(0, 1000, "#c86432", 320.0, 180.0));
+    let id = p.sequences[0].tracks[0].clips[0].id.clone();
+    let cases: [(EffectsPatch, [i32; 3]); 4] = [
+        (
+            EffectsPatch {
+                brightness: Some(0.5),
+                ..Default::default()
+            },
+            [100, 50, 25],
+        ),
+        (
+            EffectsPatch {
+                contrast: Some(0.5),
+                ..Default::default()
+            },
+            [164, 114, 89],
+        ),
+        (
+            EffectsPatch {
+                saturation: Some(0.0),
+                ..Default::default()
+            },
+            [118, 118, 118],
+        ),
+        (
+            EffectsPatch {
+                hue: Some(180.0),
+                ..Default::default()
+            },
+            [35, 135, 185],
+        ),
+    ];
+    for (patch, want) in cases {
+        let undo = p
+            .apply(&Command::SetEffects {
+                clip_id: id.clone(),
+                patch: patch.clone(),
+            })
+            .unwrap();
+        let got = rgb(&frame(&folder, &p, 100), 160, 90);
+        assert!(close(got, want, 4), "{patch:?}: {got:?}, expected {want:?}");
+        p.apply(&undo).unwrap();
+    }
+}
+
+#[test]
+fn opacity_rotation_crop_and_text_are_drawn() {
+    let (_dir, folder, mut p) = project();
+    let mut half = rect(0, 1000, "#ffffff", 200.0, 20.0);
+    half.transform.opacity = 0.5;
+    half.transform.rotation = 90.0;
+    add(&mut p, 0, half);
+    let picture = frame(&folder, &p, 0);
+    assert!(close(rgb(&picture, 160, 20), [128; 3], 4), "rotated bar");
+    assert!(close(rgb(&picture, 240, 90), [0; 3], 4), "outside the bar");
+
+    let id = p.sequences[0].tracks[0].clips[0].id.clone();
+    p.apply(&Command::SetTransform {
+        clip_id: id,
+        patch: TransformPatch {
+            rotation: Some(0.0),
+            crop_left: Some(0.5),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let picture = frame(&folder, &p, 0);
+    assert!(close(rgb(&picture, 160, 90), [128; 3], 4));
+    assert!(close(rgb(&picture, 220, 90), [0; 3], 4), "cropped to half");
+
+    let text = Clip::new(
+        0,
+        1000,
+        ClipContent::Text(TextProps {
+            text: "Árvíztűrő <b>&".into(),
+            size: 30.0,
+            color: "#00ff00".into(),
+            background: "#0000ff".into(),
+            ..Default::default()
+        }),
+    );
+    add(&mut p, 1, text);
+    let picture = frame(&folder, &p, 0);
+    let count = |want: [i32; 3]| {
+        (0..320 * 180)
+            .filter(|i| close(rgb(&picture, i % 320, i / 320), want, 40))
+            .count()
+    };
+    assert!(count([0, 255, 0]) > 500 && count([0, 0, 255]) > 3000);
+}
+
+#[test]
+fn files_in_the_folder_belong_to_the_project() {
+    let (_dir, folder, _) = project();
+    let photo = &["-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1"];
+    std::fs::create_dir(folder.root().join("day 1")).unwrap();
+    std::fs::create_dir(folder.root().join("exports")).unwrap();
+    ffmpeg(photo, &folder.root().join("day 1/ünï.png"));
+    ffmpeg(photo, &folder.root().join("exports/old.png"));
+    std::fs::write(folder.root().join("notes.txt"), "x").unwrap();
+
+    let mut ws = Workspace::open(folder.root()).unwrap();
+    let paths = |ws: &Workspace| {
+        ws.project()
+            .assets
+            .iter()
+            .map(|a| (a.path.clone(), a.missing))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&ws), [("day 1/ünï.png".to_string(), false)]);
+    let id = ws.project().assets[0].id.clone();
+
+    let hidden = folder.root().join("moved");
+    std::fs::rename(folder.root().join("day 1/ünï.png"), &hidden).unwrap();
+    ws.rescan().unwrap();
+    assert_eq!(paths(&ws), [("day 1/ünï.png".to_string(), true)]);
+    std::fs::rename(&hidden, folder.root().join("day 1/ünï.png")).unwrap();
+    ws.rescan().unwrap();
+    assert_eq!(paths(&ws), [("day 1/ünï.png".to_string(), false)]);
+    assert_eq!(ws.project().assets[0].id, id);
+}

@@ -15,6 +15,8 @@ pub mod analysis;
 #[cfg(feature = "native")]
 pub mod folder;
 #[cfg(feature = "native")]
+pub mod mcp;
+#[cfg(feature = "native")]
 pub mod media;
 #[cfg(feature = "native")]
 pub mod render;
@@ -22,6 +24,8 @@ pub mod render;
 pub mod smart;
 #[cfg(feature = "native")]
 pub mod transcribe;
+#[cfg(feature = "native")]
+pub mod workspace;
 
 pub use command::{Command, EditError};
 pub use model::*;

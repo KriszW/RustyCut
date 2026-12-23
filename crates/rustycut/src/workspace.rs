@@ -1,0 +1,490 @@
+//! An open project plus the tools that AI agents and the assistant can use on it.
+//!
+//! Editing tools are generated from [`Command`], so a new command is available to agents
+//! without extra work.
+
+use crate::command::Command;
+use crate::folder::{Folder, PROJECT_FILE, parse_project};
+use crate::media::{Cancel, Error, Result, io_err, other};
+use crate::model::*;
+use crate::render::{self, ExportOptions};
+use crate::smart::{self, ReelOptions, SmartEditOptions};
+use schemars::{JsonSchema, generate::SchemaSettings};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::path::Path;
+
+#[derive(Clone)]
+pub struct Workspace {
+    pub folder: Folder,
+    project: Project,
+    /// Whether edits are written to the project file. Off for projects stored elsewhere.
+    persistent: bool,
+    /// Content of the project file when it was last read or written.
+    on_disk: String,
+    undo: Vec<Command>,
+    redo: Vec<Command>,
+    log: Vec<Command>,
+}
+
+impl Workspace {
+    pub fn create(root: &Path, name: &str, kind: ProjectKind) -> Result<Workspace> {
+        let (folder, _) = Folder::create(root, name, kind)?;
+        Self::open(folder.root())
+    }
+
+    pub fn open(root: &Path) -> Result<Workspace> {
+        let (folder, project) = Folder::open(root)?;
+        let mut ws = Workspace {
+            on_disk: read_file(&folder)?,
+            folder,
+            project,
+            persistent: true,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            log: Vec::new(),
+        };
+        ws.rescan()?;
+        Ok(ws)
+    }
+
+    /// Works on a project whose document is stored elsewhere. Nothing is written to the file.
+    pub fn detached(folder: Folder, project: Project) -> Workspace {
+        Workspace {
+            folder,
+            project,
+            persistent: false,
+            on_disk: String::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            log: Vec::new(),
+        }
+    }
+
+    /// A copy for trying out edits. Collect them with [`Workspace::take_log`].
+    pub fn scratch(&self) -> Workspace {
+        Workspace::detached(self.folder.clone(), self.project.clone())
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn take_log(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.log)
+    }
+
+    /// Loads edits made by another program, such as an agent working on the same folder.
+    pub fn reload_if_changed(&mut self) -> Result<bool> {
+        if !self.persistent {
+            return Ok(false);
+        }
+        let text = read_file(&self.folder)?;
+        if text == self.on_disk {
+            return Ok(false);
+        }
+        self.project = parse_project(&text)?;
+        self.on_disk = text;
+        // Old undo steps may not fit the new content.
+        self.undo.clear();
+        self.redo.clear();
+        Ok(true)
+    }
+
+    fn save(&mut self) -> Result<()> {
+        if self.persistent {
+            self.folder.save(&self.project)?;
+            self.on_disk = read_file(&self.folder)?;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, mut command: Command) -> Result<(Command, Command)> {
+        self.reload_if_changed()?;
+        command.assign_ids();
+        let inverse = self.project.apply(&command)?;
+        self.save()?;
+        self.log.push(command.clone());
+        Ok((command, inverse))
+    }
+
+    /// Applies an edit and returns it with all ids filled in.
+    pub fn apply(&mut self, command: Command) -> Result<Command> {
+        let (command, inverse) = self.run(command)?;
+        self.undo.push(inverse);
+        self.redo.clear();
+        Ok(command)
+    }
+
+    pub fn undo(&mut self) -> Result<bool> {
+        self.reload_if_changed()?;
+        let Some(command) = self.undo.pop() else {
+            return Ok(false);
+        };
+        let (_, inverse) = self.run(command)?;
+        self.redo.push(inverse);
+        Ok(true)
+    }
+
+    pub fn redo(&mut self) -> Result<bool> {
+        self.reload_if_changed()?;
+        let Some(command) = self.redo.pop() else {
+            return Ok(false);
+        };
+        let (_, inverse) = self.run(command)?;
+        self.undo.push(inverse);
+        Ok(true)
+    }
+
+    pub fn rescan(&mut self) -> Result<Vec<Command>> {
+        self.reload_if_changed()?;
+        let changes = self.folder.rescan(&mut self.project)?;
+        if !changes.is_empty() {
+            self.save()?;
+            self.log.extend(changes.iter().cloned());
+        }
+        Ok(changes)
+    }
+
+    /// The requested sequence, or the main one for an empty id.
+    pub fn sequence(&self, id: &str) -> Result<&Sequence> {
+        if id.is_empty() {
+            return Ok(&self.project.sequences[0]);
+        }
+        self.project
+            .sequence(id)
+            .ok_or_else(|| Error::Other(format!("sequence not found: {id}")))
+    }
+
+    pub fn smart_edit(
+        &mut self,
+        options: &SmartEditOptions,
+        progress: impl FnMut(f64),
+    ) -> Result<Command> {
+        let sequence = smart::smart_edit(
+            &self.folder,
+            &self.project,
+            options,
+            &Cancel::default(),
+            progress,
+        )?;
+        self.apply(Command::AddSequence { sequence })
+    }
+
+    pub fn reels(&mut self, options: &ReelOptions, progress: impl FnMut(f64)) -> Result<Command> {
+        let commands = smart::reels(&self.folder, &self.project, options, progress)?
+            .into_iter()
+            .map(|sequence| Command::AddSequence { sequence })
+            .collect();
+        self.apply(Command::batch("Create reels", commands))
+    }
+}
+
+fn read_file(folder: &Folder) -> Result<String> {
+    let path = folder.root().join(PROJECT_FILE);
+    std::fs::read_to_string(&path).map_err(io_err(path.display()))
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+pub enum ToolOutput {
+    Json(Value),
+    Png(Vec<u8>),
+}
+
+/// Commands that only make sense for the app itself.
+const INTERNAL: &[&str] = &[
+    "batch",
+    "add_asset",
+    "update_asset",
+    "remove_asset",
+    "join_clip",
+];
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(default)]
+#[derive(Default)]
+struct SequenceArgs {
+    /// Empty for the main sequence.
+    sequence_id: String,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(default)]
+struct FrameArgs {
+    /// Empty for the main sequence.
+    sequence_id: String,
+    at_ms: Ms,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(default)]
+struct ExportArgs {
+    /// Empty for the main sequence.
+    sequence_id: String,
+    /// Plain file name ending in .mp4. It is written to the "exports" folder of the project.
+    file_name: String,
+    #[serde(flatten)]
+    options: ExportOptions,
+}
+
+fn schema_of<T: JsonSchema>() -> Value {
+    let mut settings = SchemaSettings::draft2020_12();
+    settings.inline_subschemas = true;
+    let mut schema = settings
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value();
+    if let Some(o) = schema.as_object_mut() {
+        for key in ["$schema", "title", "description"] {
+            o.remove(key);
+        }
+        o.entry("properties").or_insert_with(|| json!({}));
+    }
+    schema
+}
+
+fn edit_tools() -> Vec<ToolSpec> {
+    let schema = schema_of::<Command>();
+    let variants = schema["oneOf"].as_array().cloned().unwrap_or_default();
+    variants
+        .into_iter()
+        .filter_map(|mut v| {
+            let name = v["properties"]["op"]["const"].as_str()?.to_string();
+            if INTERNAL.contains(&name.as_str()) {
+                return None;
+            }
+            let description = v["description"].as_str().unwrap_or(&name).to_string();
+            let o = v.as_object_mut()?;
+            o.remove("description");
+            o["properties"].as_object_mut()?.remove("op");
+            if let Some(required) = o.get_mut("required").and_then(Value::as_array_mut) {
+                required.retain(|r| r != "op");
+            }
+            Some(ToolSpec {
+                name,
+                description,
+                input_schema: v,
+            })
+        })
+        .collect()
+}
+
+/// Every tool that works on an open project.
+pub fn specs() -> Vec<ToolSpec> {
+    let tool = |name: &str, description: &str, input_schema: Value| ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        input_schema,
+    };
+    let nothing = json!({"type": "object", "properties": {}});
+    let mut all = vec![
+        tool(
+            "get_project",
+            "Overview of the project: media files, sequences and tracks. Call this first.",
+            nothing.clone(),
+        ),
+        tool(
+            "get_sequence",
+            "All tracks and clips of one sequence with their exact settings.",
+            schema_of::<SequenceArgs>(),
+        ),
+        tool(
+            "batch",
+            "Run several editing tools as one undoable step. Either all succeed or none do.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "commands": {
+                        "type": "array",
+                        "description": "Each item has \"op\" set to the name of an editing tool, plus the arguments of that tool.",
+                        "items": {"type": "object", "properties": {"op": {"type": "string"}}, "required": ["op"]}
+                    }
+                },
+                "required": ["commands"]
+            }),
+        ),
+        tool("undo", "Undo the last edit made here.", nothing.clone()),
+        tool("redo", "Redo the last undone edit.", nothing.clone()),
+        tool(
+            "rescan_media",
+            "Look for files that were added to or removed from the project folder.",
+            nothing,
+        ),
+        tool(
+            "smart_edit",
+            "Preview feature: build a rough cut from the footage as a new sequence.",
+            schema_of::<SmartEditOptions>(),
+        ),
+        tool(
+            "create_reels",
+            "Preview feature: find the most engaging moments of a long video and add each one as a vertical sequence with a virality score.",
+            schema_of::<ReelOptions>(),
+        ),
+        tool(
+            "preview_frame",
+            "See what the video looks like at one moment. Returns a picture.",
+            schema_of::<FrameArgs>(),
+        ),
+        tool(
+            "export_video",
+            "Render a sequence to an MP4 file in the exports folder. This can take minutes.",
+            schema_of::<ExportArgs>(),
+        ),
+    ];
+    all.extend(edit_tools());
+    all
+}
+
+fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
+    let args = if args.is_null() { json!({}) } else { args };
+    serde_json::from_value(args).map_err(|e| Error::Other(format!("invalid arguments: {e}")))
+}
+
+pub fn overview(project: &Project) -> Value {
+    json!({
+        "name": project.name,
+        "kind": project.kind,
+        "assets": project.assets.iter().map(|a| json!({
+            "id": a.id, "name": a.name, "kind": a.kind, "duration_ms": a.duration_ms,
+            "width": a.width, "height": a.height, "has_audio": a.has_audio, "missing": a.missing,
+        })).collect::<Vec<_>>(),
+        "sequences": project.sequences.iter().map(|s| json!({
+            "id": s.id, "name": s.name, "width": s.width, "height": s.height, "fps": s.fps,
+            "duration_ms": s.duration_ms(),
+            "virality_score": s.reel.as_ref().map(|r| r.score.total),
+            "tracks_bottom_to_top": s.tracks.iter().map(|t| json!({
+                "id": t.id, "name": t.name, "kind": t.kind, "clips": t.clips.len(), "locked": t.locked,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
+    let done = |v: Value| Ok(ToolOutput::Json(v));
+    match name {
+        "get_project" => {
+            ws.reload_if_changed()?;
+            done(overview(&ws.project))
+        }
+        "get_sequence" => {
+            ws.reload_if_changed()?;
+            let args: SequenceArgs = parse(args)?;
+            done(json!(ws.sequence(&args.sequence_id)?))
+        }
+        "undo" => done(json!({"undone": ws.undo()?})),
+        "redo" => done(json!({"redone": ws.redo()?})),
+        "rescan_media" => {
+            let changes = ws.rescan()?.len();
+            done(json!({"changes": changes, "project": overview(&ws.project)}))
+        }
+        "smart_edit" => {
+            let command = ws.smart_edit(&parse(args)?, |_| {})?;
+            done(json!({"applied": command}))
+        }
+        "create_reels" => {
+            ws.reels(&parse(args)?, |_| {})?;
+            let reels: Vec<Value> = ws
+                .project
+                .sequences
+                .iter()
+                .filter_map(|s| {
+                    let r = s.reel.as_ref()?;
+                    Some(json!({"sequence_id": s.id, "name": s.name, "duration_ms": s.duration_ms(), "score": r.score}))
+                })
+                .collect();
+            done(json!({"reels": reels}))
+        }
+        "preview_frame" => {
+            ws.reload_if_changed()?;
+            let args: FrameArgs = parse(args)?;
+            let temp = tempfile::NamedTempFile::new().map_err(io_err("temporary file"))?;
+            let seq = ws.sequence(&args.sequence_id)?;
+            render::frame(&ws.folder, &ws.project, seq, args.at_ms, 960, temp.path())?;
+            let png = std::fs::read(temp.path()).map_err(io_err("reading the picture"))?;
+            Ok(ToolOutput::Png(png))
+        }
+        "export_video" => {
+            ws.reload_if_changed()?;
+            let args: ExportArgs = parse(args)?;
+            let seq = ws.sequence(&args.sequence_id)?;
+            let name = if args.file_name.is_empty() {
+                format!("{}.mp4", seq.id)
+            } else {
+                args.file_name
+            };
+            if !name.to_ascii_lowercase().ends_with(".mp4") {
+                return other("the file name must end in .mp4");
+            }
+            let target = ws.folder.export_path(&name)?;
+            render::export(
+                &ws.folder,
+                &ws.project,
+                seq,
+                &args.options,
+                &target,
+                &Cancel::default(),
+                |_| {},
+            )?;
+            done(json!({"file": target}))
+        }
+        _ if name == "batch" || !INTERNAL.contains(&name) => {
+            let mut args = if args.is_null() { json!({}) } else { args };
+            let Some(o) = args.as_object_mut() else {
+                return other("arguments must be an object");
+            };
+            o.insert("op".into(), json!(name));
+            let command: Command = serde_json::from_value(args)
+                .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
+            done(json!({"applied": ws.apply(command)?}))
+        }
+        _ => other(format!("unknown tool: {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_get_a_self_contained_schema_for_every_edit() {
+        let specs = specs();
+        let find = |n: &str| specs.iter().find(|s| s.name == n);
+        for name in [
+            "add_clip",
+            "move_clip",
+            "set_transform",
+            "split_clip",
+            "set_keyframes",
+        ] {
+            let tool = find(name).unwrap_or_else(|| panic!("{name} is missing"));
+            assert_eq!(tool.input_schema["type"], "object");
+            assert!(tool.description.len() > 20);
+            let text = tool.input_schema.to_string();
+            assert!(!text.contains("$ref"), "{name}: {text}");
+            assert!(tool.input_schema["properties"].get("op").is_none());
+        }
+        assert!(find("remove_asset").is_none());
+    }
+
+    #[test]
+    fn edits_from_two_programs_on_one_folder_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Workspace::create(dir.path(), "Shared", ProjectKind::Vertical).unwrap();
+        let mut agent = Workspace::open(dir.path()).unwrap();
+        let track = agent.project().sequences[0].tracks[0].id.clone();
+        let text = |start: Ms| json!({"track_id": track, "clip": {"start_ms": start, "duration_ms": 500, "content": {"type": "text", "text": "Hi"}}});
+        call(&mut agent, "add_clip", text(0)).ok().unwrap();
+        call(&mut app, "add_clip", text(1000)).ok().unwrap();
+        assert!(agent.reload_if_changed().unwrap());
+        assert_eq!(agent.project().sequences[0].tracks[0].clips.len(), 2);
+        assert_eq!(app.project(), agent.project());
+    }
+}
