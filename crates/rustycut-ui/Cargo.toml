@@ -1,0 +1,51 @@
+[package]
+name = "rustycut-ui"
+description = "Interface of RustyCut for the web, desktop and mobile apps"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+console_error_panic_hook = "0.1"
+futures = "0.3"
+gloo-net = { version = "0.8", features = ["json"] }
+gloo-timers = { version = "0.4", features = ["futures"] }
+js-sys = "0.3"
+leptos = { version = "0.8", features = ["csr"] }
+rustycut.workspace = true
+serde.workspace = true
+serde-wasm-bindgen = "0.6"
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+    "Blob",
+    "Clipboard",
+    "CloseEvent",
+    "DataTransfer",
+    "Document",
+    "DomRect",
+    "DragEvent",
+    "Element",
+    "File",
+    "FileList",
+    "FontFace",
+    "FontFaceDescriptors",
+    "FontFaceSet",
+    "HtmlDialogElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlMediaElement",
+    "HtmlTextAreaElement",
+    "KeyboardEvent",
+    "Location",
+    "Navigator",
+    "Performance",
+    "PointerEvent",
+    "ResizeObserver",
+    "Storage",
+    "Window",
+]

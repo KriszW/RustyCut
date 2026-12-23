@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/rustycut", "crates/rustycut-cli"]
+members = ["crates/rustycut", "crates/rustycut-cli", "crates/rustycut-ui"]
+# The interface only runs in a browser engine, so it is not part of a plain `cargo build`.
+default-members = ["crates/rustycut", "crates/rustycut-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,3 +21,6 @@ opt-level = 2
 
 [profile.release]
 strip = "debuginfo"
+
+[profile.release.package.rustycut-ui]
+opt-level = "s"
