@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RustyCut",
+  "identifier": "io.github.kriszw.rustycut",
+  "build": {
+    "frontendDist": "../rustycut-ui/dist",
+    "devUrl": "http://localhost:8080",
+    "beforeDevCommand": { "script": "trunk serve --address 0.0.0.0", "cwd": "../rustycut-ui" },
+    "beforeBuildCommand": { "script": "trunk build --release", "cwd": "../rustycut-ui" }
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "RustyCut",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 360,
+        "minHeight": 560,
+        "backgroundColor": "#0f172a",
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self' 'wasm-unsafe-eval'",
+        "style-src": "'self' 'unsafe-inline'",
+        "font-src": "'self' data:",
+        "img-src": "'self' data: blob: asset: http://asset.localhost https: http:",
+        "media-src": "'self' blob: asset: http://asset.localhost https: http:",
+        "connect-src": "'self' ipc: http://ipc.localhost https: http: wss: ws:"
+      },
+      "assetProtocol": {
+        "enable": true,
+        "scope": { "allow": [], "requireLiteralLeadingDot": false }
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Video",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "linux": { "deb": { "depends": ["ffmpeg", "gstreamer1.0-libav", "gstreamer1.0-plugins-good"] } }
+  }
+}
