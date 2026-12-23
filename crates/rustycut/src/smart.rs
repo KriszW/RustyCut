@@ -4,6 +4,7 @@
 //! original sequences are never changed.
 
 use crate::analysis::{Analysis, Segment, Span, captions};
+use crate::command::Command;
 use crate::folder::Folder;
 use crate::media::{Cancel, Result, other};
 use crate::model::*;
@@ -103,11 +104,7 @@ pub fn smart_edit(
     if assets.is_empty() {
         return other("add at least one video or image to the project first");
     }
-    let model = transcribe::installed_model();
-    if options.captions && model.is_none() {
-        return other("captions need the speech model; download it first");
-    }
-    let model = model.filter(|_| options.captions);
+    let model = options.captions.then(require_model).transpose()?;
     let mut analysed = Vec::new();
     for (i, asset) in assets.iter().enumerate() {
         cancel.check()?;
@@ -198,7 +195,9 @@ pub fn plan_smart_edit(
         }
         if let Some(transcript) = piece.analysis.and_then(|a| a.transcript.as_ref()) {
             has_speech |= !transcript.is_empty();
-            add_captions(&mut seq.tracks[1], transcript, piece.span, at, kind);
+            let style = CaptionStyle::default_for(kind);
+            let spoken = spoken_during(&clip, transcript, style.words);
+            place_captions(&mut seq.tracks[1], spoken, &style);
         }
         at += clip.duration_ms;
         seq.tracks[0].clips.push(clip);
@@ -353,37 +352,174 @@ fn snap_to_beats(pieces: &mut Vec<Piece>, beats: &[Ms]) {
     });
 }
 
-fn add_captions(track: &mut Track, transcript: &[Segment], span: Span, at: Ms, kind: ProjectKind) {
-    let (words, size, y) = match kind {
-        ProjectKind::Vertical => (3, 84.0, 0.22),
-        ProjectKind::Horizontal => (7, 60.0, 0.38),
-    };
-    for caption in captions(transcript, words) {
-        let start = caption.start_ms.max(span.start);
-        let end = caption.end_ms.min(span.end);
-        let middle = (caption.start_ms + caption.end_ms) / 2;
-        if middle < span.start || middle >= span.end || end - start < 80 {
-            continue;
-        }
-        let start = (at + start - span.start).max(track.end_ms());
-        let end = at + end - span.start;
-        if end <= start {
-            continue;
-        }
-        let mut clip = Clip::new(
-            start,
-            end - start,
-            ClipContent::Text(TextProps {
-                text: caption.text,
+/// How captions look and where they are.
+struct CaptionStyle {
+    words: usize,
+    y: f64,
+    text: TextProps,
+}
+
+impl CaptionStyle {
+    fn default_for(kind: ProjectKind) -> Self {
+        let (words, size, y) = match kind {
+            ProjectKind::Vertical => (3, 84.0, 0.22),
+            ProjectKind::Horizontal => (7, 60.0, 0.38),
+        };
+        CaptionStyle {
+            words,
+            y,
+            text: TextProps {
                 size,
                 stroke_width: size / 12.0,
                 shadow: true,
                 ..Default::default()
+            },
+        }
+    }
+}
+
+/// What is said during a clip, in timeline positions.
+fn spoken_during(clip: &Clip, transcript: &[Segment], words: usize) -> Vec<Segment> {
+    let Some(media) = clip.media() else {
+        return Vec::new();
+    };
+    let to_timeline =
+        |ms: Ms| clip.start_ms + ((ms - media.source_in_ms) as f64 / media.speed).round() as Ms;
+    captions(transcript, words)
+        .into_iter()
+        .filter_map(|c| {
+            let (start, end) = (to_timeline(c.start_ms), to_timeline(c.end_ms));
+            let middle = (start + end) / 2;
+            let inside = middle >= clip.start_ms && middle < clip.end_ms();
+            let start_ms = start.max(clip.start_ms);
+            let end_ms = end.min(clip.end_ms());
+            (inside && end_ms - start_ms >= 80).then_some(Segment {
+                start_ms,
+                end_ms,
+                text: c.text,
+            })
+        })
+        .collect()
+}
+
+fn place_captions(track: &mut Track, mut spoken: Vec<Segment>, style: &CaptionStyle) {
+    spoken.sort_by_key(|s| s.start_ms);
+    for s in spoken {
+        let start = s.start_ms.max(track.end_ms());
+        if s.end_ms <= start {
+            continue;
+        }
+        let mut clip = Clip::new(
+            start,
+            s.end_ms - start,
+            ClipContent::Text(TextProps {
+                text: s.text,
+                ..style.text.clone()
             }),
         );
-        clip.transform.y = y;
+        clip.transform.y = style.y;
         track.clips.push(clip);
     }
+}
+
+const CAPTION_TRACK: &str = "Captions";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CaptionOptions {
+    /// Empty for the main sequence.
+    pub sequence_id: String,
+    /// Media whose speech is captioned. Empty means every video, but no separate audio files,
+    /// because those are usually music.
+    pub asset_ids: Vec<String>,
+    /// 0 chooses a number that suits the format.
+    pub words_per_caption: usize,
+    /// Vertical position. Leave out to choose one that suits the format.
+    pub y: Option<f64>,
+    /// Text settings that differ from the default style.
+    pub style: TextPatch,
+}
+
+/// Captions for a timeline that already exists, on their own track. An older caption track is
+/// replaced.
+pub fn caption_sequence(
+    folder: &Folder,
+    project: &Project,
+    seq: &Sequence,
+    options: &CaptionOptions,
+) -> Result<Command> {
+    let model = require_model()?;
+    let kind = if seq.height > seq.width {
+        ProjectKind::Vertical
+    } else {
+        ProjectKind::Horizontal
+    };
+    let mut style = CaptionStyle::default_for(kind);
+    if options.words_per_caption > 0 {
+        style.words = options.words_per_caption;
+    }
+    style.y = options.y.unwrap_or(style.y);
+    options.style.apply(&mut style.text);
+
+    let mut spoken = Vec::new();
+    for clip in seq
+        .tracks
+        .iter()
+        .filter(|t| !t.muted)
+        .flat_map(|t| &t.clips)
+    {
+        let Some(asset) = clip.media().and_then(|m| project.asset(&m.asset_id)) else {
+            continue;
+        };
+        let chosen = if options.asset_ids.is_empty() {
+            asset.kind == AssetKind::Video
+        } else {
+            options.asset_ids.contains(&asset.id)
+        };
+        if chosen && asset.has_audio && !clip.audio.muted {
+            let transcript = folder.analysis(asset, Some(&model))?.transcript;
+            spoken.extend(spoken_during(
+                clip,
+                &transcript.unwrap_or_default(),
+                style.words,
+            ));
+        }
+    }
+    let mut track = Track::new(CAPTION_TRACK, TrackKind::Visual);
+    place_captions(&mut track, spoken, &style);
+    if track.clips.is_empty() {
+        return other("no speech was found in this sequence");
+    }
+    let mut commands: Vec<Command> = seq
+        .tracks
+        .iter()
+        .filter(|t| t.name == CAPTION_TRACK)
+        .map(|t| Command::RemoveTrack {
+            track_id: t.id.clone(),
+        })
+        .collect();
+    commands.push(Command::AddTrack {
+        sequence_id: seq.id.clone(),
+        track,
+        index: None,
+    });
+    Ok(Command::batch("Add captions", commands))
+}
+
+/// What is said in a media file.
+pub fn transcript(folder: &Folder, asset: &Asset) -> Result<Vec<Segment>> {
+    if !asset.has_audio {
+        return other(format!("{} has no sound", asset.name));
+    }
+    let analysis = folder.analysis(asset, Some(&require_model()?))?;
+    Ok(analysis.transcript.unwrap_or_default())
+}
+
+fn require_model() -> Result<std::path::PathBuf> {
+    transcribe::installed_model().map_or_else(
+        || other("this needs the speech model, which has not been downloaded yet"),
+        Ok,
+    )
 }
 
 pub fn reels(
@@ -423,12 +559,13 @@ pub fn reels(
         .enumerate()
         .map(|(i, (span, score))| {
             let mut seq = Sequence::new(reel_title(&analysis, span, i), ProjectKind::Vertical);
-            seq.tracks[0]
-                .clips
-                .push(media_clip(asset, 0, span, Fit::Cover));
+            let clip = media_clip(asset, 0, span, Fit::Cover);
             if let Some(t) = analysis.transcript.as_ref().filter(|_| options.captions) {
-                add_captions(&mut seq.tracks[1], t, span, 0, ProjectKind::Vertical);
+                let style = CaptionStyle::default_for(ProjectKind::Vertical);
+                let spoken = spoken_during(&clip, t, style.words);
+                place_captions(&mut seq.tracks[1], spoken, &style);
             }
+            seq.tracks[0].clips.push(clip);
             seq.reel = Some(ReelInfo {
                 source_asset_id: asset.id.clone(),
                 source_start_ms: span.start,
@@ -659,7 +796,6 @@ impl<'a> Listener<'a> {
 mod tests {
     use super::*;
     use crate::analysis::WINDOW_MS;
-    use crate::command::Command;
 
     fn asset(id: &str, duration_ms: Ms) -> Asset {
         Asset {
@@ -796,5 +932,41 @@ mod tests {
                 .iter()
                 .all(|r| r != "Strong words in the first seconds")
         );
+    }
+
+    #[test]
+    fn captions_follow_trimming_and_speed() {
+        let said = [Segment {
+            start_ms: 1000,
+            end_ms: 5000,
+            text: "aaa bbb ccc ddd".into(),
+        }];
+        let a = asset("a", 10_000);
+        // Shows 2.0 to 6.0 s of the source at double speed, starting at 10 s.
+        let mut clip = media_clip(
+            &a,
+            10_000,
+            Span {
+                start: 2000,
+                end: 4000,
+            },
+            Fit::Cover,
+        );
+        let ClipContent::Media(m) = &mut clip.content else {
+            unreachable!()
+        };
+        m.speed = 2.0;
+        let mut track = Track::new("t", TrackKind::Visual);
+        place_captions(
+            &mut track,
+            spoken_during(&clip, &said, 1),
+            &CaptionStyle::default_for(ProjectKind::Vertical),
+        );
+        let got: Vec<_> = track
+            .clips
+            .iter()
+            .map(|c| (c.start_ms, c.end_ms()))
+            .collect();
+        assert_eq!(got, [(10_000, 10_500), (10_500, 11_000), (11_000, 11_500)]);
     }
 }

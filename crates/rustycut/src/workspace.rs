@@ -8,7 +8,7 @@ use crate::folder::{Folder, PROJECT_FILE, parse_project};
 use crate::media::{Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::render::{self, ExportOptions};
-use crate::smart::{self, ReelOptions, SmartEditOptions};
+use crate::smart::{self, CaptionOptions, ReelOptions, SmartEditOptions};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -215,6 +215,11 @@ struct SequenceArgs {
     sequence_id: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct TranscriptArgs {
+    asset_id: String,
+}
+
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(default)]
 struct FrameArgs {
@@ -319,6 +324,16 @@ pub fn specs() -> Vec<ToolSpec> {
             nothing,
         ),
         tool(
+            "get_transcript",
+            "What is said in a video or audio file, with times in the source file. The first call for a file can take a while.",
+            schema_of::<TranscriptArgs>(),
+        ),
+        tool(
+            "add_captions",
+            "Add captions for everything that is said in a sequence, on a track named Captions. Replaces an existing caption track.",
+            schema_of::<CaptionOptions>(),
+        ),
+        tool(
             "smart_edit",
             "Preview feature: build a rough cut from the footage as a new sequence.",
             schema_of::<SmartEditOptions>(),
@@ -385,9 +400,36 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             let changes = ws.rescan()?.len();
             done(json!({"changes": changes, "project": overview(&ws.project)}))
         }
+        "get_transcript" => {
+            ws.reload_if_changed()?;
+            let args: TranscriptArgs = parse(args)?;
+            let asset = ws
+                .project
+                .asset(&args.asset_id)
+                .ok_or_else(|| Error::Other(format!("asset not found: {}", args.asset_id)))?;
+            done(json!({"segments": smart::transcript(&ws.folder, asset)?}))
+        }
+        "add_captions" => {
+            ws.reload_if_changed()?;
+            let options: CaptionOptions = parse(args)?;
+            let seq = ws.sequence(&options.sequence_id)?;
+            let command = smart::caption_sequence(&ws.folder, &ws.project, seq, &options)?;
+            let sequence_id = seq.id.clone();
+            ws.apply(command)?;
+            let track = ws.sequence(&sequence_id)?.tracks.last();
+            done(json!({
+                "track_id": track.map(|t| &t.id),
+                "captions": track.map(|t| t.clips.len()),
+            }))
+        }
         "smart_edit" => {
-            let command = ws.smart_edit(&parse(args)?, |_| {})?;
-            done(json!({"applied": command}))
+            ws.smart_edit(&parse(args)?, |_| {})?;
+            let seq = ws.project.sequences.last().expect("one was just added");
+            done(json!({
+                "sequence_id": seq.id,
+                "duration_ms": seq.duration_ms(),
+                "clips": seq.tracks[0].clips.len(),
+            }))
         }
         "create_reels" => {
             ws.reels(&parse(args)?, |_| {})?;
