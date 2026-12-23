@@ -13,6 +13,8 @@ pub mod svg;
 #[cfg(feature = "native")]
 pub mod analysis;
 #[cfg(feature = "native")]
+pub mod folder;
+#[cfg(feature = "native")]
 pub mod media;
 #[cfg(feature = "native")]
 pub mod transcribe;
