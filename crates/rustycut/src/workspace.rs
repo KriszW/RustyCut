@@ -8,6 +8,7 @@ use crate::folder::{Folder, PROJECT_FILE, parse_project};
 use crate::media::{Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::render::{self, ExportOptions};
+use crate::skills::{self, Skill};
 use crate::smart::{self, CaptionOptions, ReelOptions, SmartEditOptions};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Deserialize;
@@ -147,6 +148,11 @@ impl Workspace {
         Ok(changes)
     }
 
+    /// Skills that can be used in this project.
+    pub fn skills(&self) -> Vec<Skill> {
+        skills::available(&self.project, &skills::installed())
+    }
+
     /// The requested sequence, or the main one for an empty id.
     pub fn sequence(&self, id: &str) -> Result<&Sequence> {
         if id.is_empty() {
@@ -213,6 +219,12 @@ const INTERNAL: &[&str] = &[
 struct SequenceArgs {
     /// Empty for the main sequence.
     sequence_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SkillArgs {
+    /// Name of the skill, without a slash.
+    name: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -301,6 +313,11 @@ pub fn specs() -> Vec<ToolSpec> {
             schema_of::<SequenceArgs>(),
         ),
         tool(
+            "use_skill",
+            "Read the instructions of a skill. Do this before starting work that matches the description of a skill.",
+            schema_of::<SkillArgs>(),
+        ),
+        tool(
             "batch",
             "Run several editing tools as one undoable step. Either all succeed or none do.",
             json!({
@@ -363,7 +380,9 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args).map_err(|e| Error::Other(format!("invalid arguments: {e}")))
 }
 
-pub fn overview(project: &Project) -> Value {
+/// A short description of the project, its content and the skills that can be used.
+pub fn overview(ws: &Workspace) -> Value {
+    let project = &ws.project;
     json!({
         "name": project.name,
         "kind": project.kind,
@@ -379,6 +398,9 @@ pub fn overview(project: &Project) -> Value {
                 "id": t.id, "name": t.name, "kind": t.kind, "clips": t.clips.len(), "locked": t.locked,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
+        "skills": ws.skills().iter().map(|s| json!({
+            "name": s.name, "description": s.description,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -387,18 +409,26 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
     match name {
         "get_project" => {
             ws.reload_if_changed()?;
-            done(overview(&ws.project))
+            done(overview(ws))
         }
         "get_sequence" => {
             ws.reload_if_changed()?;
             let args: SequenceArgs = parse(args)?;
             done(json!(ws.sequence(&args.sequence_id)?))
         }
+        "use_skill" => {
+            ws.reload_if_changed()?;
+            let args: SkillArgs = parse(args)?;
+            match ws.skills().into_iter().find(|s| s.name == args.name) {
+                Some(s) => done(json!({"name": s.name, "instructions": s.instructions})),
+                None => other(format!("skill not found: {}", args.name)),
+            }
+        }
         "undo" => done(json!({"undone": ws.undo()?})),
         "redo" => done(json!({"redone": ws.redo()?})),
         "rescan_media" => {
             let changes = ws.rescan()?.len();
-            done(json!({"changes": changes, "project": overview(&ws.project)}))
+            done(json!({"changes": changes, "project": overview(ws)}))
         }
         "get_transcript" => {
             ws.reload_if_changed()?;
@@ -514,6 +544,25 @@ mod tests {
             assert!(tool.input_schema["properties"].get("op").is_none());
         }
         assert!(find("remove_asset").is_none());
+    }
+
+    /// Built-in skills name tools and settings, which must keep existing.
+    #[test]
+    fn built_in_skills_only_mention_things_that_exist() {
+        let known: String = specs()
+            .iter()
+            .map(|s| format!("\"{}\" {}", s.name, s.input_schema))
+            .collect();
+        for skill in skills::built_in() {
+            let quoted = skill.instructions.split('`').skip(1).step_by(2);
+            for word in quoted.filter(|w| w.chars().all(|c| c.is_ascii_lowercase() || c == '_')) {
+                assert!(
+                    known.contains(&format!("\"{word}\"")),
+                    "{} mentions {word}",
+                    skill.name
+                );
+            }
+        }
     }
 
     #[test]

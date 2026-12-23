@@ -125,9 +125,11 @@ enum Cmd {
     Assistant {
         #[command(flatten)]
         target: Target,
-        /// The instruction, or - to read a JSON request from standard input
+        /// The instruction, which can start with /skill-name, or - to read a JSON request from standard input
         message: String,
     },
+    /// Print the installed skills as JSON
+    Skills,
     /// Print the details of a media file
     Probe {
         file: PathBuf,
@@ -261,6 +263,7 @@ fn run(command: Cmd) -> Result<()> {
             }
             print(json!(answer));
         }
+        Cmd::Skills => print(json!(rustycut::skills::installed())),
         Cmd::Probe { file, relative } => {
             let relative = relative.unwrap_or_else(|| {
                 file.file_name()

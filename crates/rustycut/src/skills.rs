@@ -125,14 +125,13 @@ pub fn built_in() -> Vec<Skill> {
 /// Every skill that can be used in a project, sorted by name. A skill in the project replaces an
 /// installed one with the same name, and an installed one replaces a built-in one.
 pub fn available(project: &Project, installed: &[Skill]) -> Vec<Skill> {
+    merge(&project.skills, installed)
+}
+
+/// Like [`available`], for when no project is open.
+pub fn merge(project: &[Skill], installed: &[Skill]) -> Vec<Skill> {
     let mut all: Vec<Skill> = Vec::new();
-    for skill in project
-        .skills
-        .iter()
-        .chain(installed)
-        .cloned()
-        .chain(built_in())
-    {
+    for skill in project.iter().chain(installed).cloned().chain(built_in()) {
         if all.iter().all(|s| s.name != skill.name) {
             all.push(skill);
         }

@@ -2,6 +2,7 @@
 
 use crate::media::{Result, other};
 use crate::model::ProjectKind;
+use crate::skills::{self, Skill};
 use crate::workspace::{self, ToolOutput, Workspace};
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -13,7 +14,8 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 const INSTRUCTIONS: &str = "RustyCut edits videos. A project is a folder: every media file in it \
 belongs to the project. Open or create a project, call get_project, then edit with the tools. \
 Times are in milliseconds. Clips on one track cannot overlap; tracks later in the list are drawn \
-on top. Use preview_frame to check the result and export_video to render it.";
+on top. Skills hold instructions for common jobs: if one matches the task, read it with \
+use_skill first. Use preview_frame to check the result and export_video to render it.";
 
 pub struct Server {
     workspace: Option<Workspace>,
@@ -59,13 +61,29 @@ impl Server {
                     .unwrap_or(&VERSIONS[0]);
                 json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "prompts": {}},
                     "serverInfo": {"name": "rustycut", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": INSTRUCTIONS,
                 })
             }
             "ping" => json!({}),
             "tools/list" => json!({"tools": tools()}),
+            "prompts/list" => json!({"prompts": self.prompts()}),
+            "prompts/get" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let Some(skill) = self.skills().into_iter().find(|s| s.name == name) else {
+                    return Some(failure(id, -32602, format!("skill not found: {name}")));
+                };
+                let request = params["arguments"]["request"].as_str().unwrap_or_default();
+                let text = format!("{}\n\n{request}", skill.instructions);
+                json!({
+                    "description": skill.description,
+                    "messages": [{
+                        "role": "user",
+                        "content": {"type": "text", "text": text.trim_end()},
+                    }],
+                })
+            }
             "tools/call" => {
                 let Some(name) = params["name"].as_str() else {
                     return Some(failure(id, -32602, "the tool name is missing".into()));
@@ -92,6 +110,31 @@ impl Server {
         Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
     }
 
+    fn skills(&self) -> Vec<Skill> {
+        match &self.workspace {
+            Some(ws) => ws.skills(),
+            None => skills::merge(&[], &skills::installed()),
+        }
+    }
+
+    /// Skills are also offered as prompts, which many clients show as slash commands.
+    fn prompts(&self) -> Vec<Value> {
+        self.skills()
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "description": s.description,
+                    "arguments": [{
+                        "name": "request",
+                        "description": "What to do with this skill",
+                        "required": false,
+                    }],
+                })
+            })
+            .collect()
+    }
+
     fn call(&mut self, name: &str, args: Value) -> Result<ToolOutput> {
         match name {
             "create_project" | "open_project" => {
@@ -109,7 +152,7 @@ impl Server {
                     let name = args["name"].as_str().unwrap_or("Untitled");
                     Workspace::create(&path, name, kind)?
                 };
-                let overview = workspace::overview(ws.project());
+                let overview = workspace::overview(&ws);
                 self.workspace = Some(ws);
                 Ok(ToolOutput::Json(overview))
             }
