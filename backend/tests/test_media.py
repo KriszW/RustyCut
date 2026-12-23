@@ -1,0 +1,129 @@
+import subprocess
+from pathlib import Path
+
+from .conftest import Person, wait_for
+from .test_live import first_track
+
+
+def media_link(person: Person, project: str, asset: str, variant: str) -> str:
+    query = person.request("GET", f"/projects/{project}")["media_query"]
+    return f"/api/projects/{project}/media/{asset}/{variant}?{query}"
+
+
+def test_upload_edit_and_export(anna: Person, video: Path, tmp_path: Path):
+    project = anna.create_project("horizontal")
+    with anna.live(project) as a:
+        asset = anna.upload(project, video, piece=50_000)
+        assert (asset["kind"], asset["width"], asset["path"]) == ("video", 320, "clip.mp4")
+        assert a.receive("applied")["command"]["asset"]["id"] == asset["id"]
+        media = {"type": "media", "asset_id": asset["id"], "source_in_ms": 1000}
+        clip = {"start_ms": 0, "duration_ms": 1500, "content": media}
+        a.apply({"op": "add_clip", "track_id": first_track(a.project), "clip": clip})
+        a.receive("applied")
+    wait_for(
+        lambda: anna.request("GET", f"/projects/{project}")["media"][0]["status"],
+        lambda status: status != "preparing",
+    )
+
+    original = anna.client.get(media_link(anna, project, asset["id"], "original"))
+    assert original.content == video.read_bytes()
+    part = anna.client.get(
+        media_link(anna, project, asset["id"], "proxy"), headers={"Range": "bytes=0-99"}
+    )
+    assert (part.status_code, len(part.content)) == (206, 100)
+    thumbnail = anna.client.get(media_link(anna, project, asset["id"], "thumbnail"))
+    assert thumbnail.headers["content-type"] == "image/jpeg"
+
+    job = anna.finish_job(project, "export", quality="draft")
+    assert (job["status"], job["progress"]) == ("done", 100), job
+    query = anna.request("GET", f"/projects/{project}")["media_query"]
+    answer = anna.client.get(f"/api/projects/{project}/jobs/{job['id']}/file?{query}")
+    assert 'filename="Holiday.mp4"' in answer.headers["content-disposition"]
+    file = tmp_path / "export.mp4"
+    file.write_bytes(answer.content)
+    probe = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]
+    seconds = float(subprocess.run([*probe, file], capture_output=True, check=True).stdout)
+    assert abs(seconds - 1.5) < 0.05
+
+    folder = anna.client.app.state.rustycut.settings.projects_dir / project
+    assert folder.exists()
+    anna.request("DELETE", f"/projects/{project}", 204)
+    assert not folder.exists()
+
+
+def test_media_links_cannot_be_forged_or_reused(anna: Person, video: Path):
+    mine, other = anna.create_project(), anna.create_project()
+    asset = anna.upload(mine, video)
+    link = media_link(anna, mine, asset["id"], "original")
+    assert anna.client.get(link).status_code == 200
+    assert anna.client.get(link[:-1] + ("0" if link[-1] != "0" else "1")).status_code == 403
+    assert anna.client.get(link.replace("expires=", "expires=9")).status_code == 403
+    assert anna.client.get(link.replace(mine, other)).status_code == 403
+    foreign = media_link(anna, other, asset["id"], "original")
+    assert anna.client.get(foreign).status_code == 404
+
+
+def test_interrupted_uploads_continue(anna: Person, video: Path):
+    project = anna.create_project()
+    data = video.read_bytes()
+    body = {"file_name": "clip.mp4", "size": len(data)}
+    path = f"/projects/{project}/uploads"
+    first = anna.request("POST", path, 201, json=body)
+    anna.request("PUT", f"{path}/{first['id']}?offset=0", content=data[:1000])
+    again = anna.request("POST", path, 201, json=body)
+    assert (again["id"], again["received"]) == (first["id"], 1000)
+    anna.request("PUT", f"{path}/{first['id']}?offset=500", 409, content=data[500:])
+    anna.request("PUT", f"{path}/{first['id']}?offset=1000", 413, content=data)
+    done = anna.request("PUT", f"{path}/{first['id']}?offset=1000", content=data[1000:])
+    assert done["asset"]["size_bytes"] == len(data)
+
+
+def test_dangerous_or_broken_files_are_refused(anna: Person, video: Path, tmp_path: Path):
+    project = anna.create_project()
+    path = f"/projects/{project}/uploads"
+    anna.request("POST", path, 415, json={"file_name": "page.html", "size": 5})
+
+    # A playlist dressed up as a video would let people read files from the server.
+    fake = tmp_path / "fake.mp4"
+    fake.write_text(f"ffconcat version 1.0\nfile '{video.as_posix()}'\n")
+    playlist = tmp_path / "playlist.mp4"
+    playlist.write_text(f"#EXTM3U\n#EXTINF:4,\n{video.as_uri()}\n#EXT-X-ENDLIST\n")
+    for file in (fake, playlist):
+        body = {"file_name": file.name, "size": file.stat().st_size}
+        upload = anna.request("POST", path, 201, json=body)
+        anna.request("PUT", f"{path}/{upload['id']}?offset=0", 422, content=file.read_bytes())
+
+    escaping = tmp_path / "x.mp4"
+    escaping.write_bytes(video.read_bytes())
+    body = {"file_name": "../../evil:name.mp4", "size": escaping.stat().st_size}
+    upload = anna.request("POST", path, 201, json=body)
+    url = f"{path}/{upload['id']}?offset=0"
+    asset = anna.request("PUT", url, content=escaping.read_bytes())["asset"]
+    assert asset["path"] == "evil_name.mp4"
+    assert anna.upload(project, escaping.rename(tmp_path / "evil_name.mp4"))["path"] == (
+        "evil_name (2).mp4"
+    )
+
+
+def test_smart_edit_and_reels_become_editable_sequences(anna: Person, video: Path):
+    project = anna.create_project()
+    asset = anna.upload(project, video)
+    job = anna.finish_job(project, "smart_edit")
+    assert job["status"] == "done", job
+    options = {"asset_id": asset["id"], "count": 1, "min_ms": 1000, "max_ms": 3000}
+    job = anna.finish_job(project, "reels", **options)
+    assert job["status"] == "done", job
+    with anna.live(project) as a:
+        main, smart, reel = a.project["sequences"]
+        assert (main["name"], smart["name"]) == ("Main", "Smart edit")
+        assert [reel["id"]] == job["result"]["sequence_ids"]
+        assert 0 <= reel["reel"]["score"]["total"] <= 100
+        clip = reel["tracks"][0]["clips"][0]["id"]
+        a.apply({"op": "set_transform", "clip_id": clip, "patch": {"scale": 1.2}})
+        assert a.receive("applied")
+
+
+def test_failed_jobs_explain_why(anna: Person):
+    project = anna.create_project()
+    assert "empty" in anna.finish_job(project, "export")["error"]
+    assert "not set up" in anna.finish_job(project, "assistant", message="hi")["error"]

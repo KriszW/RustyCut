@@ -1,0 +1,140 @@
+import pytest
+from starlette.websockets import WebSocketDisconnect
+
+from rustycut_server import actors
+
+from .conftest import Person, wait_for
+
+
+def text_clip(track_id: str, start: int = 0, clip_id: str = "", text: str = "Hi") -> dict:
+    return {
+        "op": "add_clip",
+        "track_id": track_id,
+        "clip": {
+            "id": clip_id,
+            "start_ms": start,
+            "duration_ms": 1000,
+            "content": {"type": "text", "text": text},
+        },
+    }
+
+
+def first_track(project: dict) -> str:
+    return project["sequences"][0]["tracks"][0]["id"]
+
+
+def clips(project: dict) -> list[dict]:
+    return project["sequences"][0]["tracks"][0]["clips"]
+
+
+def test_people_see_each_others_edits_and_position(anna: Person):
+    project = anna.create_project()
+    ben = anna.invite("Ben", project_id=project)
+    with anna.live(project) as a, ben.live(project) as b:
+        joined = a.receive("joined")["member"]
+        assert joined["name"] == "Ben"
+        assert b.welcome["members"][0]["name"] == "Anna"
+        assert joined["color"] != b.welcome["members"][0]["color"]
+
+        request = a.apply(text_clip(first_track(a.project)))
+        seen_by_a, seen_by_b = a.receive("applied"), b.receive("applied")
+        assert seen_by_a == seen_by_b
+        assert (seen_by_b["request_id"], seen_by_b["author"]) == (request, "Anna")
+        # The engine fills in ids, so everybody gets the same ones.
+        assert seen_by_b["command"]["clip"]["id"].startswith("clip_")
+
+        presence = {"sequence_id": "s", "playhead_ms": 1200, "clip_id": "", "pointer": [0.1, 0.2]}
+        b.socket.send_json({"type": "presence", "presence": presence})
+        moved = a.receive("presence")
+        assert (moved["member_id"], moved["presence"]) == (joined["id"], presence)
+    # Both left. Edits are still there for the next person.
+    with ben.live(project) as b:
+        assert len(clips(b.project)) == 1
+
+
+def test_edits_from_several_people_get_one_order(anna: Person):
+    project = anna.create_project()
+    ben = anna.invite("Ben", project_id=project)
+    with anna.live(project) as a, ben.live(project) as b:
+        track = first_track(a.project)
+        for i in range(20):
+            a.apply(text_clip(track, i * 2000))
+            b.apply(text_clip(track, i * 2000 + 1000))
+        orders = [[live.receive("applied") for _ in range(40)] for live in (a, b)]
+        assert orders[0] == orders[1]
+        assert [m["revision"] for m in orders[0]] == list(range(1, 41))
+
+
+def test_impossible_edits_are_rejected_for_the_sender_only(anna: Person):
+    project = anna.create_project()
+    with anna.live(project) as a:
+        track = first_track(a.project)
+        a.apply(text_clip(track))
+        a.receive("applied")
+        request = a.apply(text_clip(track, 500))
+        rejected = a.receive("rejected")
+        assert rejected["request_id"] == request
+        assert "overlap" in rejected["error"]
+        a.apply({"op": "add_clip", "nonsense": True})
+        assert a.receive("rejected")
+        a.apply(text_clip(track, 5000))
+        assert a.receive("applied")["revision"] == 2
+
+
+def test_an_edit_sent_again_after_a_reconnect_is_applied_once(anna: Person):
+    project = anna.create_project()
+    with anna.live(project) as a:
+        edit = text_clip(first_track(a.project))
+        a.apply(edit, "same-request")
+        a.receive("applied")
+    with anna.live(project) as a:
+        a.apply(edit, "same-request")
+        assert a.receive("duplicate")["request_id"] == "same-request"
+        assert len(clips(a.project)) == 1
+
+
+def test_viewers_cannot_edit_and_removed_people_are_disconnected(anna: Person):
+    project = anna.create_project()
+    ben = anna.invite("Ben", project_id=project, role="viewer")
+    with ben.live(project) as b:
+        assert b.welcome["can_edit"] is False
+        b.apply(text_clip(first_track(b.project)))
+        assert "only view" in b.receive("rejected")["error"]
+        anna.request("DELETE", f"/projects/{project}/members/{ben.id}", 204)
+        with pytest.raises(WebSocketDisconnect):
+            b.receive("never")
+    with pytest.raises(WebSocketDisconnect) as closed, ben.live(project):
+        pass
+    assert closed.value.code == 4403
+
+
+def test_a_crashed_engine_loses_nothing(anna: Person):
+    """Edits are in the database before anybody hears about them."""
+    project = anna.create_project()
+    system = anna.client.app.state.rustycut.actors
+    with anna.live(project) as a:
+        track = first_track(a.project)
+        a.apply(text_clip(track))
+        a.receive("applied")
+        system._actors[project][0]._engine._process.kill()
+        a.apply(text_clip(track, 3000), "after-crash")
+        with pytest.raises(WebSocketDisconnect):
+            a.receive("applied")
+    with anna.live(project) as a:
+        assert (a.welcome["revision"], len(clips(a.project))) == (1, 1)
+        a.apply(text_clip(track, 3000), "after-crash")
+        assert a.receive("applied")["revision"] == 2
+
+
+def test_idle_actors_save_and_stop(anna: Person, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(actors, "SAVE_AFTER_SECONDS", 0.05)
+    monkeypatch.setattr(actors, "IDLE_SECONDS", 0.05)
+    project = anna.create_project()
+    with anna.live(project) as a:
+        a.apply({"op": "rename_project", "name": "Renamed"})
+        a.receive("applied")
+    system = anna.client.app.state.rustycut.actors
+    wait_for(lambda: system.is_running(project), lambda running: not running, 10)
+    assert anna.request("GET", "/projects")[0]["name"] == "Renamed"
+    with anna.live(project) as a:
+        assert (a.project["name"], a.welcome["revision"]) == ("Renamed", 1)
