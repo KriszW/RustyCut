@@ -104,8 +104,8 @@ class Edit(Base):
 class MediaFile(Base):
     __tablename__ = "media_files"
 
+    project_id: Mapped[str] = mapped_column(_cascade("projects.id"), primary_key=True)
     asset_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    project_id: Mapped[str] = mapped_column(_cascade("projects.id"), index=True)
     path: Mapped[str] = mapped_column(String(1024))
     kind: Mapped[str] = mapped_column(String(10))
     status: Mapped[str] = mapped_column(String(10), default="preparing")
@@ -122,6 +122,8 @@ class Upload(Base):
     user_id: Mapped[str] = mapped_column(_cascade("users.id"))
     file_name: Mapped[str] = mapped_column(String(255))
     size: Mapped[int] = mapped_column(BigInteger)
+    asset_id: Mapped[str | None] = mapped_column(String(64))
+    """Set when the file belongs to an asset that an imported project already has."""
     created_at: Mapped[datetime] = mapped_column(default=now)
 
 

@@ -9,9 +9,9 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
-from .actors import Apply
+from .actors import Apply, Snapshot
 from .deps import Access, App, AppState, Db, Editor
 from .engine import EngineError, run_cli
 from .models import MediaFile, Upload, new_id
@@ -67,10 +67,20 @@ def _received(app: App, upload: Upload) -> int:
     return file.stat().st_size if file.exists() else 0
 
 
+async def _missing_asset(app: App, project_id: str, asset_id: str) -> dict:
+    document = await app.actors.ask(project_id, Snapshot())
+    for asset in document["assets"]:
+        if asset["id"] == asset_id and asset["missing"]:
+            return asset
+    raise HTTPException(409, "This project is not waiting for that file.")
+
+
 @router.post("/projects/{project_id}/uploads", status_code=201)
 async def start_upload(body: UploadIn, app: AppState, db: Db, access: Editor) -> UploadOut:
     """Repeating the request for the same file continues an interrupted upload."""
     name = safe_name(body.file_name)
+    if body.asset_id:
+        await _missing_asset(app, access.project.id, body.asset_id)
     if body.size > app.settings.max_upload_gb * 1e9:
         raise HTTPException(413, f"Files can have at most {app.settings.max_upload_gb:g} GB.")
     upload = await db.scalar(
@@ -79,6 +89,7 @@ async def start_upload(body: UploadIn, app: AppState, db: Db, access: Editor) ->
             Upload.user_id == access.user.id,
             Upload.file_name == name,
             Upload.size == body.size,
+            Upload.asset_id == body.asset_id,
         )
     )
     if upload is None:
@@ -87,6 +98,7 @@ async def start_upload(body: UploadIn, app: AppState, db: Db, access: Editor) ->
             user_id=access.user.id,
             file_name=name,
             size=body.size,
+            asset_id=body.asset_id,
         )
         db.add(upload)
         await db.commit()
@@ -121,41 +133,58 @@ async def upload_piece(
     return UploadOut(id=upload_id, received=received, size=received, asset=asset)
 
 
-async def _finish(app: App, db: Db, access: Access, upload: Upload) -> dict:
-    """Checks the file and makes it part of the project."""
-    folder = app.settings.projects_dir / access.project.id
-    partial = _partial(app, upload)
-    stem, extension = Path(upload.file_name).stem, Path(upload.file_name).suffix
-    # The name is reserved by creating the file, so two uploads never get the same one.
+def _reserve(folder: Path, file_name: str) -> str:
+    """Finds a free name. Creating the file makes sure that nobody else gets the same one."""
+    stem, extension = Path(file_name).stem, Path(file_name).suffix
     number = 1
     while True:
-        name = upload.file_name if number == 1 else f"{stem} ({number}){extension}"
-        target = folder / name
+        name = file_name if number == 1 else f"{stem} ({number}){extension}"
         try:
-            target.touch(exist_ok=False)
-            break
+            (folder / name).touch(exist_ok=False)
+            return name
         except FileExistsError:
             number += 1
-    partial.replace(target)
+
+
+async def _finish(app: App, db: Db, access: Access, upload: Upload) -> dict:
+    """Checks the file and makes it part of the project."""
     project_id = access.project.id
+    folder = app.settings.projects_dir / project_id
+    known = None
+    if upload.asset_id:
+        known = await _missing_asset(app, project_id, upload.asset_id)
+        # The engine only accepts paths that stay inside the folder.
+        path = known["path"]
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+    else:
+        path = _reserve(folder, upload.file_name)
+    target = folder / path
+    partial = _partial(app, upload)
+    await db.delete(upload)
+    await db.commit()
     try:
-        asset = await run_cli(app.settings, "probe", str(target), f"--relative={name}")
-        asset["id"] = f"ast_{new_id()[:12]}"
+        # Checked before it gets its final name, so a bad file never becomes part of a project.
+        checked = partial.with_suffix(target.suffix)
+        partial.replace(checked)
+        asset = await run_cli(app.settings, "probe", str(checked), f"--relative={path}")
+        checked.replace(target)
+        asset |= {
+            "id": known["id"] if known else f"ast_{new_id()[:12]}",
+            "name": known["name"] if known else path,
+        }
         media = MediaFile(
-            asset_id=asset["id"], project_id=project_id, path=name, kind=asset["kind"]
+            asset_id=asset["id"], project_id=project_id, path=path, kind=asset["kind"]
         )
         db.add(media)
-        await db.delete(upload)
         await db.commit()
-        await app.actors.ask(
-            project_id, Apply(command={"op": "add_asset", "asset": asset}, author=access.user.name)
-        )
+        command = {"op": "update_asset" if known else "add_asset", "asset": asset}
+        await app.actors.ask(project_id, Apply(command=command, author=access.user.name))
     except EngineError as e:
+        checked.unlink(missing_ok=True)
         target.unlink(missing_ok=True)
-        if not await db.get(Upload, upload.id):
-            await db.delete(media)
-        else:
-            await db.delete(upload)
+        await db.execute(
+            delete(MediaFile).where(MediaFile.project_id == project_id, MediaFile.path == path)
+        )
         await db.commit()
         raise HTTPException(422, "This file is damaged or not a supported format.") from e
     app.jobs.prepare_media(project_id, asset["id"], target, folder / ".rustycut")
@@ -174,8 +203,8 @@ async def serve_media(
 ) -> FileResponse:
     if not media_query_valid(app.settings.secret_key, project_id, expires, signature):
         raise HTTPException(403, "This link has expired.")
-    media = await db.get(MediaFile, asset_id)
-    if media is None or media.project_id != project_id:
+    media = await db.get(MediaFile, (project_id, asset_id))
+    if media is None:
         raise HTTPException(404, "File not found.")
     folder = app.settings.projects_dir / project_id
     cache = folder / ".rustycut"

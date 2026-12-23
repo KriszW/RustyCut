@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from .actors import Disconnect
 from .deps import AppState, CurrentUser, Db, Editor, Owner, Viewer
-from .engine import Engine
+from .engine import Engine, EngineError
 from .models import Job, MediaFile, Member, Project, User, now
 from .schemas import (
     JobIn,
@@ -51,10 +51,21 @@ async def list_projects(db: Db, user: CurrentUser) -> list[ProjectOut]:
 async def create_project(body: ProjectIn, app: AppState, db: Db, user: CurrentUser) -> ProjectOut:
     engine = await Engine.start(app.settings)
     try:
-        document = await engine.request("new", name=body.name, kind=body.kind)
+        if body.document is None:
+            document = await engine.request("new", name=body.name, kind=body.kind)
+        else:
+            for asset in body.document.get("assets", []):
+                asset["missing"] = True
+            # Opening checks the whole document.
+            await engine.request("open", project=body.document)
+            document = await engine.request("snapshot")
+    except (EngineError, AttributeError, TypeError) as e:
+        raise HTTPException(422, f"This project cannot be imported: {e}") from e
     finally:
         await engine.close()
-    project = Project(name=body.name, kind=body.kind, document=document, updated_at=now())
+    project = Project(
+        name=document["name"], kind=document["kind"], document=document, updated_at=now()
+    )
     db.add(project)
     await db.flush()
     db.add(Member(project_id=project.id, user_id=user.id, role="owner"))

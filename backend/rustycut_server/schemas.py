@@ -71,6 +71,8 @@ class InviteOut(BaseModel):
 class ProjectIn(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     kind: Literal["vertical", "horizontal"]
+    document: dict[str, Any] | None = None
+    """An existing project to import. Its media has to be uploaded afterwards."""
 
 
 class ProjectOut(BaseModel):
@@ -107,6 +109,8 @@ class MemberOut(BaseModel):
 class UploadIn(BaseModel):
     file_name: Annotated[str, StringConstraints(min_length=1, max_length=255)]
     size: int = Field(gt=0)
+    asset_id: str | None = Field(None, max_length=64)
+    """Fills in the missing file of an imported project."""
 
 
 class UploadOut(BaseModel):

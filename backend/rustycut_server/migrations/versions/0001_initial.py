@@ -3,7 +3,7 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0001"
+revision = "2df0afd7e7d7"
 down_revision = None
 branch_labels = None
 depends_on = None
@@ -75,17 +75,14 @@ def upgrade() -> None:
 
     op.create_table(
         "media_files",
-        sa.Column("asset_id", sa.String(length=64), nullable=False),
         sa.Column("project_id", sa.String(length=32), nullable=False),
+        sa.Column("asset_id", sa.String(length=64), nullable=False),
         sa.Column("path", sa.String(length=1024), nullable=False),
         sa.Column("kind", sa.String(length=10), nullable=False),
         sa.Column("status", sa.String(length=10), nullable=False),
         sa.ForeignKeyConstraint(["project_id"], ["projects.id"], ondelete="CASCADE"),
-        sa.PrimaryKeyConstraint("asset_id"),
+        sa.PrimaryKeyConstraint("project_id", "asset_id"),
     )
-    with op.batch_alter_table("media_files", schema=None) as batch_op:
-        batch_op.create_index(batch_op.f("ix_media_files_project_id"), ["project_id"], unique=False)
-
     op.create_table(
         "members",
         sa.Column("project_id", sa.String(length=32), nullable=False),
@@ -116,6 +113,7 @@ def upgrade() -> None:
         sa.Column("user_id", sa.String(length=32), nullable=False),
         sa.Column("file_name", sa.String(length=255), nullable=False),
         sa.Column("size", sa.BigInteger(), nullable=False),
+        sa.Column("asset_id", sa.String(length=64), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["project_id"], ["projects.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="CASCADE"),
@@ -141,9 +139,6 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f("ix_members_user_id"))
 
     op.drop_table("members")
-    with op.batch_alter_table("media_files", schema=None) as batch_op:
-        batch_op.drop_index(batch_op.f("ix_media_files_project_id"))
-
     op.drop_table("media_files")
     with op.batch_alter_table("jobs", schema=None) as batch_op:
         batch_op.drop_index(batch_op.f("ix_jobs_project_id"))

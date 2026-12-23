@@ -105,6 +105,40 @@ def test_dangerous_or_broken_files_are_refused(anna: Person, video: Path, tmp_pa
     )
 
 
+def test_a_local_project_can_be_imported_with_its_media(anna: Person, video: Path):
+    source = anna.create_project()
+    with anna.live(source) as a:
+        asset = anna.upload(source, video)
+        a.receive("applied")
+        clip = {"start_ms": 0, "duration_ms": 900}
+        clip["content"] = {"type": "media", "asset_id": asset["id"]}
+        a.apply({"op": "add_clip", "track_id": first_track(a.project), "clip": clip})
+        a.receive("applied")
+    with anna.live(source) as a:
+        document = a.project
+    document["assets"][0]["path"] = "day 1/clip.mp4"
+    document["name"] = "Imported"
+
+    body = {"name": "x", "kind": "vertical", "document": document}
+    copy = anna.request("POST", "/projects", 201, json=body)
+    assert copy["name"] == "Imported"
+    path = f"/projects/{copy['id']}/uploads"
+    size = video.stat().st_size
+    wanted = {"file_name": "clip.mp4", "size": size, "asset_id": asset["id"]}
+    upload = anna.request("POST", path, 201, json=wanted)
+    done = anna.request("PUT", f"{path}/{upload['id']}?offset=0", content=video.read_bytes())
+    assert (done["asset"]["id"], done["asset"]["path"]) == (asset["id"], "day 1/clip.mp4")
+    with anna.live(copy["id"]) as a:
+        assert a.project["assets"][0]["missing"] is False
+        assert a.project["sequences"] == document["sequences"]
+    assert anna.client.get(media_link(anna, copy["id"], asset["id"], "original")).is_success
+    # Only once, so nobody can swap a file that is in use.
+    anna.request("POST", path, 409, json=wanted)
+
+    document["assets"][0]["path"] = "../../secret.mp4"
+    anna.request("POST", "/projects", 422, json=body)
+
+
 def test_smart_edit_and_reels_become_editable_sequences(anna: Person, video: Path):
     project = anna.create_project()
     asset = anna.upload(project, video)

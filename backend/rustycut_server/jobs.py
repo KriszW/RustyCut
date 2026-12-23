@@ -56,7 +56,11 @@ class JobRunner:
         self._start(job.id, job.project_id, self._run(job.id, job.project_id, job.kind, options))
 
     def prepare_media(self, project_id: str, asset_id: str, source: Path, cache: Path) -> None:
-        self._start(f"media-{asset_id}", project_id, self._prepare(asset_id, source, cache))
+        self._start(
+            f"media-{project_id}-{asset_id}",
+            project_id,
+            self._prepare(project_id, asset_id, source, cache),
+        )
 
     def cancel(self, job_id: str) -> None:
         if entry := self._tasks.get(job_id):
@@ -78,7 +82,7 @@ class JobRunner:
         async with self._sessions.begin() as db:
             await db.execute(update(Job).where(Job.id == job_id).values(**values))
 
-    async def _prepare(self, asset_id: str, source: Path, cache: Path) -> None:
+    async def _prepare(self, project_id: str, asset_id: str, source: Path, cache: Path) -> None:
         await asyncio.to_thread(cache.mkdir, exist_ok=True)
         try:
             async with self._heavy:
@@ -97,7 +101,9 @@ class JobRunner:
             status = "failed"
         async with self._sessions.begin() as db:
             await db.execute(
-                update(MediaFile).where(MediaFile.asset_id == asset_id).values(status=status)
+                update(MediaFile)
+                .where(MediaFile.project_id == project_id, MediaFile.asset_id == asset_id)
+                .values(status=status)
             )
 
     async def _run(self, job_id: str, project_id: str, kind: str, options: dict[str, Any]) -> None:
