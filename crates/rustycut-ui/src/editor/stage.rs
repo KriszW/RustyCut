@@ -1,0 +1,755 @@
+//! The canvas. Objects are placed with the same maths as the export and can be moved, scaled and
+//! rotated directly.
+
+use crate::session::Session;
+use crate::ui::*;
+use leptos::html;
+use leptos::prelude::*;
+use rustycut::evaluate::{Layer, layers_at, natural_size, place, volume_at};
+use rustycut::{
+    AssetKind, Clip, ClipContent, Command, Ms, TextPatch, TrackKind, TransformPatch, svg,
+};
+use std::cell::RefCell;
+use wasm_bindgen::prelude::*;
+use web_sys::PointerEvent;
+
+/// Media that is about to be shown is loaded this early.
+const PRELOAD_MS: Ms = 3000;
+/// Distance in pixels within which objects snap to the centre.
+const SNAP: f64 = 7.0;
+/// Pointer movement below this is a click.
+const DRAG_THRESHOLD: f64 = 3.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Grip {
+    Move,
+    Scale,
+    Rotate,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    grip: Grip,
+    /// Pointer position at the start.
+    from: (f64, f64),
+    /// Centre of the object on the page.
+    center: (f64, f64),
+    x: f64,
+    y: f64,
+    scale: f64,
+    rotation: f64,
+    moved: bool,
+}
+
+#[component]
+pub fn Stage() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let area = NodeRef::<html::Div>::new();
+    let space = RwSignal::new((0.0, 0.0));
+    let observer = StoredValue::new_local(None::<web_sys::ResizeObserver>);
+    Effect::new(move |_| {
+        let Some(element) = area.get() else { return };
+        let target = element.clone();
+        let changed = Closure::<dyn FnMut()>::new(move || {
+            space.try_set((target.client_width() as f64, target.client_height() as f64));
+        });
+        if let Ok(o) = web_sys::ResizeObserver::new(changed.as_ref().unchecked_ref()) {
+            o.observe(&element);
+            observer.set_value(Some(o));
+        }
+        changed.forget();
+    });
+    on_cleanup(move || {
+        observer.try_with_value(|o| {
+            if let Some(o) = o {
+                o.disconnect();
+            }
+        });
+    });
+    let size = Memo::new(move |_| session.sequence.with(|s| (s.width as f64, s.height as f64)));
+    // Screen pixels per canvas pixel.
+    let zoom = Memo::new(move |_| {
+        let ((aw, ah), (w, h)) = (space.get(), size.get());
+        ((aw - 24.0) / w).min((ah - 24.0) / h).max(0.01)
+    });
+    let guides = RwSignal::new((false, false));
+    let mounted = Memo::new(move |_| {
+        let at = session.playhead.get();
+        session.sequence.with(|s| {
+            let near =
+                |c: &&Clip| c.start_ms <= at + PRELOAD_MS && c.end_ms() + PRELOAD_MS / 3 >= at;
+            s.tracks
+                .iter()
+                .flat_map(|t| {
+                    let audio = t.kind == TrackKind::Audio;
+                    let clips = t.clips.iter().filter(near);
+                    clips.map(move |c| (c.id.clone(), audio))
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let layers = Memo::new(move |_| {
+        let at = session.playhead.get();
+        session.sequence.with(|s| {
+            // At the very end the last frame stays visible.
+            let last = (s.duration_ms() - 1).max(0);
+            layers_at(s, at.min(last))
+        })
+    });
+    let track_pointer = move |ev: PointerEvent| {
+        if let Some(element) = area.get_untracked() {
+            let (w, h) = size.get_untracked();
+            let zoom = zoom.get_untracked();
+            let r = element.get_bounding_client_rect();
+            let x = (ev.client_x() as f64 - r.left() - r.width() / 2.0) / (w * zoom);
+            let y = (ev.client_y() as f64 - r.top() - r.height() / 2.0) / (h * zoom);
+            let inside = x.abs() <= 0.5 && y.abs() <= 0.5;
+            session.pointer.set(inside.then_some((x, y)));
+        }
+    };
+    let empty = move || session.sequence.with(|s| s.duration_ms() == 0);
+
+    view! {
+        <main class="stage" aria-label="Preview">
+            <div
+                class="stage-area"
+                node_ref=area
+                on:pointermove=track_pointer
+                on:pointerleave=move |_| session.pointer.set(None)
+                on:pointerdown=move |_| session.selected.set(String::new())
+            >
+                <div
+                    class="canvas"
+                    style:width=move || format!("{}px", size.get().0)
+                    style:height=move || format!("{}px", size.get().1)
+                    style:transform=move || format!("translate(-50%, -50%) scale({})", zoom.get())
+                    style:background-color=move || session.sequence.with(|s| s.background.clone())
+                >
+                    <For each=move || mounted.get() key=|m| m.clone() let:item>
+                        {
+                            let (id, audio) = item;
+                            if audio {
+                                view! { <AudioClip id /> }.into_any()
+                            } else {
+                                view! { <VisualClip id layers size zoom guides /> }.into_any()
+                            }
+                        }
+                    </For>
+                </div>
+                <div
+                    class="overlay"
+                    style:width=move || format!("{}px", size.get().0 * zoom.get())
+                    style:height=move || format!("{}px", size.get().1 * zoom.get())
+                >
+                    <Show when=move || guides.get().0>
+                        <div class="guide vertical"></div>
+                    </Show>
+                    <Show when=move || guides.get().1>
+                        <div class="guide horizontal"></div>
+                    </Show>
+                    <Show when=empty>
+                        <p class="stage-hint">"Add a video from the Media panel to start"</p>
+                    </Show>
+                    <Handles layers size zoom guides />
+                    <OtherPeople layers size zoom />
+                </div>
+            </div>
+            <Transport />
+        </main>
+    }
+}
+
+#[component]
+fn Transport() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let icon = Signal::derive(move || {
+        if session.playing.get() {
+            Icon::Pause
+        } else {
+            Icon::Play
+        }
+    });
+    let label = Signal::derive(move || {
+        String::from(if session.playing.get() {
+            "Pause"
+        } else {
+            "Play"
+        })
+    });
+    view! {
+        <div class="transport">
+            <IconButton
+                icon=Icon::Start
+                label="Go to the start"
+                on_press=move |()| session.seek(0)
+            />
+            <IconButton icon label class="play" on_press=move |()| session.toggle_play() />
+            <span class="time">
+                {move || time_text(session.playhead.get())} " / "
+                {move || time_text(session.sequence.with(|s| s.duration_ms()))}
+            </span>
+        </div>
+    }
+}
+
+/// Finds a clip of the current sequence. It is empty for a moment while a clip is being removed.
+fn clip_signal(session: Session, id: String) -> Memo<Option<Clip>> {
+    Memo::new(move |_| {
+        session.sequence.with(|s| {
+            let mut clips = s.tracks.iter().flat_map(|t| &t.clips);
+            clips.find(|c| c.id == id).cloned()
+        })
+    })
+}
+
+#[component]
+fn VisualClip(
+    id: String,
+    layers: Memo<Vec<Layer>>,
+    size: Memo<(f64, f64)>,
+    zoom: Memo<f64>,
+    guides: RwSignal<(bool, bool)>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let clip = clip_signal(session, id.clone());
+    let id = StoredValue::new(id);
+    let position = Memo::new(move |_| {
+        id.with_value(|id| {
+            layers.with(|l| {
+                l.iter()
+                    .position(|l| l.clip_id == *id)
+                    .map(|i| (i, l[i].clone()))
+            })
+        })
+    });
+    let natural = Memo::new(move |_| {
+        let project = session.project.get();
+        let sequence = session.sequence.get();
+        clip.get()
+            .map(|c| natural_size(&project, &sequence, &c))
+            .unwrap_or((1.0, 1.0))
+    });
+    let outer = move || {
+        let (Some((order, l)), Some(clip)) = (position.get(), clip.get()) else {
+            return "visibility: hidden".to_string();
+        };
+        let ((w, h), (nw, nh)) = (size.get(), natural.get());
+        let t = &clip.transform;
+        let e = &clip.effects;
+        let mut filter = String::new();
+        for (name, value, neutral, unit) in [
+            ("brightness", e.brightness, 1.0, ""),
+            ("contrast", e.contrast, 1.0, ""),
+            ("saturate", e.saturation, 1.0, ""),
+            ("hue-rotate", e.hue, 0.0, "deg"),
+            ("blur", e.blur, 0.0, "px"),
+        ] {
+            if value != neutral {
+                filter += &format!("{name}({value}{unit}) ");
+            }
+        }
+        let flip = |on: bool| if on { -1.0 } else { 1.0 };
+        format!(
+            "z-index: {order}; left: {}px; top: {}px; width: {}px; height: {}px; opacity: {}; \
+             transform: translate(-50%, -50%) rotate({}deg) scale({}, {}); filter: {};",
+            w * (0.5 + l.x),
+            h * (0.5 + l.y),
+            nw * (1.0 - t.crop_left - t.crop_right),
+            nh * (1.0 - t.crop_top - t.crop_bottom),
+            l.opacity,
+            l.rotation,
+            l.scale * flip(t.flip_h),
+            l.scale * flip(t.flip_v),
+            if filter.is_empty() { "none" } else { &filter },
+        )
+    };
+    let inner = move || {
+        let (nw, nh) = natural.get();
+        let (left, top) = clip.get().map_or((0.0, 0.0), |c| {
+            (c.transform.crop_left, c.transform.crop_top)
+        });
+        format!(
+            "width: {nw}px; height: {nh}px; left: {}px; top: {}px;",
+            -nw * left,
+            -nh * top
+        )
+    };
+    // The element only has to be replaced when the clip shows something else.
+    let kind = Memo::new(move |_| {
+        let project = session.project.get();
+        match clip.get()?.content {
+            ClipContent::Media(m) => project
+                .asset(&m.asset_id)
+                .map(|a| (a.kind, a.id.clone(), a.missing)),
+            _ => None,
+        }
+    });
+    let content = move || match kind.get() {
+        Some((_, _, true)) => view! {
+            <div class="missing" style=inner>
+                <span>"File missing"</span>
+            </div>
+        }
+        .into_any(),
+        Some((AssetKind::Image, asset, _)) => {
+            let source = move || {
+                session
+                    .media
+                    .with(|m| Some(m.get(&asset)?.playable.clone()))
+            };
+            view! { <img alt="" draggable="false" style=inner src=source /> }.into_any()
+        }
+        Some((_, asset, _)) => {
+            let active = Signal::derive(move || position.get().map(|p| p.1.source_ms));
+            view! { <MediaElement clip asset active style=Signal::derive(inner) /> }.into_any()
+        }
+        None => {
+            let markup = move || {
+                clip.get()
+                    .map(|c| match &c.content {
+                        ClipContent::Text(t) => svg::text(t).markup,
+                        ClipContent::Shape(s) => svg::shape(s).markup,
+                        ClipContent::Media(_) => String::new(),
+                    })
+                    .unwrap_or_default()
+            };
+            // Colours are checked and text is escaped by the shared library.
+            view! { <div class="drawing" style=inner inner_html=markup></div> }.into_any()
+        }
+    };
+    let press = move |ev: PointerEvent| {
+        if ev.button() != 0 {
+            return;
+        }
+        ev.stop_propagation();
+        session.selected.set(id.get_value());
+        start_drag(session, Grip::Move, &ev, layers, size, zoom, guides);
+    };
+    view! {
+        <div class="layer" style=outer on:pointerdown=press>
+            {content}
+        </div>
+    }
+}
+
+#[component]
+fn AudioClip(id: String) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let clip = clip_signal(session, id);
+    let asset = Memo::new(move |_| {
+        clip.get()
+            .and_then(|c| c.media().map(|m| m.asset_id.clone()))
+    });
+    let active = Signal::derive(move || {
+        let (clip, at) = (clip.get()?, session.playhead.get());
+        let local = at - clip.start_ms;
+        let speed = clip.media()?.speed;
+        (local >= 0 && local < clip.duration_ms).then(|| {
+            clip.media().map(|m| m.source_in_ms).unwrap_or(0) + (local as f64 * speed) as Ms
+        })
+    });
+    move || {
+        asset
+            .get()
+            .map(|asset| view! { <MediaElement clip asset active style="display: none" /> })
+    }
+}
+
+/// A video or audio element that follows the playhead.
+#[component]
+fn MediaElement(
+    clip: Memo<Option<Clip>>,
+    asset: String,
+    /// Position in the file while the clip is visible.
+    #[prop(into)]
+    active: Signal<Option<Ms>>,
+    #[prop(into)] style: Signal<String>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let node = NodeRef::<html::Video>::new();
+    let seeked = RwSignal::new(0u32);
+    let failed = RwSignal::new(false);
+    let source = {
+        let asset = asset.clone();
+        Memo::new(move |_| {
+            session
+                .media
+                .with(|m| Some(m.get(&asset)?.playable.clone()))
+        })
+    };
+    let preparing = move || {
+        session
+            .media
+            .with(|m| m.get(&asset).is_none_or(|m| !m.ready))
+    };
+    let muted = Memo::new(move |_| {
+        session.sequence.with(|s| {
+            clip.with(|c| {
+                let Some(c) = c else { return true };
+                let track = s
+                    .tracks
+                    .iter()
+                    .find(|t| t.clips.iter().any(|x| x.id == c.id));
+                c.audio.muted || track.is_none_or(|t| t.muted)
+            })
+        })
+    });
+    Effect::new(move |_| {
+        source.track();
+        failed.set(false);
+    });
+    Effect::new(move |_| {
+        let Some(element) = node.get() else { return };
+        seeked.track();
+        source.track();
+        let Some(clip) = clip.get() else {
+            let _ = element.pause();
+            return;
+        };
+        let speed = clip.media().map_or(1.0, |m| m.speed);
+        let first = clip.media().map_or(0, |m| m.source_in_ms) as f64 / 1000.0;
+        let wanted = active.get().map(|ms| ms as f64 / 1000.0);
+        let playing = session.playing.get() && wanted.is_some();
+        // Before it is shown, a clip waits at its first frame.
+        let target = wanted.unwrap_or(first);
+        let distance = (element.current_time() - target).abs();
+        element.set_muted(muted.get());
+        let local = session.playhead.get() - clip.start_ms;
+        element.set_volume(volume_at(&clip, local).min(1.0));
+        if playing {
+            if element.playback_rate() != speed {
+                element.set_playback_rate(speed.clamp(0.1, 10.0));
+            }
+            if element.paused() {
+                if distance > 0.05 {
+                    element.set_current_time(target);
+                }
+                let _ = element.play();
+            } else if distance > 0.3 && !element.seeking() {
+                element.set_current_time(target);
+            }
+        } else {
+            if !element.paused() {
+                let _ = element.pause();
+            }
+            // Wait for the previous seek. Its end runs this effect again.
+            if distance > 0.012 && !element.seeking() {
+                element.set_current_time(target);
+            }
+        }
+    });
+    view! {
+        <video
+            node_ref=node
+            preload="auto"
+            playsinline
+            disablepictureinpicture
+            style=style
+            src=source
+            on:seeked=move |_| seeked.update(|n| *n += 1)
+            on:loadeddata=move |_| seeked.update(|n| *n += 1)
+            on:error=move |_| failed.set(true)
+        ></video>
+        <Show when=move || failed.get() && active.get().is_some()>
+            <div class="missing" style=style>
+                <span>
+                    {if preparing() { "Preparing preview…" } else { "This file cannot be shown" }}
+                </span>
+            </div>
+        </Show>
+    }
+}
+
+fn selected_layer(session: Session, layers: Memo<Vec<Layer>>) -> Option<Layer> {
+    session
+        .selected
+        .with(|id| layers.with(|l| l.iter().find(|l| l.clip_id == *id).cloned()))
+}
+
+/// Outline of a layer in screen pixels.
+fn outline(
+    session: Session,
+    layer: &Layer,
+    (w, h): (f64, f64),
+    zoom: f64,
+) -> Option<(String, Clip)> {
+    let project = session.project.get();
+    let sequence = session.sequence.get();
+    let mut clips = sequence.tracks.iter().flat_map(|t| &t.clips);
+    let clip = clips.find(|c| c.id == layer.clip_id)?;
+    let (nw, nh) = natural_size(&project, &sequence, clip);
+    let t = &clip.transform;
+    let k = layer.scale * zoom;
+    let style = format!(
+        "left: {}px; top: {}px; width: {}px; height: {}px; \
+         transform: translate(-50%, -50%) rotate({}deg);",
+        w * zoom * (0.5 + layer.x),
+        h * zoom * (0.5 + layer.y),
+        nw * k * (1.0 - t.crop_left - t.crop_right),
+        nh * k * (1.0 - t.crop_top - t.crop_bottom),
+        layer.rotation
+    );
+    Some((style, clip.clone()))
+}
+
+#[component]
+fn Handles(
+    layers: Memo<Vec<Layer>>,
+    size: Memo<(f64, f64)>,
+    zoom: Memo<f64>,
+    guides: RwSignal<(bool, bool)>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let shown = Memo::new(move |_| {
+        let layer = selected_layer(session, layers)?;
+        Some(outline(session, &layer, size.get(), zoom.get())?.0)
+    });
+    let grab = move |grip: Grip| {
+        move |ev: PointerEvent| {
+            ev.stop_propagation();
+            start_drag(session, grip, &ev, layers, size, zoom, guides);
+        }
+    };
+    let nudge = move |ev: web_sys::KeyboardEvent| {
+        let step = if ev.shift_key() { 0.05 } else { 0.005 };
+        let (dx, dy) = match ev.key().as_str() {
+            "ArrowLeft" => (-step, 0.0),
+            "ArrowRight" => (step, 0.0),
+            "ArrowUp" => (0.0, -step),
+            "ArrowDown" => (0.0, step),
+            _ => return,
+        };
+        ev.prevent_default();
+        if let (Some(clip), Some(l)) = (
+            session.clip.get_untracked(),
+            untrack(|| selected_layer(session, layers)),
+        ) {
+            let patch = TransformPatch {
+                x: (dx != 0.0).then_some(l.x + dx),
+                y: (dy != 0.0).then_some(l.y + dy),
+                ..Default::default()
+            };
+            let local = session.playhead.get_untracked() - clip.start_ms;
+            session.apply(place(&clip, local, &patch));
+        }
+    };
+    let is_shown = Memo::new(move |_| shown.with(Option::is_some) && session.can_edit.get());
+    view! {
+        <Show when=move || is_shown.get()>
+            <div
+                class="handles"
+                style=move || shown.get()
+                tabindex="0"
+                role="group"
+                aria-label="Selected object. Move it with the arrow keys."
+                on:keydown=nudge
+            >
+                {["nw", "ne", "sw", "se"]
+                    .map(|corner| {
+                        view! {
+                            <span
+                                class=format!("handle {corner}")
+                                on:pointerdown=grab(Grip::Scale)
+                            ></span>
+                        }
+                    })
+                    .collect_view()}
+                <span class="handle rotate" on:pointerdown=grab(Grip::Rotate)></span>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn OtherPeople(layers: Memo<Vec<Layer>>, size: Memo<(f64, f64)>, zoom: Memo<f64>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let here = move || {
+        let id = session.sequence.with(|s| s.id.clone());
+        let mut members = session.members.get();
+        members.retain(|m| m.presence.sequence_id == id);
+        members
+    };
+    move || {
+        let (size, zoom) = (size.get(), zoom.get());
+        here()
+            .into_iter()
+            .map(|m| {
+                let selection = layers
+                    .with(|l| l.iter().find(|l| l.clip_id == m.presence.clip_id).cloned())
+                    .and_then(|l| outline(session, &l, size, zoom))
+                    .map(|(style, _)| {
+                        let style = format!("{style} border-color: {}", m.color);
+                        view! { <div class="their-selection" style=style></div> }
+                    });
+                let pointer = m.presence.pointer.map(|(x, y)| {
+                    let style = format!(
+                        "left: {}px; top: {}px; color: {}",
+                        size.0 * zoom * (0.5 + x),
+                        size.1 * zoom * (0.5 + y),
+                        m.color
+                    );
+                    view! {
+                        <div class="their-pointer" style=style>
+                            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                                <path d="M1 1l5 14 2.5-6L15 6.500z" fill="currentColor" />
+                            </svg>
+                            <span style:background-color=m.color.clone()>{m.name.clone()}</span>
+                        </div>
+                    }
+                });
+                view! {
+                    {selection}
+                    {pointer}
+                }
+            })
+            .collect_view()
+    }
+}
+
+/// Follows the pointer until it is released, then stores the result as one edit.
+fn start_drag(
+    session: Session,
+    grip: Grip,
+    ev: &PointerEvent,
+    layers: Memo<Vec<Layer>>,
+    size: Memo<(f64, f64)>,
+    zoom: Memo<f64>,
+    guides: RwSignal<(bool, bool)>,
+) {
+    let (Some(clip), Some(layer)) = (
+        session.clip.get_untracked(),
+        untrack(|| selected_layer(session, layers)),
+    ) else {
+        return;
+    };
+    if !session.can_edit.get_untracked() {
+        return;
+    }
+    session.playing.set(false);
+    ev.prevent_default();
+    let (w, h) = size.get_untracked();
+    let k = zoom.get_untracked();
+    let canvas = document()
+        .query_selector(".overlay")
+        .ok()
+        .flatten()
+        .map(|e| e.get_bounding_client_rect());
+    let Some(canvas) = canvas else { return };
+    let mut drag = Drag {
+        grip,
+        from: (ev.client_x() as f64, ev.client_y() as f64),
+        center: (
+            canvas.left() + w * k * (0.5 + layer.x),
+            canvas.top() + h * k * (0.5 + layer.y),
+        ),
+        x: layer.x,
+        y: layer.y,
+        scale: layer.scale,
+        rotation: layer.rotation,
+        moved: false,
+    };
+    let local = session.playhead.get_untracked() - clip.start_ms;
+    let latest = StoredValue::new(None::<Command>);
+    follow_pointer(
+        ev.pointer_id(),
+        move |ev| {
+            let at = (ev.client_x() as f64, ev.client_y() as f64);
+            let (dx, dy) = (at.0 - drag.from.0, at.1 - drag.from.1);
+            if !drag.moved && dx.hypot(dy) < DRAG_THRESHOLD {
+                return;
+            }
+            drag.moved = true;
+            let from_center = |p: (f64, f64)| (p.0 - drag.center.0, p.1 - drag.center.1);
+            let (a, b) = (from_center(drag.from), from_center(at));
+            let mut patch = TransformPatch::default();
+            match drag.grip {
+                Grip::Move => {
+                    let (mut x, mut y) = (drag.x + dx / (w * k), drag.y + dy / (h * k));
+                    let snap = !ev.alt_key();
+                    let snap_x = snap && (x * w * k).abs() < SNAP;
+                    let snap_y = snap && (y * h * k).abs() < SNAP;
+                    if snap_x {
+                        x = 0.0;
+                    }
+                    if snap_y {
+                        y = 0.0;
+                    }
+                    guides.set((snap_x, snap_y));
+                    (patch.x, patch.y) = (Some(x), Some(y));
+                }
+                Grip::Scale => {
+                    let ratio = b.0.hypot(b.1) / a.0.hypot(a.1).max(1.0);
+                    patch.scale = Some((drag.scale * ratio).clamp(0.01, 20.0));
+                }
+                Grip::Rotate => {
+                    let turn = (b.1.atan2(b.0) - a.1.atan2(a.0)).to_degrees();
+                    let mut angle = (drag.rotation + turn + 540.0).rem_euclid(360.0) - 180.0;
+                    let step = if ev.shift_key() { 15.0 } else { 90.0 };
+                    let nearest = (angle / step).round() * step;
+                    if ev.shift_key() || (angle - nearest).abs() < 3.0 {
+                        angle = nearest;
+                    }
+                    patch.rotation = Some(angle);
+                }
+            }
+            let command = place(&clip, local, &patch);
+            session.preview(command.clone());
+            latest.set_value(Some(command));
+        },
+        move |finished| {
+            guides.set((false, false));
+            match latest.get_value().filter(|_| finished) {
+                Some(command) => {
+                    session.apply(command);
+                }
+                None => session.cancel_preview(),
+            }
+        },
+    );
+}
+
+/// Calls `moved` for every movement of a pointer and `ended` once. `ended` gets false if the system
+/// took the pointer away, for example to scroll.
+pub fn follow_pointer(
+    pointer: i32,
+    moved: impl FnMut(PointerEvent) + 'static,
+    ended: impl FnOnce(bool) + 'static,
+) {
+    use leptos::ev::{pointercancel, pointermove, pointerup};
+    type Handles = Vec<WindowListenerHandle>;
+    let handles = StoredValue::new_local(Handles::new());
+    let moved = RefCell::new(moved);
+    let ended = StoredValue::new_local(Some(ended));
+    let finish = move |id: i32, complete: bool| {
+        if id != pointer {
+            return;
+        }
+        for handle in handles.try_update_value(std::mem::take).unwrap_or_default() {
+            handle.remove();
+        }
+        if let Some(ended) = ended.try_update_value(Option::take).flatten() {
+            ended(complete);
+        }
+    };
+    let list = vec![
+        window_event_listener(pointermove, move |ev| {
+            if ev.pointer_id() == pointer {
+                (moved.borrow_mut())(ev);
+            }
+        }),
+        window_event_listener(pointerup, move |ev| finish(ev.pointer_id(), true)),
+        window_event_listener(pointercancel, move |ev| finish(ev.pointer_id(), false)),
+    ];
+    handles.set_value(list);
+}
+
+/// Changes the words of a text clip.
+pub fn set_text(clip: &Clip, text: String) -> Command {
+    Command::SetText {
+        clip_id: clip.id.clone(),
+        patch: TextPatch {
+            text: Some(text),
+            ..Default::default()
+        },
+    }
+}
