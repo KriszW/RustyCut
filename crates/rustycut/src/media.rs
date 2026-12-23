@@ -205,21 +205,21 @@ pub fn run_with_progress(
     })
 }
 
-const VIDEO: &[&str] = &[
-    "mp4", "mov", "mkv", "webm", "avi", "m4v", "mts", "m2ts", "mpg", "mpeg",
+/// Endings of the files that belong to a project.
+pub const EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "mts", "m2ts", "mpg", "mpeg", "mp3", "wav", "m4a",
+    "aac", "flac", "ogg", "opus", "png", "jpg", "jpeg", "webp", "bmp",
 ];
-const AUDIO: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus"];
-const IMAGE: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
+const IMAGES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 
-pub fn is_media_file(path: &Path) -> bool {
+fn has_extension(path: &Path, list: &[&str]) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|e| {
-            [VIDEO, AUDIO, IMAGE]
-                .iter()
-                .any(|l| l.contains(&e.as_str()))
-        })
+        .is_some_and(|e| list.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+pub fn is_media_file(path: &Path) -> bool {
+    has_extension(path, EXTENSIONS)
 }
 
 /// Reads the details of a media file. `relative` is the path stored in the project.
@@ -247,13 +247,8 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
     };
     let video = of_type("video");
     let has_audio = of_type("audio").is_some();
-    let extension = file
-        .extension()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
     let kind = match video {
-        Some(_) if IMAGE.contains(&extension.as_str()) => AssetKind::Image,
+        Some(_) if has_extension(file, IMAGES) => AssetKind::Image,
         Some(_) => AssetKind::Video,
         None if has_audio => AssetKind::Audio,
         None => return other(format!("{relative} contains no video, image or sound")),

@@ -22,6 +22,8 @@ pub mod mcp;
 #[cfg(feature = "native")]
 pub mod media;
 #[cfg(feature = "native")]
+pub mod publish;
+#[cfg(feature = "native")]
 pub mod render;
 #[cfg(feature = "native")]
 pub mod smart;

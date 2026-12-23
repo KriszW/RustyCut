@@ -182,12 +182,24 @@ impl Folder {
         Ok(path)
     }
 
+    fn proxy_path(&self, asset: &Asset) -> Result<PathBuf> {
+        self.cache_path(&format!("{}-proxy.mp4", Self::cache_key(asset)))
+    }
+
+    /// The preview copy, if it has been created already.
+    pub fn existing_proxy(&self, asset: &Asset) -> Option<PathBuf> {
+        if asset.kind == AssetKind::Image {
+            return self.asset_path(asset).ok();
+        }
+        self.proxy_path(asset).ok().filter(|p| p.is_file())
+    }
+
     /// Path of a small playable copy for the preview, created on first use.
     pub fn proxy(&self, asset: &Asset, cancel: &Cancel) -> Result<PathBuf> {
         if asset.kind == AssetKind::Image {
             return self.asset_path(asset);
         }
-        let path = self.cache_path(&format!("{}-proxy.mp4", Self::cache_key(asset)))?;
+        let path = self.proxy_path(asset)?;
         if !path.exists() {
             media::proxy(&self.asset_path(asset)?, asset, &path, cancel)?;
         }
