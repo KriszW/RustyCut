@@ -1,0 +1,341 @@
+//! Media files, text and shapes that can be added to the video.
+
+use crate::desktop;
+use crate::session::Session;
+use crate::ui::*;
+use leptos::html;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use rustycut::*;
+use web_sys::{DragEvent, FileList};
+
+const ACCEPT: &str = "video/*,audio/*,image/*,.mkv,.mov,.avi,.flac,.opus";
+
+/// Length of a new clip for something without a length of its own.
+const STILL_MS: Ms = 4000;
+
+fn asset_clip(session: Session, asset: &Asset) -> Clip {
+    let sequence = session.sequence.get_untracked();
+    let duration = match asset.kind {
+        AssetKind::Image => STILL_MS,
+        _ => asset.duration_ms.max(1),
+    };
+    // Shorts are watched full screen, so bars would look wrong.
+    let fit = if sequence.height > sequence.width {
+        Fit::Cover
+    } else {
+        Fit::Contain
+    };
+    Clip::new(
+        0,
+        duration,
+        ClipContent::Media(MediaProps {
+            asset_id: asset.id.clone(),
+            fit,
+            ..Default::default()
+        }),
+    )
+}
+
+/// Adds media at a certain place, for drag and drop.
+pub fn add_asset_to_track(session: Session, asset_id: &str, track_id: &str, at: Ms) {
+    let project = session.project.get_untracked();
+    let sequence = session.sequence.get_untracked();
+    let (Some(asset), Some(track)) = (project.asset(asset_id), sequence.track(track_id)) else {
+        return;
+    };
+    let mut clip = asset_clip(session, asset);
+    clip.start_ms = track.free_start(at, clip.duration_ms, None);
+    let id = clip.id.clone();
+    let track_id = track_id.to_string();
+    if session.apply(Command::AddClip { track_id, clip }) {
+        session.selected.set(id);
+    }
+}
+
+#[component]
+pub fn MediaLibrary() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let toasts = expect_context::<Toasts>();
+    let picker = NodeRef::<html::Input>::new();
+    // Name and percentage of files that are being sent to the server.
+    let uploads = RwSignal::new(Vec::<(String, u32)>::new());
+    let over = RwSignal::new(false);
+
+    let upload = move |files: Option<FileList>| {
+        let (Some(files), Some((project, account))) = (files, session.account()) else {
+            return;
+        };
+        let files: Vec<_> = (0..files.length()).filter_map(|i| files.get(i)).collect();
+        uploads.update(|u| u.extend(files.iter().map(|f| (f.name(), 0))));
+        spawn_local(async move {
+            for file in files {
+                let name = file.name();
+                let progress = |p: f64| {
+                    uploads.try_update(|u| {
+                        if let Some(u) = u.iter_mut().find(|u| u.0 == name) {
+                            u.1 = (p * 100.0) as u32;
+                        }
+                    });
+                };
+                let result = account.upload(&project, &file, progress).await;
+                uploads.try_update(|u| u.retain(|u| u.0 != name));
+                if let Err(e) = result {
+                    toasts.error(format!("{name}: {e}"));
+                }
+            }
+        });
+    };
+    let add_files = move |_| {
+        if session.account().is_some() {
+            if let Some(input) = picker.get_untracked() {
+                input.click();
+            }
+            return;
+        }
+        spawn_local(async move {
+            if let Err(e) = desktop::import_media().await {
+                toasts.error(e);
+            }
+        });
+    };
+    let assets = move || session.project.with(|p| p.assets.clone());
+    view! {
+        <div
+            class="media"
+            class:over=over
+            on:dragover=move |ev: DragEvent| {
+                let files = ev.data_transfer().is_some_and(|d| d.types().includes(&"Files".into(), 0));
+                if files && session.account().is_some() {
+                    ev.prevent_default();
+                    over.set(true);
+                }
+            }
+            on:dragleave=move |_| over.set(false)
+            on:drop=move |ev: DragEvent| {
+                ev.prevent_default();
+                over.set(false);
+                upload(ev.data_transfer().and_then(|d| d.files()));
+            }
+        >
+            <h2>"Media"</h2>
+            <button
+                type="button"
+                class="button wide"
+                on:click=add_files
+                disabled=move || !session.can_edit.get()
+            >
+                <IconView icon=Icon::Upload />
+                "Add files"
+            </button>
+            <input
+                node_ref=picker
+                type="file"
+                multiple
+                accept=ACCEPT
+                hidden
+                on:change=move |ev| {
+                    let input: web_sys::HtmlInputElement = event_target(&ev);
+                    upload(input.files());
+                    input.set_value("");
+                }
+            />
+            <For each=move || uploads.get() key=|u| u.clone() let:item>
+                <div class="upload">
+                    <span>{item.0.clone()}</span>
+                    <progress max="100" value=item.1 aria-label=format!("Uploading {}", item.0)></progress>
+                </div>
+            </For>
+            <Show when=move || assets().is_empty() && uploads.with(Vec::is_empty)>
+                <p class="muted">
+                    {if session.account().is_some() {
+                        "Choose files or drop them here."
+                    } else {
+                        "Choose files, or copy them into the project folder."
+                    }}
+                </p>
+            </Show>
+            <ul class="assets">
+                <For each=assets key=|a| a.clone() let:asset>
+                    <AssetItem asset />
+                </For>
+            </ul>
+        </div>
+    }
+}
+
+#[component]
+fn AssetItem(asset: Asset) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let (id, missing) = (StoredValue::new(asset.id.clone()), asset.missing);
+    let picture = move || {
+        let asset = id.get_value();
+        session.media.with(|m| m.get(&asset)?.thumbnail.clone())
+    };
+    let icon = match asset.kind {
+        AssetKind::Video => Icon::Video,
+        AssetKind::Audio => Icon::Audio,
+        AssetKind::Image => Icon::Image,
+    };
+    let detail = match (missing, asset.kind) {
+        (true, _) => "File missing".to_string(),
+        (_, AssetKind::Image) => format!("{}×{}", asset.width, asset.height),
+        _ => time_text(asset.duration_ms),
+    };
+    let name = asset.name.clone();
+    let audio = asset.kind == AssetKind::Audio;
+    let asset = StoredValue::new(asset);
+    let add = move |_| {
+        let clip = asset.with_value(|a| asset_clip(session, a));
+        session.add_clip(clip, audio, false);
+    };
+    view! {
+        <li>
+            <button
+                type="button"
+                class="asset"
+                title=format!("Add {name} at the playhead")
+                disabled=move || missing || !session.can_edit.get()
+                draggable="true"
+                on:dragstart=move |ev: DragEvent| {
+                    if let Some(data) = ev.data_transfer() {
+                        let _ = data.set_data("text/plain", &id.get_value());
+                    }
+                }
+                on:click=add
+            >
+                <span class="asset-picture">
+                    <Show when=move || picture().is_some() fallback=move || view! { <IconView icon /> }>
+                        <img src=picture alt="" loading="lazy" draggable="false" />
+                    </Show>
+                </span>
+                <span class="asset-name">{name.clone()}</span>
+                <small>{detail}</small>
+            </button>
+        </li>
+    }
+}
+
+#[component]
+pub fn TextAndShapes() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let add_text = move |style: fn(f64) -> (TextProps, f64)| {
+        // Sizes follow the shorter side, so they suit both formats.
+        let short = session
+            .sequence
+            .with_untracked(|s| s.width.min(s.height) as f64);
+        let (text, y) = style(short);
+        let mut clip = Clip::new(0, 3000, ClipContent::Text(text));
+        clip.transform.y = y;
+        session.add_clip(clip, false, true);
+    };
+    let texts: [(&str, &str, fn(f64) -> (TextProps, f64)); 5] = [
+        ("Title", "font-family: Poppins", |s| {
+            let text = TextProps {
+                text: "Title".into(),
+                size: s * 0.12,
+                shadow: true,
+                ..Default::default()
+            };
+            (text, 0.0)
+        }),
+        ("HOOK", "font-family: Anton", |s| {
+            let text = TextProps {
+                text: "WAIT FOR IT".into(),
+                font: Font::Anton,
+                size: s * 0.15,
+                color: "#ffe000".into(),
+                stroke_width: s * 0.01,
+                shadow: true,
+                ..Default::default()
+            };
+            (text, -0.28)
+        }),
+        ("Caption", "font-family: Poppins", |s| {
+            let text = TextProps {
+                text: "Caption".into(),
+                size: s * 0.07,
+                background: "#000000cc".into(),
+                ..Default::default()
+            };
+            (text, 0.25)
+        }),
+        ("POSTER", "font-family: 'Bebas Neue'", |s| {
+            let text = TextProps {
+                text: "POSTER".into(),
+                font: Font::BebasNeue,
+                size: s * 0.22,
+                ..Default::default()
+            };
+            (text, 0.0)
+        }),
+        ("Handwritten", "font-family: Pacifico", |s| {
+            let text = TextProps {
+                text: "Hello".into(),
+                font: Font::Pacifico,
+                size: s * 0.12,
+                ..Default::default()
+            };
+            (text, 0.0)
+        }),
+    ];
+    let add_shape = move |kind: ShapeKind| {
+        let short = session
+            .sequence
+            .with_untracked(|s| s.width.min(s.height) as f64);
+        let size = (short * 0.4).round();
+        let shape = ShapeProps {
+            shape: kind,
+            width: size,
+            height: size,
+            ..Default::default()
+        };
+        session.add_clip(
+            Clip::new(0, STILL_MS, ClipContent::Shape(shape)),
+            false,
+            true,
+        );
+    };
+    let locked = move || !session.can_edit.get();
+    view! {
+        <h2>"Text"</h2>
+        <div class="tiles">
+            {texts
+                .map(|(label, font, style)| {
+                    view! {
+                        <button
+                            type="button"
+                            class="tile"
+                            style=font
+                            disabled=locked
+                            on:click=move |_| add_text(style)
+                        >
+                            {label}
+                        </button>
+                    }
+                })
+                .collect_view()}
+        </div>
+        <h2>"Shapes"</h2>
+        <div class="tiles">
+            {[
+                (ShapeKind::Rectangle, Icon::Rectangle, "Rectangle"),
+                (ShapeKind::Ellipse, Icon::Ellipse, "Ellipse"),
+            ]
+                .map(|(kind, icon, label)| {
+                    view! {
+                        <button
+                            type="button"
+                            class="tile"
+                            disabled=locked
+                            on:click=move |_| add_shape(kind)
+                        >
+                            <IconView icon />
+                            {label}
+                        </button>
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
