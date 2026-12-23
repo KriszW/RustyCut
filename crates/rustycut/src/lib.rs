@@ -8,6 +8,7 @@ pub mod command;
 pub mod evaluate;
 pub mod model;
 pub mod replica;
+pub mod skills;
 pub mod svg;
 
 #[cfg(feature = "native")]

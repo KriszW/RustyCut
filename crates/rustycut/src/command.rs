@@ -2,6 +2,7 @@
 //! it, which is what makes undo, collaboration and AI editing share a single code path.
 
 use crate::model::*;
+use crate::skills::{self, Skill};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -170,6 +171,11 @@ pub enum Command {
         clip_id: String,
         keyframes: Vec<Keyframe>,
     },
+    /// Store reusable instructions in the project, or replace the ones with the same name. Only do
+    /// this when the user asks to remember a style or a way of working.
+    SaveSkill { skill: Skill },
+    /// Remove a skill that was stored in the project.
+    RemoveSkill { name: String },
 }
 
 impl Command {
@@ -631,6 +637,33 @@ impl Project {
                     keyframes: std::mem::replace(&mut clip.keyframes, next),
                 })
             }),
+            Command::SaveSkill { skill } => {
+                skill.check()?;
+                match self.skills.binary_search_by(|s| s.name.cmp(&skill.name)) {
+                    Ok(index) => Ok(Command::SaveSkill {
+                        skill: std::mem::replace(&mut self.skills[index], skill.clone()),
+                    }),
+                    Err(_) if self.skills.len() >= skills::MAX_PER_PROJECT => invalid(format!(
+                        "a project can have at most {} skills",
+                        skills::MAX_PER_PROJECT
+                    )),
+                    Err(index) => {
+                        self.skills.insert(index, skill.clone());
+                        Ok(Command::RemoveSkill {
+                            name: skill.name.clone(),
+                        })
+                    }
+                }
+            }
+            Command::RemoveSkill { name } => {
+                let index = self
+                    .skills
+                    .binary_search_by(|s| s.name.cmp(name))
+                    .map_err(|_| EditError::NotFound("skill", name.clone()))?;
+                Ok(Command::SaveSkill {
+                    skill: self.skills.remove(index),
+                })
+            }
         }
     }
 
@@ -1035,8 +1068,18 @@ mod tests {
         add(&mut p, &track, "c", 8000, 1000, 0);
         let overlay = p.sequences[0].tracks[1].id.clone();
         let seq = p.sequences[0].id.clone();
+        p.apply(
+            &serde_json::from_str(
+                r#"{"op":"save_skill","skill":{"name":"b","description":"d","instructions":"i"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let edits = [
             r#"{"op":"rename_project","name":"New"}"#.to_string(),
+            r#"{"op":"save_skill","skill":{"name":"a","description":"d","instructions":"i"}}"#.into(),
+            r#"{"op":"save_skill","skill":{"name":"b","description":"new","instructions":"i"}}"#.into(),
+            r#"{"op":"remove_skill","name":"b"}"#.into(),
             r#"{"op":"remove_clip","clip_id":"a","ripple":true}"#.into(),
             r#"{"op":"remove_clip","clip_id":"b"}"#.into(),
             format!(r#"{{"op":"move_clip","clip_id":"a","start_ms":500,"track_id":"{overlay}"}}"#),

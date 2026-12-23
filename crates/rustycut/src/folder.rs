@@ -231,8 +231,14 @@ pub fn parse_project(json: &str) -> Result<Project> {
     let mut checked = Project {
         assets: Vec::new(),
         sequences: Vec::new(),
+        skills: Vec::new(),
         ..project.clone()
     };
+    for skill in &project.skills {
+        checked.apply(&Command::SaveSkill {
+            skill: skill.clone(),
+        })?;
+    }
     for asset in &project.assets {
         checked.apply(&Command::AddAsset {
             asset: asset.clone(),

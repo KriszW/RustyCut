@@ -1,6 +1,7 @@
 //! The project document. Everything here is plain data that serialises to JSON and compiles to
 //! WebAssembly, so the desktop app, the web app, the server and headless agents share it.
 
+use crate::skills::Skill;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,9 @@ pub struct Project {
     pub assets: Vec<Asset>,
     /// The first sequence is the main video. Smart edits and reels are added as extra sequences.
     pub sequences: Vec<Sequence>,
+    /// Instructions for the assistant that belong to this project, sorted by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<Skill>,
 }
 
 impl Project {
@@ -53,6 +57,7 @@ impl Project {
             kind,
             assets: Vec::new(),
             sequences: vec![Sequence::new("Main", kind)],
+            skills: Vec::new(),
         }
     }
 

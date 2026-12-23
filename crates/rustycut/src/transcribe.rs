@@ -9,11 +9,8 @@ use std::path::{Path, PathBuf};
 const MODEL_FILE: &str = "ggml-base.bin";
 const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
 
-/// Where the speech model is stored. `RUSTYCUT_WHISPER_MODEL` overrides it.
-pub fn model_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("RUSTYCUT_WHISPER_MODEL").filter(|p| !p.is_empty()) {
-        return path.into();
-    }
+/// Folder for things that are shared by all projects of a user.
+pub fn data_dir() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
@@ -21,10 +18,15 @@ pub fn model_path() -> PathBuf {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))
     };
-    base.unwrap_or_else(std::env::temp_dir)
-        .join("rustycut")
-        .join("models")
-        .join(MODEL_FILE)
+    base.unwrap_or_else(std::env::temp_dir).join("rustycut")
+}
+
+/// Where the speech model is stored. `RUSTYCUT_WHISPER_MODEL` overrides it.
+pub fn model_path() -> PathBuf {
+    match std::env::var_os("RUSTYCUT_WHISPER_MODEL").filter(|p| !p.is_empty()) {
+        Some(path) => path.into(),
+        None => data_dir().join("models").join(MODEL_FILE),
+    }
 }
 
 /// The speech model, if it has been downloaded.
