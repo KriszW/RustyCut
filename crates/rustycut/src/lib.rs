@@ -19,6 +19,8 @@ pub mod media;
 #[cfg(feature = "native")]
 pub mod render;
 #[cfg(feature = "native")]
+pub mod smart;
+#[cfg(feature = "native")]
 pub mod transcribe;
 
 pub use command::{Command, EditError};
