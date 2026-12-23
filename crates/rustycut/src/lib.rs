@@ -3,7 +3,9 @@
 //! It has no user interface and compiles to WebAssembly.
 
 pub mod command;
+pub mod evaluate;
 pub mod model;
+pub mod svg;
 
 pub use command::{Command, EditError};
 pub use model::*;
