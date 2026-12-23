@@ -24,7 +24,7 @@ const BUILT_IN: &[&str] = &[
     include_str!("../skills/viral-hook/SKILL.md"),
 ];
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct Skill {
     /// Lowercase words joined by hyphens, for example `viral-hook`.
     pub name: String,

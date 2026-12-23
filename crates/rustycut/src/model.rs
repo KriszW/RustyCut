@@ -79,7 +79,7 @@ impl Project {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
     Video,
@@ -88,7 +88,7 @@ pub enum AssetKind {
 }
 
 /// A media file inside the project folder.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct Asset {
     #[serde(default)]
     pub id: String,
@@ -514,7 +514,7 @@ impl Clip {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct ReelInfo {
     pub source_asset_id: String,
     pub source_start_ms: Ms,
@@ -523,7 +523,7 @@ pub struct ReelInfo {
 }
 
 /// A heuristic from 0 to 100. It ranks moments within one video; it does not predict views.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct ViralityScore {
     pub total: u32,
     /// How strongly the first three seconds start.
