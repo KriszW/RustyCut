@@ -1,0 +1,15 @@
+/target/
+/dist/
+**/dist/
+**/gen/schemas/
+.env
+!.env.example
+/data/
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+node_modules/
+test-results/
+.rustycut/
