@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+default = ["native"]
+native = ["dep:base64", "dep:resvg", "dep:tempfile", "dep:ureq"]
+
 [dependencies]
 schemars.workspace = true
 serde.workspace = true
@@ -12,6 +16,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 ttf-parser = "0.25"
 uuid = { version = "1", features = ["v4"] }
+
+base64 = { version = "0.23", optional = true }
+resvg = { version = "0.51", optional = true, default-features = false, features = ["text", "system-fonts"] }
+tempfile = { version = "3", optional = true }
+ureq = { version = "3", optional = true, features = ["json"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1", features = ["v4", "js"] }

@@ -1,0 +1,411 @@
+//! Runs FFmpeg and FFprobe as separate programs.
+
+use crate::model::*;
+use serde_json::Value;
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0} was not found. Install FFmpeg 7 or newer, or set {1}")]
+    MissingTool(String, &'static str),
+    #[error("FFmpeg failed: {0}")]
+    Ffmpeg(String),
+    #[error("{0}: {1}")]
+    Io(String, #[source] std::io::Error),
+    #[error(transparent)]
+    Edit(#[from] crate::command::EditError),
+    #[error("{0}")]
+    Other(String),
+    #[error("cancelled")]
+    Cancelled,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) fn io_err(context: impl std::fmt::Display) -> impl FnOnce(std::io::Error) -> Error {
+    let context = context.to_string();
+    move |e| Error::Io(context, e)
+}
+
+pub(crate) fn other<T>(message: impl Into<String>) -> Result<T> {
+    Err(Error::Other(message.into()))
+}
+
+/// Shared flag that stops a running job.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+    pub fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn program(name: &str, env: &'static str) -> PathBuf {
+    if let Some(path) = std::env::var_os(env).filter(|p| !p.is_empty()) {
+        return path.into();
+    }
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&file)))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| file.into())
+}
+
+fn command(name: &str, env: &'static str) -> Command {
+    let mut c = Command::new(program(name, env));
+    c.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+pub fn ffmpeg() -> Command {
+    let mut c = command("ffmpeg", "RUSTYCUT_FFMPEG");
+    c.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+    c
+}
+
+/// Playlists and similar formats can make FFmpeg open other files or web addresses, so only real
+/// media formats are accepted, whatever the file is called.
+pub const FORMATS: &str = "mov,matroska,avi,mpegts,mpeg,mp3,wav,aac,flac,ogg,image2,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe";
+
+/// Arguments that open a media file as an input.
+pub fn input(path: &Path) -> [std::ffi::OsString; 4] {
+    [
+        "-format_whitelist".into(),
+        FORMATS.into(),
+        "-i".into(),
+        path.into(),
+    ]
+}
+
+fn spawn(c: &mut Command) -> Result<KillOnDrop> {
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.spawn().map(KillOnDrop).map_err(|e| {
+        let name = c.get_program().to_string_lossy().into_owned();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            let env = if name.contains("ffprobe") {
+                "RUSTYCUT_FFPROBE"
+            } else {
+                "RUSTYCUT_FFMPEG"
+            };
+            Error::MissingTool(name, env)
+        } else {
+            Error::Io(name, e)
+        }
+    })
+}
+
+/// Runs a program and hands its standard output to `read`. Standard error is collected so it can
+/// be shown if the program fails.
+pub fn stream(
+    c: &mut Command,
+    cancel: &Cancel,
+    mut read: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut child = spawn(c)?;
+    let stderr = child.0.stderr.take().expect("stderr is piped");
+    let errors = std::thread::spawn(move || {
+        let mut tail: Vec<String> = Vec::new();
+        for line in BufReader::new(stderr).split(b'\n').map_while(|l| l.ok()) {
+            if tail.len() == 12 {
+                tail.remove(0);
+            }
+            tail.push(String::from_utf8_lossy(&line).trim().to_string());
+        }
+        tail.join("\n")
+    });
+    let mut stdout = child.0.stdout.take().expect("stdout is piped");
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        cancel.check()?;
+        let n = stdout.read(&mut buffer).map_err(io_err("reading output"))?;
+        if n == 0 {
+            break;
+        }
+        read(&buffer[..n])?;
+    }
+    let status = child.0.wait().map_err(io_err("waiting for FFmpeg"))?;
+    let message = errors.join().unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::Ffmpeg(if message.is_empty() {
+            status.to_string()
+        } else {
+            message
+        }))
+    }
+}
+
+pub fn run(c: &mut Command, cancel: &Cancel) -> Result<()> {
+    stream(c, cancel, |_| Ok(()))
+}
+
+pub fn output(c: &mut Command) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    stream(c, &Cancel::default(), |bytes| {
+        out.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Runs FFmpeg with progress reports in seconds of finished output.
+pub fn run_with_progress(
+    c: &mut Command,
+    cancel: &Cancel,
+    mut progress: impl FnMut(f64),
+) -> Result<()> {
+    c.args(["-progress", "pipe:1", "-stats_period", "0.25"]);
+    let mut pending = String::new();
+    stream(c, cancel, |bytes| {
+        pending.push_str(&String::from_utf8_lossy(bytes));
+        while let Some(end) = pending.find('\n') {
+            let line: String = pending.drain(..=end).collect();
+            if let Some(us) = line
+                .trim()
+                .strip_prefix("out_time_us=")
+                .and_then(|v| v.parse::<f64>().ok())
+            {
+                progress(us / 1e6);
+            }
+        }
+        Ok(())
+    })
+}
+
+const VIDEO: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "mts", "m2ts", "mpg", "mpeg",
+];
+const AUDIO: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus"];
+const IMAGE: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
+
+pub fn is_media_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|e| {
+            [VIDEO, AUDIO, IMAGE]
+                .iter()
+                .any(|l| l.contains(&e.as_str()))
+        })
+}
+
+/// Reads the details of a media file. `relative` is the path stored in the project.
+pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
+    let mut c = command("ffprobe", "RUSTYCUT_FFPROBE");
+    c.args([
+        "-v",
+        "error",
+        "-of",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "-format_whitelist",
+        FORMATS,
+    ])
+    .arg(file);
+    let json: Value = serde_json::from_slice(&output(&mut c)?)
+        .map_err(|e| Error::Other(format!("ffprobe returned invalid JSON: {e}")))?;
+    let streams = json["streams"].as_array().cloned().unwrap_or_default();
+    let of_type = |kind: &str| {
+        streams.iter().find(|s| {
+            // Cover art in audio files is reported as a video stream.
+            s["codec_type"] == kind && s["disposition"]["attached_pic"] != 1
+        })
+    };
+    let video = of_type("video");
+    let has_audio = of_type("audio").is_some();
+    let extension = file
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let kind = match video {
+        Some(_) if IMAGE.contains(&extension.as_str()) => AssetKind::Image,
+        Some(_) => AssetKind::Video,
+        None if has_audio => AssetKind::Audio,
+        None => return other(format!("{relative} contains no video, image or sound")),
+    };
+    let seconds = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok());
+    let duration = video
+        .and_then(|v| seconds(&v["duration"]))
+        .or_else(|| seconds(&json["format"]["duration"]))
+        .unwrap_or(0.0);
+    let (mut width, mut height) = video.map_or((0, 0), |v| {
+        let sar = v["sample_aspect_ratio"]
+            .as_str()
+            .and_then(|s| s.split_once(':'))
+            .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(1.0);
+        let w = v["width"].as_f64().unwrap_or(0.0) * sar;
+        (w.round() as u32, v["height"].as_u64().unwrap_or(0) as u32)
+    });
+    let rotation = video
+        .and_then(|v| v["side_data_list"].as_array())
+        .and_then(|l| l.iter().find_map(|d| d["rotation"].as_f64()))
+        .unwrap_or(0.0);
+    if (rotation.abs() / 90.0).round() as i64 % 2 == 1 {
+        std::mem::swap(&mut width, &mut height);
+    }
+    Ok(Asset {
+        id: String::new(),
+        name: file
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(relative)
+            .to_string(),
+        path: relative.to_string(),
+        kind,
+        duration_ms: if kind == AssetKind::Image {
+            0
+        } else {
+            (duration * 1000.0).round() as Ms
+        },
+        width,
+        height,
+        has_audio,
+        size_bytes: std::fs::metadata(file).map(|m| m.len()).unwrap_or(0),
+        color_space: video
+            .and_then(|v| v["color_space"].as_str())
+            .unwrap_or_default()
+            .to_string(),
+        missing: false,
+    })
+}
+
+fn seconds(ms: Ms) -> String {
+    format!("{:.3}", ms as f64 / 1000.0)
+}
+
+/// Writes one JPEG picture from a video or image.
+pub fn thumbnail(source: &Path, at_ms: Ms, height: u32, target: &Path) -> Result<()> {
+    let mut c = ffmpeg();
+    if at_ms > 0 {
+        c.args(["-ss", &seconds(at_ms)]);
+    }
+    c.args(input(source))
+        .args(["-frames:v", "1", "-vf", &format!("scale=-2:{height}")])
+        .args(["-q:v", "4", "-f", "mjpeg"])
+        .arg(target);
+    run(&mut c, &Cancel::default())
+}
+
+/// Writes a small H.264 copy that every browser can play and seek quickly.
+pub fn proxy(source: &Path, asset: &Asset, target: &Path, cancel: &Cancel) -> Result<()> {
+    let mut c = ffmpeg();
+    c.args(input(source));
+    if asset.kind == AssetKind::Audio {
+        c.args(["-vn"]);
+    } else {
+        c.args([
+            "-vf",
+            "scale='if(gt(iw,ih),-2,min(iw,720))':'if(gt(iw,ih),min(ih,720),-2)':out_color_matrix=bt709,format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-g", "15", "-bf", "0",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        ]);
+    }
+    let partial = target.with_extension("partial");
+    c.args(["-c:a", "aac", "-b:a", "128k", "-ac", "2"])
+        .args([
+            "-map_metadata",
+            "-1",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(&partial);
+    run(&mut c, cancel)?;
+    std::fs::rename(&partial, target).map_err(io_err(target.display()))
+}
+
+/// Loudness of the sound in fixed windows, as RMS from 0 to 1.
+pub fn rms_windows(source: &Path, window_ms: u32, filter: Option<&str>) -> Result<Vec<f32>> {
+    const RATE: usize = 8000;
+    let mut c = ffmpeg();
+    c.args(input(source)).args(["-vn", "-ac", "1"]);
+    if let Some(f) = filter {
+        c.args(["-af", f]);
+    }
+    c.args(["-ar", "8000", "-f", "s16le", "pipe:1"]);
+    let per_window = RATE * window_ms as usize / 1000;
+    let mut out = Vec::new();
+    let (mut sum, mut count) = (0f64, 0usize);
+    let mut odd: Option<u8> = None;
+    stream(&mut c, &Cancel::default(), |bytes| {
+        for &b in bytes {
+            let Some(low) = odd.take() else {
+                odd = Some(b);
+                continue;
+            };
+            let v = i16::from_le_bytes([low, b]) as f64 / 32768.0;
+            sum += v * v;
+            count += 1;
+            if count == per_window {
+                out.push((sum / count as f64).sqrt() as f32);
+                (sum, count) = (0.0, 0);
+            }
+        }
+        Ok(())
+    })?;
+    if count > 0 {
+        out.push((sum / count as f64).sqrt() as f32);
+    }
+    Ok(out)
+}
+
+/// Times where the picture changes abruptly.
+pub fn scene_cuts(source: &Path) -> Result<Vec<Ms>> {
+    let mut c = ffmpeg();
+    c.args(input(source)).args([
+        "-an",
+        "-vf",
+        "scale=320:-2,select='gt(scene,0.3)',metadata=print:file=-",
+        "-f",
+        "null",
+        "-",
+    ]);
+    let text = output(&mut c)?;
+    Ok(text
+        .lines()
+        .map_while(|l| l.ok())
+        .filter_map(|l| {
+            let time = l.split("pts_time:").nth(1)?;
+            let seconds: f64 = time.split_whitespace().next()?.parse().ok()?;
+            Some((seconds * 1000.0).round() as Ms)
+        })
+        .collect())
+}

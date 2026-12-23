@@ -1,12 +1,21 @@
 //! The shared video editing library of RustyCut.
 //!
-//! It has no user interface and compiles to WebAssembly.
+//! Without the `native` feature it contains the project model, all edits, the preview maths and
+//! the collaboration client, and compiles to WebAssembly. With it, it also reads media, renders,
+//! analyses footage and talks to AI agents. It has no user interface and works headless.
 
 pub mod command;
 pub mod evaluate;
 pub mod model;
 pub mod replica;
 pub mod svg;
+
+#[cfg(feature = "native")]
+pub mod analysis;
+#[cfg(feature = "native")]
+pub mod media;
+#[cfg(feature = "native")]
+pub mod transcribe;
 
 pub use command::{Command, EditError};
 pub use model::*;
