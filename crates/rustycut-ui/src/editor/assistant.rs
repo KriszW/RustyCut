@@ -1,0 +1,570 @@
+//! Editing with natural language, and the skills that guide it.
+
+use crate::desktop;
+use crate::home::AssistantSettings;
+use crate::session::Session;
+use crate::ui::*;
+use leptos::html;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use rustycut::Command;
+use rustycut::skills::{self, Skill};
+use serde_json::json;
+use web_sys::KeyboardEvent;
+
+#[derive(Clone, PartialEq)]
+struct Turn {
+    id: usize,
+    from_user: bool,
+    text: String,
+    changed: bool,
+}
+
+#[component]
+pub fn Assistant() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let toasts = expect_context::<Toasts>();
+    let turns = RwSignal::new(Vec::<Turn>::new());
+    let draft = RwSignal::new(String::new());
+    let busy = RwSignal::new(None::<u32>);
+    let managing = RwSignal::new(false);
+    let settings = RwSignal::new(false);
+    let input = NodeRef::<html::Textarea>::new();
+    let log = NodeRef::<html::Div>::new();
+
+    let all_skills = Memo::new(move |_| {
+        let project = session.project.get();
+        session
+            .installed
+            .with(|i| skills::available(&project, &i.skills))
+    });
+    // Typing a slash at the start lists the skills that match.
+    let matching = Memo::new(move |_| {
+        let text = draft.get();
+        let Some(typed) = text
+            .strip_prefix('/')
+            .filter(|t| !t.contains(char::is_whitespace))
+        else {
+            return Vec::new();
+        };
+        let mut found = all_skills.get();
+        found.retain(|s| s.name.contains(typed));
+        found
+    });
+    let marked = RwSignal::new(0usize);
+    Effect::new(move |_| {
+        matching.track();
+        marked.set(0);
+    });
+    let choose = move |name: &str| {
+        let rest = draft.with_untracked(|d| {
+            let (_, rest) = d.strip_prefix('/').map_or(("", d.as_str()), |t| {
+                t.split_once(char::is_whitespace).unwrap_or((t, ""))
+            });
+            rest.trim_start().to_string()
+        });
+        draft.set(format!("/{name} {rest}"));
+        if let Some(input) = input.get_untracked() {
+            let _ = input.focus();
+        }
+    };
+    Effect::new(move |_| {
+        turns.track();
+        busy.track();
+        if let Some(log) = log.get_untracked() {
+            request_animation_frame(move || log.set_scroll_top(log.scroll_height()));
+        }
+    });
+
+    let send = move || {
+        let message = draft.get_untracked().trim().to_string();
+        if message.is_empty() || busy.get_untracked().is_some() {
+            return;
+        }
+        let history: Vec<_> = turns.with_untracked(|t| {
+            let role = |t: &Turn| if t.from_user { "user" } else { "assistant" };
+            t.iter()
+                .map(|t| json!({"role": role(t), "content": t.text}))
+                .collect()
+        });
+        let add = move |from_user: bool, text: String, changed: bool| {
+            turns.try_update(|t| {
+                let id = t.len();
+                t.push(Turn {
+                    id,
+                    from_user,
+                    text,
+                    changed,
+                });
+            });
+        };
+        add(true, message.clone(), false);
+        draft.set(String::new());
+        let request = json!({
+            "message": message,
+            "history": history,
+            "sequence_id": session.sequence.with_untracked(|s| s.id.clone()),
+            "playhead_ms": session.playhead.get_untracked(),
+            "clip_id": session.selected.get_untracked(),
+        });
+        spawn_local(async move {
+            let answer = session.run_job("assistant", request, busy).await;
+            busy.try_set(None);
+            match answer {
+                Ok(answer) => {
+                    let command =
+                        serde_json::from_value::<Option<Command>>(answer["command"].clone());
+                    let changed = match command {
+                        Ok(Some(command)) => session.apply(command),
+                        _ => false,
+                    };
+                    let text = answer["reply"].as_str().unwrap_or("Done.").to_string();
+                    add(false, text, changed);
+                }
+                Err(e) => {
+                    // Keep the message so it can be sent again.
+                    turns.try_update(Vec::pop);
+                    draft.try_set(message);
+                    toasts.error(e);
+                }
+            }
+        });
+    };
+    let keys = move |ev: KeyboardEvent| {
+        let options = matching.get_untracked();
+        match ev.key().as_str() {
+            "ArrowDown" if !options.is_empty() => marked.update(|m| *m = (*m + 1) % options.len()),
+            "ArrowUp" if !options.is_empty() => {
+                marked.update(|m| *m = (*m + options.len() - 1) % options.len());
+            }
+            "Enter" | "Tab" if !options.is_empty() => {
+                if let Some(skill) = options.get(marked.get_untracked()) {
+                    choose(&skill.name);
+                }
+            }
+            // Not while an input method is composing a character.
+            "Enter" if !ev.shift_key() && !ev.is_composing() => send(),
+            _ => return,
+        }
+        ev.prevent_default();
+    };
+    let not_set_up = move || session.installed.with(|i| !i.assistant);
+    view! {
+        <div class="chat">
+            <div class="panel-title">
+                <h2>"Assistant"</h2>
+                <button
+                    type="button"
+                    class="button quiet small"
+                    on:click=move |_| managing.set(true)
+                >
+                    <IconView icon=Icon::Skill />
+                    "Skills"
+                </button>
+            </div>
+            <div class="chat-log" node_ref=log aria-live="polite">
+                <Show when=move || turns.with(Vec::is_empty)>
+                    <p class="muted">
+                        "Say what you want to change, for example “make the first clip black and white” or “add captions”. Type / to use a skill."
+                    </p>
+                    <div class="chips">
+                        <For each=move || all_skills.get() key=|s| s.clone() let:skill>
+                            <SkillChip skill choose=Callback::new(move |n: String| choose(&n)) />
+                        </For>
+                    </div>
+                </Show>
+                <For each=move || turns.get() key=|t| t.id let:turn>
+                    <div class="turn" class:mine=turn.from_user>
+                        <p>{turn.text.clone()}</p>
+                        {turn
+                            .changed
+                            .then(|| {
+                                view! {
+                                    <small>
+                                        <IconView icon=Icon::Check />
+                                        "Video changed. Undo takes it back in one step."
+                                    </small>
+                                }
+                            })}
+                    </div>
+                </For>
+                <Show when=move || busy.get().is_some()>
+                    <p class="muted working">"Working…"</p>
+                </Show>
+            </div>
+            <Show when=not_set_up>
+                <div class="hint">
+                    <p>
+                        {if session.account().is_some() {
+                            "No language model is set up on this server yet. The administrator can add one in the settings file."
+                        } else {
+                            "Choose a language model to use the assistant."
+                        }}
+                    </p>
+                    {session
+                        .account()
+                        .is_none()
+                        .then(|| {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="button small"
+                                    on:click=move |_| settings.set(true)
+                                >
+                                    "Set up"
+                                </button>
+                            }
+                        })}
+                </div>
+            </Show>
+            <Show when=move || !matching.with(Vec::is_empty)>
+                <ul class="skill-menu" role="listbox" id="skill-menu" aria-label="Skills">
+                    <For
+                        each=move || { matching.get().into_iter().enumerate().collect::<Vec<_>>() }
+                        key=|(i, s)| (*i, s.name.clone())
+                        let:item
+                    >
+                        {
+                            let (index, skill) = item;
+                            let name = skill.name.clone();
+                            view! {
+                                <li
+                                    role="option"
+                                    aria-selected=move || (marked.get() == index).to_string()
+                                    on:pointerdown=move |ev| {
+                                        ev.prevent_default();
+                                        choose(&name);
+                                    }
+                                >
+                                    <strong>"/"{skill.name}</strong>
+                                    <small>{skill.description}</small>
+                                </li>
+                            }
+                        }
+                    </For>
+                </ul>
+            </Show>
+            <form
+                class="chat-form"
+                on:submit=move |ev| {
+                    ev.prevent_default();
+                    send();
+                }
+            >
+                <textarea
+                    node_ref=input
+                    rows="2"
+                    aria-label="Message to the assistant"
+                    aria-controls="skill-menu"
+                    placeholder="What should change?"
+                    disabled=move || not_set_up() || !session.can_edit.get()
+                    prop:value=draft
+                    on:input=move |ev| draft.set(event_target_value(&ev))
+                    on:keydown=keys
+                ></textarea>
+                <button
+                    type="submit"
+                    class="button primary"
+                    aria-label="Send"
+                    title="Send"
+                    disabled=move || {
+                        busy.get().is_some() || draft.with(|d| d.trim().is_empty())
+                    }
+                >
+                    <IconView icon=Icon::Send />
+                </button>
+            </form>
+        </div>
+        <Skills open=managing all_skills />
+        {session.account().is_none().then(|| view! { <LocalSettings open=settings /> })}
+    }
+}
+
+#[component]
+fn LocalSettings(open: RwSignal<bool>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    Effect::new(move |was_open: Option<bool>| {
+        if was_open == Some(true) && !open.get() {
+            session.refresh_installed();
+        }
+        open.get()
+    });
+    view! { <AssistantSettings open /> }
+}
+
+#[component]
+fn SkillChip(skill: Skill, choose: Callback<String>) -> impl IntoView {
+    let name = skill.name.clone();
+    view! {
+        <button
+            type="button"
+            class="chip"
+            title=skill.description
+            on:click=move |_| choose.run(name.clone())
+        >
+            "/"
+            {skill.name.clone()}
+        </button>
+    }
+}
+
+/// Shows all skills. Those stored in the project can be changed; the others can be copied into it.
+#[component]
+fn Skills(open: RwSignal<bool>, all_skills: Memo<Vec<Skill>>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let toasts = expect_context::<Toasts>();
+    // The skill that is being written, or nothing while the list is shown.
+    let editing = RwSignal::new(false);
+    let (name, description, instructions) = (
+        RwSignal::new(String::new()),
+        RwSignal::new(String::new()),
+        RwSignal::new(String::new()),
+    );
+    let picker = NodeRef::<html::Input>::new();
+    let edit = move |skill: Skill| {
+        name.set(skill.name);
+        description.set(skill.description);
+        instructions.set(skill.instructions);
+        editing.set(true);
+    };
+    let blank = move |_| {
+        edit(Skill {
+            name: String::new(),
+            description: String::new(),
+            instructions: String::new(),
+        });
+    };
+    let in_project = move |n: &str| {
+        session
+            .project
+            .with(|p| p.skills.iter().any(|s| s.name == n))
+    };
+    let installed = move |n: &str| {
+        session
+            .installed
+            .with(|i| i.skills.iter().any(|s| s.name == n))
+    };
+    let save = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let skill = Skill {
+            // Spaces are what people type; the format wants hyphens.
+            name: name
+                .get_untracked()
+                .trim()
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join("-"),
+            description: description.get_untracked().trim().to_string(),
+            instructions: instructions.get_untracked().trim().to_string(),
+        };
+        if session.apply(Command::SaveSkill { skill }) {
+            editing.set(false);
+        }
+    };
+    let import = move |ev: leptos::ev::Event| {
+        let input: web_sys::HtmlInputElement = event_target(&ev);
+        let file = input.files().and_then(|f| f.get(0));
+        input.set_value("");
+        let Some(file) = file else { return };
+        spawn_local(async move {
+            let text = wasm_bindgen_futures::JsFuture::from(file.text()).await;
+            let text = text.ok().and_then(|t| t.as_string()).unwrap_or_default();
+            match Skill::parse(&text) {
+                // Shown before it is stored, because a skill can change what the assistant does.
+                Ok(skill) => edit(skill),
+                Err(e) => toasts.error(e.to_string()),
+            }
+        });
+    };
+    let title = Signal::derive(move || {
+        String::from(if editing.get() {
+            "Edit skill"
+        } else {
+            "Skills"
+        })
+    });
+    Effect::new(move |_| {
+        if !open.get() {
+            editing.set(false);
+        }
+    });
+    let list = move || {
+        view! {
+            <p class="muted">
+                "Skills are instructions for the assistant. It picks a fitting one by its description, or you call one with /name. Skills saved here belong to the project and everybody working on it."
+            </p>
+            <div class="button-row">
+                <button
+                    type="button"
+                    class="button primary"
+                    on:click=blank
+                    disabled=move || !session.can_edit.get()
+                >
+                    <IconView icon=Icon::Add />
+                    "New skill"
+                </button>
+                <button
+                    type="button"
+                    class="button"
+                    disabled=move || !session.can_edit.get()
+                    on:click=move |_| {
+                        if let Some(picker) = picker.get_untracked() {
+                            picker.click();
+                        }
+                    }
+                >
+                    <IconView icon=Icon::Upload />
+                    "Import SKILL.md"
+                </button>
+                <input
+                    node_ref=picker
+                    type="file"
+                    accept=".md,text/markdown"
+                    hidden
+                    on:change=import
+                />
+            </div>
+            <ul class="skill-list">
+                <For each=move || all_skills.get() key=|s| s.clone() let:skill>
+                    {
+                        let n = skill.name.clone();
+                        let own = in_project(&n);
+                        let source = if own {
+                            "This project"
+                        } else if installed(&n) {
+                            if session.account().is_some() { "This server" } else { "This computer" }
+                        } else {
+                            "Built in"
+                        };
+                        let (verb, icon) = if own {
+                            ("Edit", Icon::Edit)
+                        } else {
+                            ("Copy to this project and edit", Icon::Copy)
+                        };
+                        let copy = skill.clone();
+                        view! {
+                            <li>
+                                <div>
+                                    <strong>"/"{n.clone()}</strong>
+                                    <span class="badge plain">{source}</span>
+                                    <p>{skill.description.clone()}</p>
+                                </div>
+                                <IconButton
+                                    icon
+                                    label=format!("{verb}: {n}")
+                                    on_press=move |()| edit(copy.clone())
+                                    disabled=Signal::derive(move || !session.can_edit.get())
+                                />
+                                {own
+                                    .then(|| {
+                                        let label = format!("Delete {n}");
+                                        let n = n.clone();
+                                        view! {
+                                            <IconButton
+                                                icon=Icon::Delete
+                                                label
+                                                on_press=move |()| {
+                                                    session.apply(Command::RemoveSkill { name: n.clone() });
+                                                }
+                                                disabled=Signal::derive(move || {
+                                                    !session.can_edit.get()
+                                                })
+                                            />
+                                        }
+                                    })}
+                            </li>
+                        }
+                    }
+                </For>
+            </ul>
+        }
+    };
+    let form = move || {
+        view! {
+            <form class="stack" on:submit=save>
+                <TextField
+                    label="Name"
+                    value=name
+                    hint="Lowercase words, for example brand-titles"
+                    required=true
+                />
+                <TextField
+                    label="When to use it"
+                    value=description
+                    hint="What it does and for which requests. The assistant decides by this text."
+                    required=true
+                />
+                <label class="field">
+                    <span>"Instructions"</span>
+                    <textarea
+                        rows="12"
+                        required
+                        prop:value=instructions
+                        on:input=move |ev| instructions.set(event_target_value(&ev))
+                    ></textarea>
+                </label>
+                <div class="actions">
+                    <button type="button" class="button" on:click=move |_| editing.set(false)>
+                        "Cancel"
+                    </button>
+                    <button type="submit" class="button primary">
+                        "Save in this project"
+                    </button>
+                </div>
+            </form>
+        }
+    };
+    view! {
+        <Dialog open title>
+            {move || if editing.get() { form().into_any() } else { list().into_any() }}
+        </Dialog>
+    }
+}
+
+/// Offers to download the speech model where it is missing.
+#[component]
+pub fn SpeechModel() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let toasts = expect_context::<Toasts>();
+    let busy = RwSignal::new(false);
+    let is_admin = session.account().is_none_or(|(_, a)| a.user.is_admin);
+    let download = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            let result = match session.account() {
+                Some((_, account)) => account.post::<()>("/speech-model", json!({})).await,
+                None => desktop::download_speech_model().await,
+            };
+            busy.try_set(false);
+            match result {
+                Ok(()) => session.refresh_installed(),
+                Err(e) => toasts.error(e),
+            }
+        });
+    };
+    view! {
+        <Show when=move || session.installed.with(|i| !i.speech_model)>
+            <div class="hint">
+                <p>
+                    {if is_admin {
+                        "Captions need a speech model. It runs locally, so nothing you say leaves this system."
+                    } else {
+                        "Captions need a speech model. Ask the administrator to download it."
+                    }}
+                </p>
+                {is_admin
+                    .then(|| {
+                        view! {
+                            <button type="button" class="button small" disabled=busy on:click=download>
+                                <IconView icon=Icon::Download />
+                                {move || {
+                                    if busy.get() { "Downloading…" } else { "Download (148 MB)" }
+                                }}
+                            </button>
+                        }
+                    })}
+            </div>
+        </Show>
+    }
+}

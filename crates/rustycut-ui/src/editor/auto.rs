@@ -1,0 +1,315 @@
+//! Preview features: smart edit and reels.
+
+use super::assistant::SpeechModel;
+use crate::session::Session;
+use crate::ui::*;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use rustycut::{AssetKind, Command, Ms, ReelInfo};
+use serde_json::{Value, json};
+
+#[component]
+pub fn Auto() -> impl IntoView {
+    view! {
+        <SmartEdit />
+        <Reels />
+    }
+}
+
+/// Runs a job, shows its progress and opens the first new sequence.
+fn run(session: Session, kind: &'static str, options: Value, progress: RwSignal<Option<u32>>) {
+    let toasts = expect_context::<Toasts>();
+    spawn_local(async move {
+        match session.run_job(kind, options, progress).await {
+            Ok(result) => {
+                let ids: Vec<String> =
+                    serde_json::from_value(result["sequence_ids"].clone()).unwrap_or_default();
+                if let Some(id) = ids.first() {
+                    session.select_sequence(id);
+                }
+                toasts.info(match (kind, ids.len()) {
+                    ("reels", 1) => "1 reel is ready to edit".to_string(),
+                    ("reels", n) => format!("{n} reels are ready to edit"),
+                    _ => "The smart edit is ready. Your original is unchanged.".to_string(),
+                });
+            }
+            Err(e) => {
+                progress.try_set(None);
+                toasts.error(e);
+            }
+        }
+    });
+}
+
+#[component]
+fn RunButton(
+    #[prop(into)] label: String,
+    progress: RwSignal<Option<u32>>,
+    #[prop(into)] disabled: Signal<bool>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            class="button primary wide"
+            disabled=move || disabled.get() || progress.get().is_some()
+            on:click=move |_| on_press()
+        >
+            <IconView icon=Icon::Magic />
+            {move || {
+                if progress.get().is_some() { "Looking at your footage…".into() } else { label.clone() }
+            }}
+        </button>
+        <Show when=move || progress.get().is_some()>
+            <progress
+                max="100"
+                value=move || progress.get().filter(|p| *p > 0).map(|p| p.to_string())
+                aria-label="Progress"
+            ></progress>
+        </Show>
+    }
+}
+
+fn checkbox(label: &'static str, value: RwSignal<bool>, disabled: Signal<bool>) -> impl IntoView {
+    view! {
+        <label class="check">
+            <input
+                type="checkbox"
+                prop:checked=value
+                disabled=disabled
+                on:change=move |ev| value.set(event_target_checked(&ev))
+            />
+            {label}
+        </label>
+    }
+}
+
+#[component]
+fn SmartEdit() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let progress = RwSignal::new(None);
+    let (silences, best, captions, transitions) = (
+        RwSignal::new(true),
+        RwSignal::new(false),
+        RwSignal::new(false),
+        RwSignal::new(false),
+    );
+    let seconds = RwSignal::new("30".to_string());
+    let music = RwSignal::new(String::new());
+    let no_speech = Signal::derive(move || session.installed.with(|i| !i.speech_model));
+    let songs = move || {
+        session.project.with(|p| {
+            let songs = p.assets.iter().filter(|a| a.kind == AssetKind::Audio);
+            songs
+                .map(|a| (a.id.clone(), a.name.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let nothing = Signal::derive(move || {
+        !session.can_edit.get()
+            || session
+                .project
+                .with(|p| p.assets.iter().all(|a| a.kind == AssetKind::Audio))
+    });
+    let start = move || {
+        let target: f64 = seconds.get_untracked().parse().unwrap_or(30.0);
+        let target = if best.get_untracked() {
+            (target.clamp(1.0, 3600.0) * 1000.0) as Ms
+        } else {
+            0
+        };
+        let options = json!({
+            "cut_silences": silences.get_untracked(),
+            "target_ms": target,
+            "music_asset_id": Some(music.get_untracked()).filter(|m| !m.is_empty()),
+            "captions": captions.get_untracked() && !no_speech.get_untracked(),
+            "transitions": transitions.get_untracked(),
+        });
+        run(session, "smart_edit", options, progress);
+    };
+    let never = Signal::derive(|| false);
+    view! {
+        <section class="auto-section">
+            <h2>"Smart edit " <PreviewBadge /></h2>
+            <p class="muted">"Builds a first cut from all your footage. Everything in it can be changed."</p>
+            {checkbox("Cut out silences", silences, never)}
+            {checkbox("Keep only the best moments", best, never)}
+            <Show when=move || best.get()>
+                <label class="row-field">
+                    <span>"Length"</span>
+                    <span class="with-unit">
+                        <input
+                            type="text"
+                            inputmode="numeric"
+                            prop:value=seconds
+                            on:input=move |ev| seconds.set(event_target_value(&ev))
+                        />
+                        <span aria-hidden="true">"s"</span>
+                    </span>
+                </label>
+            </Show>
+            {checkbox("Fade between different clips", transitions, never)}
+            {checkbox("Add captions", captions, no_speech)}
+            <SpeechModel />
+            <label class="row-field">
+                <span>"Cut to the beat of"</span>
+                <select on:change=move |ev| music.set(event_target_value(&ev))>
+                    <option value="">"No music"</option>
+                    <For each=songs key=|s| s.clone() let:song>
+                        <option value=song.0>{song.1}</option>
+                    </For>
+                </select>
+            </label>
+            <RunButton label="Create smart edit" progress disabled=nothing on_press=start />
+        </section>
+    }
+}
+
+#[component]
+fn Reels() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let progress = RwSignal::new(None);
+    let source = RwSignal::new(String::new());
+    let count = RwSignal::new("3".to_string());
+    let captions = RwSignal::new(true);
+    let no_speech = Signal::derive(move || session.installed.with(|i| !i.speech_model));
+    let videos = move || {
+        session.project.with(|p| {
+            let videos = p.assets.iter().filter(|a| a.kind == AssetKind::Video);
+            videos
+                .map(|a| {
+                    (
+                        a.id.clone(),
+                        format!("{} ({})", a.name, time_text(a.duration_ms)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let nothing = Signal::derive(move || !session.can_edit.get() || videos().is_empty());
+    let start = move || {
+        let options = json!({
+            "asset_id": source.get_untracked(),
+            "count": count.get_untracked().parse::<usize>().unwrap_or(3),
+            "captions": captions.get_untracked(),
+        });
+        run(session, "reels", options, progress);
+    };
+    let reels = Memo::new(move |_| {
+        session.project.with(|p| {
+            let mut reels: Vec<(String, String, Ms, ReelInfo)> = p
+                .sequences
+                .iter()
+                .filter_map(|s| {
+                    Some((
+                        s.id.clone(),
+                        s.name.clone(),
+                        s.duration_ms(),
+                        s.reel.clone()?,
+                    ))
+                })
+                .collect();
+            reels.sort_by_key(|r| std::cmp::Reverse(r.3.score.total));
+            reels
+        })
+    });
+    view! {
+        <section class="auto-section">
+            <h2>"Reels " <PreviewBadge /></h2>
+            <p class="muted">"Finds the most engaging moments of a long video and makes a vertical short from each."</p>
+            <label class="row-field">
+                <span>"From"</span>
+                <select on:change=move |ev| source.set(event_target_value(&ev))>
+                    <option value="">"The longest video"</option>
+                    <For each=videos key=|v| v.clone() let:video>
+                        <option value=video.0>{video.1}</option>
+                    </For>
+                </select>
+            </label>
+            <label class="row-field">
+                <span>"How many"</span>
+                <select on:change=move |ev| count.set(event_target_value(&ev))>
+                    {["1", "3", "5", "10"]
+                        .map(|n| view! { <option value=n selected=n == "3">{n}</option> })
+                        .collect_view()}
+                </select>
+            </label>
+            {checkbox("Add captions", captions, no_speech)}
+            <RunButton label="Create reels" progress disabled=nothing on_press=start />
+            <ol class="reels">
+                <For each=move || reels.get() key=|r| r.clone() let:reel>
+                    <Reel id=reel.0 name=reel.1 length=reel.2 info=reel.3 />
+                </For>
+            </ol>
+            <Show when=move || !reels.with(Vec::is_empty)>
+                <p class="muted">
+                    "The score compares moments of your video with each other. It cannot predict views."
+                </p>
+            </Show>
+        </section>
+    }
+}
+
+#[component]
+fn Reel(id: String, name: String, length: Ms, info: ReelInfo) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let score = info.score;
+    let current = {
+        let id = id.clone();
+        move || session.sequence.with(|s| s.id == id)
+    };
+    let (open, remove) = (id.clone(), id);
+    let parts = [
+        ("Hook", score.hook),
+        ("Energy", score.energy),
+        ("Pace", score.pace),
+        ("Complete", score.completeness),
+        ("Length", score.length),
+    ];
+    let label = format!("Delete {name}");
+    view! {
+        <li class="reel" class:current=current>
+            <button type="button" class="reel-open" on:click=move |_| session.select_sequence(&open)>
+                <span class="score" title="Virality score out of 100">
+                    {score.total}
+                    <span class="hidden-text">" of 100"</span>
+                </span>
+                <span class="reel-text">
+                    <strong>{name}</strong>
+                    <small>{time_text(length)}</small>
+                </span>
+            </button>
+            <IconButton
+                icon=Icon::Delete
+                label
+                on_press=move |()| {
+                    session.apply(Command::RemoveSequence { sequence_id: remove.clone() });
+                }
+                disabled=Signal::derive(move || !session.can_edit.get())
+            />
+            <details>
+                <summary>"Why this score"</summary>
+                <dl>
+                    {parts
+                        .map(|(name, value)| {
+                            view! {
+                                <dt>{name}</dt>
+                                <dd>
+                                    <meter min="0" max="100" value=value></meter>
+                                    {value}
+                                </dd>
+                            }
+                        })
+                        .collect_view()}
+                </dl>
+                <ul>
+                    {score
+                        .reasons
+                        .into_iter()
+                        .map(|r| view! { <li>{r}</li> })
+                        .collect_view()}
+                </ul>
+            </details>
+        </li>
+    }
+}
