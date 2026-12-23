@@ -1,6 +1,7 @@
 //! Works out what is on the canvas at a given time. The live preview uses the numbers directly and
 //! the exporter turns the same rules into FFmpeg expressions, so both show the same picture.
 
+use crate::command::Command;
 use crate::model::*;
 use crate::svg;
 
@@ -67,6 +68,55 @@ pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
         previous = Some(key);
     }
     previous.map_or(fallback, |k| k.value)
+}
+
+/// Places a clip as the user sees it at `local_ms`. A property that is animated gets a keyframe at
+/// that moment, so the animation keeps working. Other properties change for the whole clip.
+pub fn place(clip: &Clip, local_ms: Ms, patch: &TransformPatch) -> Command {
+    let mut rest = patch.clone();
+    let mut keyframes = clip.keyframes.clone();
+    for (property, value) in [
+        (KeyframeProperty::X, &mut rest.x),
+        (KeyframeProperty::Y, &mut rest.y),
+        (KeyframeProperty::Scale, &mut rest.scale),
+        (KeyframeProperty::Rotation, &mut rest.rotation),
+    ] {
+        if clip.keyframes.iter().any(|k| k.property == property)
+            && let Some(value) = value.take()
+        {
+            set_keyframe(&mut keyframes, property, local_ms, value);
+        }
+    }
+    let clip_id = clip.id.clone();
+    let transform = Command::SetTransform {
+        clip_id: clip_id.clone(),
+        patch: rest.clone(),
+    };
+    if keyframes == clip.keyframes {
+        return transform;
+    }
+    let animate = Command::SetKeyframes { clip_id, keyframes };
+    if rest == TransformPatch::default() {
+        animate
+    } else {
+        Command::batch("Move", vec![transform, animate])
+    }
+}
+
+/// Adds a keyframe or changes the value of the one that is already there.
+pub fn set_keyframe(keys: &mut Vec<Keyframe>, property: KeyframeProperty, at_ms: Ms, value: f64) {
+    match keys
+        .iter_mut()
+        .find(|k| k.property == property && k.at_ms == at_ms)
+    {
+        Some(key) => key.value = value,
+        None => keys.push(Keyframe {
+            property,
+            at_ms,
+            value,
+            easing: Easing::default(),
+        }),
+    }
 }
 
 /// Layers visible at `at_ms`, bottom first.
@@ -194,6 +244,24 @@ mod tests {
         assert_eq!(mid.len(), 2);
         assert!((mid[1].opacity - 0.5).abs() < 1e-9);
         assert_eq!(layers_at(&seq, 1400).len(), 1);
+    }
+
+    #[test]
+    fn moving_an_animated_clip_keeps_the_animation() {
+        let mut clip = text_clip(0, 2000);
+        set_keyframe(&mut clip.keyframes, KeyframeProperty::X, 0, 0.0);
+        let patch = TransformPatch {
+            x: Some(0.4),
+            y: Some(0.1),
+            ..Default::default()
+        };
+        let mut project = Project::new("p", ProjectKind::Vertical);
+        project.sequences[0].tracks[0].clips.push(clip.clone());
+        project.apply(&place(&clip, 1000, &patch)).unwrap();
+        let moved = &project.sequences[0].tracks[0].clips[0];
+        assert_eq!(animated(moved, KeyframeProperty::X, 0.0), 0.0);
+        assert_eq!(animated(moved, KeyframeProperty::X, 1000.0), 0.4);
+        assert_eq!((moved.transform.x, moved.transform.y), (0.0, 0.1));
     }
 
     #[test]
