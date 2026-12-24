@@ -9,6 +9,8 @@ use leptos::prelude::*;
 use rustycut::{
     AssetKind, Clip, ClipContent, Command, Marker, Ms, Project, Sequence, Track, TrackKind, arrange,
 };
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use web_sys::{MouseEvent, PointerEvent};
@@ -224,7 +226,8 @@ fn MarkerFlag(id: String, zoom: RwSignal<f64>) -> impl IntoView {
         };
         let from = ev.client_x() as f64;
         let button = ev.current_target();
-        let latest = StoredValue::new(None::<Command>);
+        let latest = Rc::new(RefCell::new(None::<Command>));
+        let result = latest.clone();
         let sequence = session.sequence.get_untracked();
         let points = snap_points(&sequence, session.playhead.get_untracked(), &[]);
         follow_pointer(
@@ -232,7 +235,7 @@ fn MarkerFlag(id: String, zoom: RwSignal<f64>) -> impl IntoView {
             move |ev| {
                 let moved = ev.client_x() as f64 - from;
                 let per_ms = zoom.get_untracked() / 1000.0;
-                if latest.with_value(Option::is_none) && moved.abs() < 4.0
+                if latest.borrow().is_none() && moved.abs() < 4.0
                     || !session.can_edit.get_untracked()
                 {
                     return;
@@ -247,9 +250,9 @@ fn MarkerFlag(id: String, zoom: RwSignal<f64>) -> impl IntoView {
                     color: None,
                 };
                 session.preview(command.clone());
-                latest.set_value(Some(command));
+                latest.replace(Some(command));
             },
-            move |finished| match latest.get_value() {
+            move |finished| match result.take() {
                 Some(command) if finished => {
                     session.apply(command);
                 }
@@ -800,7 +803,8 @@ fn drag_clip(session: Session, id: String, part: Part, ev: &PointerEvent, zoom: 
     let points = snap_points(&sequence, playhead, std::slice::from_ref(&id));
     let (first, last) = limits(&project, &sequence.tracks[row], &clip);
     let rows = display_order(&sequence);
-    let latest = StoredValue::new(None::<Command>);
+    let latest = Rc::new(RefCell::new(None::<Command>));
+    let result = latest.clone();
     let mut moving = false;
     follow_pointer(
         ev.pointer_id(),
@@ -863,9 +867,9 @@ fn drag_clip(session: Session, id: String, part: Part, ev: &PointerEvent, zoom: 
                 }
             };
             session.preview(command.clone());
-            latest.set_value(Some(command));
+            latest.replace(Some(command));
         },
-        move |finished| match latest.get_value().filter(|_| finished) {
+        move |finished| match result.take().filter(|_| finished) {
             Some(command) => {
                 session.apply(command);
             }
@@ -891,16 +895,18 @@ fn drag_group(
     let per_ms = zoom.get_untracked() / 1000.0;
     let reach = (SNAP / per_ms) as Ms;
     let points = snap_points(&sequence, session.playhead.get_untracked(), &ids);
-    let latest = StoredValue::new(None::<Command>);
-    let moving = StoredValue::new(false);
+    let latest = Rc::new(RefCell::new(None::<Command>));
+    let result = latest.clone();
+    let moving = Rc::new(Cell::new(false));
+    let moved = moving.clone();
     follow_pointer(
         ev.pointer_id(),
         move |ev| {
             let (dx, dy) = (ev.client_x() as f64 - from.0, ev.client_y() as f64 - from.1);
-            if !moving.get_value() && dx.hypot(dy) < 4.0 {
+            if !moving.get() && dx.hypot(dy) < 4.0 {
                 return;
             }
-            moving.set_value(true);
+            moving.set(true);
             let mut delta = (dx / per_ms) as Ms;
             if !ev.alt_key() {
                 let near = |e: &Ms| Some(snap(&points, e + delta, reach)? - e);
@@ -919,18 +925,18 @@ fn drag_group(
                 // Where there is no room, the clips stay at the last place that had some.
                 if (*project).clone().apply(&command).is_ok() {
                     session.preview(command.clone());
-                    latest.set_value(Some(command));
+                    latest.replace(Some(command));
                     break;
                 }
             }
         },
-        move |finished| match latest.get_value().filter(|_| finished) {
+        move |finished| match result.take().filter(|_| finished) {
             Some(command) => {
                 session.apply(command);
             }
             None => {
                 session.cancel_preview();
-                if !moving.get_value() {
+                if !moved.get() {
                     session.select(&pressed);
                 }
             }

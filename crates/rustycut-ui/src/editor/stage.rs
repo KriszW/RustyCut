@@ -11,6 +11,7 @@ use rustycut::{
     TransformPatch, look, svg,
 };
 use std::cell::RefCell;
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use web_sys::PointerEvent;
 
@@ -830,7 +831,8 @@ fn start_drag(
         moved: false,
     };
     let local = session.playhead.get_untracked() - clip.start_ms;
-    let latest = StoredValue::new(None::<Command>);
+    let latest = Rc::new(RefCell::new(None::<Command>));
+    let result = latest.clone();
     follow_pointer(
         ev.pointer_id(),
         move |ev| {
@@ -875,11 +877,11 @@ fn start_drag(
             }
             let command = place(&clip, local, &patch);
             session.preview(command.clone());
-            latest.set_value(Some(command));
+            latest.replace(Some(command));
         },
         move |finished| {
             guides.set((false, false));
-            match latest.get_value().filter(|_| finished) {
+            match result.take().filter(|_| finished) {
                 Some(command) => {
                     session.apply(command);
                 }
@@ -891,6 +893,9 @@ fn start_drag(
 
 /// Calls `moved` for every movement of a pointer and `ended` once. `ended` gets false if the system
 /// took the pointer away, for example to scroll.
+///
+/// The element under the pointer can be removed meanwhile, for example when a clip is dragged to
+/// another track. That is why nothing here, or in the callers, is kept in a `StoredValue`.
 pub fn follow_pointer(
     pointer: i32,
     moved: impl FnMut(PointerEvent) + 'static,
@@ -898,30 +903,35 @@ pub fn follow_pointer(
 ) {
     use leptos::ev::{pointercancel, pointermove, pointerup};
     type Handles = Vec<WindowListenerHandle>;
-    let handles = StoredValue::new_local(Handles::new());
+    let handles = Rc::new(RefCell::new(Handles::new()));
     let moved = RefCell::new(moved);
-    let ended = StoredValue::new_local(Some(ended));
-    let finish = move |id: i32, complete: bool| {
-        if id != pointer {
-            return;
-        }
-        for handle in handles.try_update_value(std::mem::take).unwrap_or_default() {
-            handle.remove();
-        }
-        if let Some(ended) = ended.try_update_value(Option::take).flatten() {
-            ended(complete);
+    let ended = Rc::new(RefCell::new(Some(ended)));
+    let finish = {
+        let handles = handles.clone();
+        move |id: i32, complete: bool| {
+            if id != pointer {
+                return;
+            }
+            for handle in handles.take() {
+                handle.remove();
+            }
+            let ended = ended.take();
+            if let Some(ended) = ended {
+                ended(complete);
+            }
         }
     };
+    let finish_up = finish.clone();
     let list = vec![
         window_event_listener(pointermove, move |ev| {
             if ev.pointer_id() == pointer {
                 (moved.borrow_mut())(ev);
             }
         }),
-        window_event_listener(pointerup, move |ev| finish(ev.pointer_id(), true)),
+        window_event_listener(pointerup, move |ev| finish_up(ev.pointer_id(), true)),
         window_event_listener(pointercancel, move |ev| finish(ev.pointer_id(), false)),
     ];
-    handles.set_value(list);
+    handles.replace(list);
 }
 
 /// Changes the words of a text clip.
