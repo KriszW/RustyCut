@@ -165,6 +165,7 @@ pub fn TextField(
             <input
                 type=kind
                 autocomplete=autocomplete
+                autocapitalize=if autocomplete == "name" { "words" } else { "off" }
                 required=required
                 prop:value=value
                 on:input=move |ev| value.set(event_target_value(&ev))
@@ -239,8 +240,19 @@ pub fn capitalise(text: &str) -> String {
 #[component]
 pub fn ToastList() -> impl IntoView {
     let toasts = expect_context::<Toasts>();
+    let node = NodeRef::<html::Div>::new();
+    // Showing it again puts it in front of a dialog that was opened in the meantime.
+    Effect::new(move |_| {
+        let empty = toasts.list.with(Vec::is_empty);
+        if let Some(list) = node.get() {
+            let _ = list.hide_popover();
+            if !empty {
+                let _ = list.show_popover();
+            }
+        }
+    });
     view! {
-        <div class="toasts" role="status" aria-live="polite">
+        <div node_ref=node class="toasts" popover="manual" role="status" aria-live="polite">
             <For each=move || toasts.list.get() key=|t| t.id let:toast>
                 <div class="toast" class:error=toast.tone == Tone::Error>
                     <IconView icon=if toast.tone == Tone::Error {

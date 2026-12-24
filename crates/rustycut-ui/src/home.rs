@@ -36,6 +36,19 @@ pub fn Welcome(#[prop(optional, into)] invite: String, after: Route) -> impl Int
     }
 }
 
+/// Completes an address typed by a person. Phone keyboards like to start with a capital letter.
+fn server_address(typed: &str) -> String {
+    let typed = typed.trim();
+    let full = if typed.contains("://") {
+        typed.to_string()
+    } else {
+        format!("https://{typed}")
+    };
+    // The browser writes the protocol and the host in lower case.
+    let clean = web_sys::Url::new(&full).map_or(full, |u| u.href());
+    clean.trim_end_matches('/').to_string()
+}
+
 /// Signs in, creates the first account of a server, or accepts an invitation.
 #[component]
 fn SignIn(
@@ -69,14 +82,11 @@ fn SignIn(
         busy.set(true);
         error.set(String::new());
         spawn_local(async move {
-            let mut address = server
-                .get_untracked()
-                .trim()
-                .trim_end_matches('/')
-                .to_string();
-            if is_app && !address.contains("://") {
-                address = format!("https://{address}");
-            }
+            let address = if is_app {
+                server_address(&server.get_untracked())
+            } else {
+                String::new()
+            };
             let register = registering.get_untracked();
             let result = async {
                 // Apps only learn about a brand-new server once its address was entered.

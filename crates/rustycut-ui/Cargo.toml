@@ -47,5 +47,6 @@ features = [
     "PointerEvent",
     "ResizeObserver",
     "Storage",
+    "Url",
     "Window",
 ]
