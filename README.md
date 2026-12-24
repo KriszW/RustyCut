@@ -1,0 +1,158 @@
+# RustyCut
+
+An AI-assisted video editor for desktop, web and phone, with a server you host yourself.
+
+- **Two kinds of projects:** vertical 9:16 for Shorts, Reels and TikTok, and standard 16:9.
+- **Edit directly:** drag, scale and rotate on the picture; trim, split and layer on the timeline;
+  keyframes, transitions, colour looks, text, shapes and sound.
+- **Say what you want:** the assistant edits with natural language and can use *skills*.
+- **Smart edit and Reels (preview):** build a first cut from raw footage, or find the best moments
+  of a long video. The results are normal sequences that you can keep editing.
+- **Work together:** everybody sees each other's edits, selection and pointer live.
+- **Open for agents:** an MCP server and a command line do everything without a window.
+
+## Run your own server
+
+You need [Docker](https://docs.docker.com/get-docker/).
+
+```sh
+docker compose up -d
+```
+
+Open <http://localhost:8000> and **create the first account right away: it becomes the
+administrator.** Everybody else needs an invitation from that account.
+
+Settings are optional. Copy `.env.example` to `.env` to change the port or to set up the assistant.
+
+- **From other devices:** put a reverse proxy with HTTPS in front, for example Caddy with
+  `reverse_proxy localhost:8000`. WebSockets have to be passed on. The phone app only accepts HTTPS.
+- **Backup:** stop the containers and save the volumes `data` (media) and `db` (projects, accounts).
+- **Update:** `git pull && docker compose up -d --build`. The database is updated automatically.
+- **Captions** need a speech model of 148 MB. The administrator can download it in the editor under
+  *Auto*. It runs on your server.
+
+## Desktop app
+
+Projects are folders. Every video, sound and picture you put into a folder belongs to its project;
+the edit itself is in `project.rustycut`. The app needs FFmpeg 7 or newer on the `PATH`, or next to
+the program. Captions also need an FFmpeg build with Whisper (on Windows the "full" build from
+`winget install Gyan.FFmpeg` has it) or `whisper-cli` from whisper.cpp.
+
+Building it needs [Rust](https://rustup.rs), [Trunk](https://trunkrs.dev), Node.js and the
+[system packages for Tauri](https://tauri.app/start/prerequisites/).
+
+```sh
+rustup target add wasm32-unknown-unknown
+cd crates/rustycut-app
+npx @tauri-apps/cli@2 dev      # try it
+npx @tauri-apps/cli@2 build    # make an installer
+```
+
+## Phone app
+
+The phone app opens the projects on your server and renders there. It is the same program as the
+desktop app and needs the [mobile prerequisites](https://tauri.app/start/prerequisites/#configure-for-mobile-targets):
+the Android SDK, or a Mac with Xcode for iOS.
+
+```sh
+cd crates/rustycut-app
+npx @tauri-apps/cli@2 android init && npx @tauri-apps/cli@2 android build --apk
+npx @tauri-apps/cli@2 ios init && npx @tauri-apps/cli@2 ios build
+```
+
+You can also open the server in the browser of the phone. The interface adapts to small screens.
+
+## AI agents (MCP)
+
+`rustycut mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io) over standard
+input and output. Build it with `cargo build --release -p rustycut-cli`, then add it to your agent:
+
+```json
+{
+  "mcpServers": {
+    "rustycut": { "command": "/path/to/rustycut", "args": ["mcp", "--project", "/path/to/project"] }
+  }
+}
+```
+
+Agents can create projects, edit, look at single frames, caption, create reels and export. If the
+same folder is open in the desktop app, their edits appear there at once.
+
+## Skills
+
+A skill is a set of instructions for the assistant in the common `SKILL.md` format:
+
+```markdown
+---
+name: brand-titles
+description: Titles in our brand style. Use for every title and name tag.
+---
+
+Use the font `anton` in "#ffe000" with a 10 px outline. Never use more than five words.
+```
+
+The assistant sees the description of every skill and reads the instructions when one fits. You can
+also call one yourself: `/brand-titles add a title for the intro`. MCP clients get the skills as
+prompts.
+
+| Where | Who can use it |
+|---|---|
+| Saved in the editor under *Assistant → Skills* | Everybody working on the project |
+| `skills/<name>/SKILL.md` in the data folder of the server | Everybody on the server |
+| `skills/<name>/SKILL.md` in `%LOCALAPPDATA%\rustycut` or `~/.local/share/rustycut` | You, in the desktop app and on the command line |
+| [Built in](crates/rustycut/skills) | Everybody |
+
+If names clash, the one further up wins. Only add skills from people you trust: they steer what the
+assistant does with your project.
+
+## Command line
+
+```sh
+rustycut new trip --kind vertical             # every media file in the folder is included
+rustycut smart-edit trip                      # build a rough cut
+rustycut reels trip --options '{"count": 5}'
+rustycut assistant trip "/color-grade make it warm"
+rustycut frame trip --at 1500 -o frame.png
+rustycut export trip -o trip.mp4
+```
+
+`rustycut --help` lists everything. The assistant needs `RUSTYCUT_LLM_BASE_URL`,
+`RUSTYCUT_LLM_MODEL` and, depending on the provider, `RUSTYCUT_LLM_API_KEY`.
+
+## How it is built
+
+| Folder | Content |
+|---|---|
+| `crates/rustycut` | The shared editing library: project model, edits, preview maths, collaboration client. With the feature `native` also rendering, analysis, the assistant and MCP. |
+| `crates/rustycut-cli` | Command line, MCP server and the engine that the server uses |
+| `crates/rustycut-ui` | The interface (Leptos, WebAssembly) |
+| `crates/rustycut-app` | Desktop and phone app (Tauri) |
+| `backend` | Server (FastAPI, Pydantic, SQLAlchemy) |
+| `design-system` | Colours, type and spacing, generated with the UI/UX Pro Max skill |
+
+- **Every change is a command.** Applying one returns the command that undoes it. The interface,
+  collaboration, the assistant and agents all use the same commands, so they follow the same rules.
+- **One actor per open project.** It receives the edits of all people one by one, lets its own engine
+  process check them, stores each one in the database and then sends it to everybody. If anything
+  fails, the actor is replaced by a new one that continues from the database.
+- **Preview and export use the same maths.** Tests compare the two.
+
+### Tests
+
+They need FFmpeg.
+
+```sh
+cargo test
+cargo build -p rustycut-cli
+cd backend && pip install -e . --group dev && pytest
+```
+
+`e2e/test_editor.py` drives a running server in a real browser; see the top of that file.
+
+## Known limits
+
+- The virality score is a rule of thumb: it compares moments of one video by loudness, pace, first
+  words and natural breaks. It cannot predict views.
+- HDR footage is not converted, so its colours look flat.
+- The server runs as a single process. That is enough for a team, not for a public service.
+- In the preview, sound is not louder than 100 %. The export applies volumes up to 200 %.
