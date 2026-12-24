@@ -126,10 +126,12 @@ async def installed_skills(app: AppState, user: CurrentUser) -> list[Skill]:
 
 
 @router.post("/speech-model", status_code=204)
-async def download_speech_model(app: AppState, user: CurrentUser) -> None:
+async def download_speech_model(app: AppState, db: Db, user: CurrentUser) -> None:
     """Downloads the model for captions, about 148 MB."""
     if not user.is_admin:
         raise HTTPException(403, "Only the administrator can do this.")
+    # Do not keep a database connection during the download.
+    await db.commit()
     async with _model_lock:
         try:
             await run_cli(app.settings, "download-model")

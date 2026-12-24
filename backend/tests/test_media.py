@@ -143,6 +143,38 @@ def test_a_local_project_can_be_imported_with_its_media(anna: Person, video: Pat
     anna.request("POST", "/projects", 422, json=body)
 
 
+def test_uploading_a_missing_file_by_name_restores_it(anna: Person, video: Path):
+    source = anna.create_project()
+    asset = anna.upload(source, video)
+    with anna.live(source) as a:
+        document = a.project
+    body = {"name": "x", "kind": "vertical", "document": document}
+    copy = anna.request("POST", "/projects", 201, json=body)["id"]
+    assert anna.upload(copy, video)["id"] == asset["id"]
+    # The next file with that name is a different one.
+    assert anna.upload(copy, video)["path"] == "clip (2).mp4"
+
+
+def test_cancelled_exports_leave_nothing_behind(anna: Person, video: Path):
+    project = anna.create_project()
+    asset = anna.upload(project, video)
+    with anna.live(project) as a:
+        for start in range(0, 200_000, 4000):
+            clip = {"start_ms": start, "duration_ms": 4000}
+            clip["content"] = {"type": "media", "asset_id": asset["id"]}
+            a.apply({"op": "add_clip", "track_id": first_track(a.project), "clip": clip})
+            a.receive("applied")
+    settings = anna.client.app.state.rustycut.settings
+    body = {"kind": "export", "options": {"quality": "high"}}
+    job = anna.request("POST", f"/projects/{project}/jobs", 202, json=body)
+    path = f"/projects/{project}/jobs/{job['id']}"
+    wait_for(lambda: list(settings.temp_dir.glob("*/temp-*/*.mp4")), bool)
+    anna.request("DELETE", path, 204)
+    wait_for(lambda: anna.request("GET", path)["status"], lambda s: s == "cancelled")
+    wait_for(lambda: list(settings.temp_dir.iterdir()), lambda files: not files, 20)
+    assert not list((settings.projects_dir / project / ".rustycut").glob("temp-*"))
+
+
 def test_smart_edit_and_reels_become_editable_sequences(anna: Person, video: Path):
     project = anna.create_project()
     asset = anna.upload(project, video)

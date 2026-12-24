@@ -3,7 +3,9 @@
 import asyncio
 import json
 import os
+import signal
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .config import Settings
@@ -70,6 +72,7 @@ async def run_cli(
     *arguments: str,
     stdin: str | None = None,
     progress: Callable[[int], None] | None = None,
+    temp: Path | None = None,
 ) -> Any:
     """Runs one command and returns the JSON it prints. Cancelling the task stops the program."""
     process = await asyncio.create_subprocess_exec(
@@ -83,6 +86,7 @@ async def run_cli(
             **os.environ,
             "RUSTYCUT_WHISPER_MODEL": str(settings.speech_model),
             "RUSTYCUT_SKILLS_DIR": str(settings.skills_dir),
+            "RUSTYCUT_TEMP_DIR": str(temp or settings.temp_dir),
         },
         # A separate group, so that FFmpeg can be stopped together with the program.
         start_new_session=os.name == "posix",
@@ -111,7 +115,7 @@ async def run_cli(
         output, *_ = await asyncio.gather(process.stdout.read(), read_messages(), write_input())
         code = await process.wait()
     except asyncio.CancelledError:
-        _kill(process)
+        await _kill(process)
         await process.wait()
         raise
     if code != 0:
@@ -119,12 +123,17 @@ async def run_cli(
     return json.loads(output) if output.strip() else None
 
 
-def _kill(process: asyncio.subprocess.Process) -> None:
+async def _kill(process: asyncio.subprocess.Process) -> None:
+    """Stops a program together with the FFmpeg it started."""
     if process.returncode is not None:
         return
     if os.name == "posix":
-        import signal
-
         os.killpg(process.pid, signal.SIGKILL)
-    else:
-        process.kill()
+        return
+    killer = await asyncio.create_subprocess_exec(
+        "taskkill",
+        *("/F", "/T", "/PID", str(process.pid)),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await killer.wait()

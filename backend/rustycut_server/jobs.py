@@ -137,7 +137,10 @@ class JobRunner:
                 if percents := [p for p in batch if p is not None]:
                     await self._update(job_id, progress=percents[-1])
 
-        with tempfile.TemporaryDirectory(prefix="rustycut-") as temp:
+        # Also holds the files of the renderer. It is removed even if that had to be killed.
+        with tempfile.TemporaryDirectory(
+            dir=self._settings.temp_dir, ignore_cleanup_errors=True
+        ) as temp:
             state = Path(temp) / "project.json"
             state.write_text(json.dumps(document), encoding="utf-8")
             target = [str(self._settings.projects_dir / project_id), "--state", str(state)]
@@ -159,7 +162,11 @@ class JobRunner:
             writer = asyncio.create_task(store_progress())
             try:
                 result = await run_cli(
-                    self._settings, *arguments, stdin=stdin, progress=reports.put_nowait
+                    self._settings,
+                    *arguments,
+                    stdin=stdin,
+                    progress=reports.put_nowait,
+                    temp=Path(temp),
                 )
             finally:
                 reports.put_nowait(None)

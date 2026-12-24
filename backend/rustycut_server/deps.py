@@ -37,7 +37,9 @@ async def get_db(app: AppState) -> AsyncIterator[AsyncSession]:
         yield db
 
 
-Db = Annotated[AsyncSession, Depends(get_db)]
+# The connection goes back to the pool before the answer is sent. Otherwise a few people watching
+# long videos would use up all of them.
+Db = Annotated[AsyncSession, Depends(get_db, scope="function")]
 
 
 async def user_for_token(db: AsyncSession, token: str) -> User | None:

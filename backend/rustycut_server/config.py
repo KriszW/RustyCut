@@ -2,6 +2,7 @@
 
 import os
 import secrets
+import shutil
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -45,6 +46,11 @@ class Settings(BaseSettings):
         return self.data_dir / "exports"
 
     @property
+    def temp_dir(self) -> Path:
+        """Next to the exports, so finished files can be moved instead of copied."""
+        return self.data_dir / "temp"
+
+    @property
     def speech_model(self) -> Path:
         path = os.environ.get("RUSTYCUT_WHISPER_MODEL")
         return Path(path) if path else self.data_dir / "models" / "ggml-base.bin"
@@ -57,7 +63,15 @@ class Settings(BaseSettings):
     def prepare(self) -> None:
         """Creates folders and fills in values that depend on them."""
         self.data_dir = self.data_dir.resolve()
-        for folder in (self.projects_dir, self.uploads_dir, self.exports_dir, self.skills_dir):
+        # Left behind by jobs that were running when the server stopped.
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+        for folder in (
+            self.projects_dir,
+            self.uploads_dir,
+            self.exports_dir,
+            self.skills_dir,
+            self.temp_dir,
+        ):
             folder.mkdir(parents=True, exist_ok=True)
         if not self.database_url:
             self.database_url = f"sqlite+aiosqlite:///{(self.data_dir / 'rustycut.db').as_posix()}"
