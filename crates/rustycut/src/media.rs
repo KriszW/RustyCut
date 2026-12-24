@@ -303,7 +303,7 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
     })
 }
 
-fn seconds(ms: Ms) -> String {
+pub(crate) fn seconds(ms: Ms) -> String {
     format!("{:.3}", ms as f64 / 1000.0)
 }
 

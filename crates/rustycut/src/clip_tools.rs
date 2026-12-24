@@ -1,0 +1,690 @@
+//! Tools that work on one clip: playing it backwards, removing noise, cutting out silences and so
+//! on. Some calculate new media. That becomes a file of the project next to the original, which
+//! stays as it is.
+
+use crate::analysis::Span;
+use crate::arrange;
+use crate::command::Command;
+use crate::evaluate::animated;
+use crate::folder::Folder;
+use crate::media::{self, Cancel, Error, Result, io_err, other};
+use crate::model::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum ClipTool {
+    /// Play a video or sound clip backwards.
+    Reverse { clip_id: String },
+    /// Hold the picture of a video clip at one moment. Later clips on the track move to the right.
+    FreezeFrame {
+        clip_id: String,
+        /// Position on the timeline, inside the clip.
+        at_ms: Ms,
+        #[serde(default = "freeze_length")]
+        duration_ms: Ms,
+    },
+    /// Calm down shaky footage. The edges are cropped a little.
+    Stabilize { clip_id: String },
+    /// Reduce constant background noise such as wind, hum or a fan.
+    RemoveNoise { clip_id: String },
+    /// Make a voice clear and even: less noise and rumble, more presence, steady loudness.
+    EnhanceVoice { clip_id: String },
+    /// Bring the sound to the usual loudness of online videos without changing its character.
+    NormalizeSound { clip_id: String },
+    /// Calculate pictures in between for a clip that plays slower than normal. This is very slow.
+    SmoothSlowMotion { clip_id: String },
+    /// Cut out the parts of a clip where nobody speaks and close the gaps.
+    RemoveSilences {
+        clip_id: String,
+        /// Shorter pauses stay.
+        #[serde(default = "min_silence")]
+        min_silence_ms: Ms,
+        /// What to keep before and after each sound.
+        #[serde(default = "padding")]
+        padding_ms: Ms,
+    },
+    /// Split a clip wherever the picture changes to another scene.
+    SplitScenes { clip_id: String },
+    /// Lower a music clip while something else in the sequence makes sound, such as a voice.
+    DuckMusic {
+        /// The music.
+        clip_id: String,
+        /// Volume during speech as a fraction of the normal volume, 0 to 1.
+        #[serde(default = "duck_level")]
+        level: f64,
+    },
+    /// Add a marker to the timeline for every beat of a music clip.
+    MarkBeats { clip_id: String },
+    /// Move the sound of a video clip to its own audio track.
+    DetachAudio { clip_id: String },
+    /// Show the whole picture of a clip in front of a blurred copy that fills the canvas. Useful
+    /// for horizontal footage in a vertical video.
+    BlurBackground { clip_id: String },
+}
+
+fn freeze_length() -> Ms {
+    2000
+}
+fn min_silence() -> Ms {
+    500
+}
+fn padding() -> Ms {
+    120
+}
+fn duck_level() -> f64 {
+    0.2
+}
+
+const BEAT: &str = "Beat";
+/// Reversing needs all pictures of a piece in memory.
+const REVERSE_PIECE_FRAMES: i64 = 30;
+
+impl ClipTool {
+    pub fn clip_id(&self) -> &str {
+        match self {
+            ClipTool::Reverse { clip_id }
+            | ClipTool::FreezeFrame { clip_id, .. }
+            | ClipTool::Stabilize { clip_id }
+            | ClipTool::RemoveNoise { clip_id }
+            | ClipTool::EnhanceVoice { clip_id }
+            | ClipTool::NormalizeSound { clip_id }
+            | ClipTool::SmoothSlowMotion { clip_id }
+            | ClipTool::RemoveSilences { clip_id, .. }
+            | ClipTool::SplitScenes { clip_id }
+            | ClipTool::DuckMusic { clip_id, .. }
+            | ClipTool::MarkBeats { clip_id }
+            | ClipTool::DetachAudio { clip_id }
+            | ClipTool::BlurBackground { clip_id } => clip_id,
+        }
+    }
+}
+
+/// What a tool wants to do. New files are part of the folder already but not of the project.
+pub struct Outcome {
+    pub asset: Option<Asset>,
+    /// Needs the asset to be part of the project.
+    pub command: Command,
+}
+
+impl From<Command> for Outcome {
+    fn from(command: Command) -> Self {
+        Outcome {
+            asset: None,
+            command,
+        }
+    }
+}
+
+/// Everything there is to know about the clip a tool works on.
+struct Subject<'a> {
+    folder: &'a Folder,
+    project: &'a Project,
+    seq: &'a Sequence,
+    track: &'a Track,
+    clip: &'a Clip,
+    media: &'a MediaProps,
+    asset: &'a Asset,
+    source: PathBuf,
+    cancel: &'a Cancel,
+}
+
+pub fn run(
+    folder: &Folder,
+    project: &Project,
+    tool: &ClipTool,
+    cancel: &Cancel,
+    mut progress: impl FnMut(f64),
+) -> Result<Outcome> {
+    let id = tool.clip_id();
+    match tool {
+        ClipTool::DetachAudio { .. } => return Ok(arrange::detach_audio(project, id)?.into()),
+        ClipTool::BlurBackground { .. } => {
+            return Ok(arrange::blurred_background(project, id)?.into());
+        }
+        _ => {}
+    }
+    let (seq, track, clip) = project
+        .find_clip(id)
+        .ok_or_else(|| Error::Other(format!("clip not found: {id}")))?;
+    let media = clip
+        .media()
+        .ok_or_else(|| Error::Other("this only works with video and sound".into()))?;
+    let asset = project
+        .asset(&media.asset_id)
+        .filter(|a| a.kind != AssetKind::Image)
+        .ok_or_else(|| Error::Other("this only works with video and sound".into()))?;
+    let s = Subject {
+        folder,
+        project,
+        seq,
+        track,
+        clip,
+        media,
+        asset,
+        source: folder.asset_path(asset)?,
+        cancel,
+    };
+    match tool {
+        ClipTool::Reverse { .. } => s.reverse(&mut progress),
+        ClipTool::FreezeFrame {
+            at_ms, duration_ms, ..
+        } => s.freeze(*at_ms, *duration_ms),
+        ClipTool::Stabilize { .. } => s.stabilize(&mut progress),
+        ClipTool::RemoveNoise { .. } => s.sound(
+            "without noise",
+            "highpass=f=70,afftdn=nr=24:nf=-35:tn=1",
+            &mut progress,
+        ),
+        ClipTool::EnhanceVoice { .. } => s.sound(
+            "clear voice",
+            "highpass=f=85,afftdn=nr=12:nf=-40:tn=1,equalizer=f=250:t=q:w=1:g=-2,equalizer=f=3200:t=q:w=1:g=4,\
+             acompressor=threshold=-20dB:ratio=3:attack=8:release=160:makeup=2,loudnorm=I=-16:TP=-1.5:LRA=9",
+            &mut progress,
+        ),
+        ClipTool::NormalizeSound { .. } => {
+            s.sound("normalised", "loudnorm=I=-16:TP=-1.5", &mut progress)
+        }
+        ClipTool::SmoothSlowMotion { .. } => {
+            if media.speed >= 1.0 {
+                return other("lower the speed of the clip first");
+            }
+            let fps = (seq.fps as f64 / media.speed).min(240.0);
+            let filter = format!("minterpolate=fps={fps:.3}:mi_mode=mci:mc_mode=aobmc:vsbmc=1");
+            s.convert("smooth", Some(&filter), None, &mut progress)
+        }
+        ClipTool::RemoveSilences {
+            min_silence_ms,
+            padding_ms,
+            ..
+        } => s.remove_silences(*min_silence_ms, *padding_ms),
+        ClipTool::SplitScenes { .. } => s.split_scenes(),
+        ClipTool::DuckMusic { level, .. } => s.duck(*level, &mut progress),
+        ClipTool::MarkBeats { .. } => s.mark_beats(),
+        ClipTool::DetachAudio { .. } | ClipTool::BlurBackground { .. } => unreachable!(),
+    }
+}
+
+impl Subject<'_> {
+    /// Only the sound matters on an audio track.
+    fn has_picture(&self) -> bool {
+        self.asset.kind == AssetKind::Video && self.track.kind == TrackKind::Visual
+    }
+
+    /// The part of the source file that the clip shows.
+    fn used(&self) -> Span {
+        let length = (self.clip.duration_ms as f64 * self.media.speed).round() as Ms;
+        Span {
+            start: self.media.source_in_ms,
+            end: self.media.source_in_ms + length,
+        }
+    }
+
+    fn to_timeline(&self, source_ms: Ms) -> Ms {
+        to_timeline(self.clip, self.media, source_ms)
+    }
+
+    fn input(&self) -> std::process::Command {
+        let used = self.used();
+        let mut c = media::ffmpeg();
+        c.args(["-ss", &media::seconds(used.start)])
+            .args(["-t", &media::seconds(used.duration())])
+            .args(media::input(&self.source));
+        c
+    }
+
+    fn sound(&self, suffix: &str, filter: &str, progress: &mut dyn FnMut(f64)) -> Result<Outcome> {
+        if !self.asset.has_audio {
+            return other("this clip has no sound");
+        }
+        self.convert(suffix, None, Some(filter), progress)
+    }
+
+    /// Runs filters over the used part of the source file.
+    fn convert(
+        &self,
+        suffix: &str,
+        picture: Option<&str>,
+        sound: Option<&str>,
+        progress: &mut dyn FnMut(f64),
+    ) -> Result<Outcome> {
+        let temp = self.folder.temp_dir()?;
+        let mut c = self.input();
+        if let Some(filter) = picture {
+            c.args(["-vf", filter]);
+        }
+        if let Some(filter) = sound {
+            c.args(["-af", &format!("{filter},aresample=48000")]);
+        }
+        let file = self.output(&mut c, temp.path());
+        let seconds = self.used().duration() as f64 / 1000.0;
+        media::run_with_progress(&mut c, self.cancel, |t| {
+            progress((t / seconds).clamp(0.0, 0.99));
+        })?;
+        self.replace(&file, suffix)
+    }
+
+    /// Adds the settings of the new file, which keeps nearly all of the quality.
+    fn output(&self, c: &mut std::process::Command, dir: &Path) -> PathBuf {
+        let file = if self.has_picture() {
+            c.args(["-c:v", "libx264", "-preset", "fast", "-crf", "16"])
+                .args(["-pix_fmt", "yuv420p", "-map", "0:v:0", "-map", "0:a:0?"]);
+            dir.join("result.mp4")
+        } else {
+            c.args(["-vn", "-map", "0:a:0"]);
+            dir.join("result.m4a")
+        };
+        c.args(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
+            .args(["-map_metadata", "-1"])
+            .arg(&file);
+        file
+    }
+
+    fn adopt(&self, file: &Path, suffix: &str) -> Result<Asset> {
+        let stem = Path::new(&self.asset.name)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let stem: String = stem.chars().take(120).collect();
+        let extension = file.extension().unwrap_or_default().to_string_lossy();
+        self.folder
+            .adopt(file, &format!("{stem} ({suffix}).{extension}"))
+    }
+
+    /// Makes the clip show a new file, which contains just the part that it needs.
+    fn replace(&self, file: &Path, suffix: &str) -> Result<Outcome> {
+        let asset = self.adopt(file, suffix)?;
+        let command = Command::SetMedia {
+            clip_id: self.clip.id.clone(),
+            patch: MediaPatch {
+                asset_id: Some(asset.id.clone()),
+                source_in_ms: Some(0),
+                ..Default::default()
+            },
+        };
+        Ok(Outcome {
+            asset: Some(asset),
+            command,
+        })
+    }
+
+    fn reverse(&self, progress: &mut dyn FnMut(f64)) -> Result<Outcome> {
+        let temp = self.folder.temp_dir()?;
+        let used = self.used();
+        if !self.has_picture() {
+            if !self.asset.has_audio {
+                return other("this clip has no sound");
+            }
+            return self.convert("reversed", None, Some("areverse"), progress);
+        }
+        let fps = self.seq.fps as i64;
+        let total = ((used.duration() * fps) as f64 / 1000.0).round().max(1.0) as i64;
+        let mut list = String::from("ffconcat version 1.0\n");
+        let mut end = total;
+        while end > 0 {
+            self.cancel.check()?;
+            let start = (end - REVERSE_PIECE_FRAMES).max(0);
+            let name = format!("{start}.mkv");
+            let from = used.start as f64 / 1000.0 + start as f64 / fps as f64;
+            let mut c = media::ffmpeg();
+            c.args(["-ss", &format!("{from:.6}")])
+                .args(["-t", &format!("{:.6}", (end - start + 1) as f64 / fps as f64)])
+                .args(media::input(&self.source))
+                .args(["-an", "-vf"])
+                .arg(format!(
+                    "fps={fps}:start_time=0,tpad=stop=-1:stop_mode=clone,trim=end_frame={},reverse,setpts=N/{fps}/TB",
+                    end - start
+                ))
+                .args(["-c:v", "libx264", "-preset", "fast", "-crf", "16"])
+                .args(["-pix_fmt", "yuv420p"])
+                .arg(temp.path().join(&name));
+            media::run(&mut c, self.cancel)?;
+            let seconds = (end - start) as f64 / fps as f64;
+            list.push_str(&format!("file '{name}'\nduration {seconds:.6}\n"));
+            end = start;
+            progress((total - end) as f64 / total as f64 * 0.9);
+        }
+        let pieces = temp.path().join("pieces.ffconcat");
+        std::fs::write(&pieces, list).map_err(io_err(pieces.display()))?;
+        let file = temp.path().join("result.mp4");
+        let mut c = media::ffmpeg();
+        c.args(["-f", "concat", "-safe", "0", "-i"]).arg(&pieces);
+        if self.asset.has_audio {
+            c.args(["-ss", &media::seconds(used.start)])
+                .args(["-t", &media::seconds(used.duration())])
+                .args(media::input(&self.source))
+                .args(["-map", "0:v", "-map", "1:a:0", "-af", "areverse"])
+                .args(["-c:a", "aac", "-b:a", "256k"]);
+        }
+        c.args(["-c:v", "copy", "-movflags", "+faststart"])
+            .arg(&file);
+        media::run(&mut c, self.cancel)?;
+        self.replace(&file, "reversed")
+    }
+
+    fn stabilize(&self, progress: &mut dyn FnMut(f64)) -> Result<Outcome> {
+        if !self.has_picture() {
+            return other("this only works with video");
+        }
+        let temp = self.folder.temp_dir()?;
+        // The name of the measurements is relative, because a full path would need escaping.
+        let mut c = self.input();
+        c.args(["-an", "-vf", "vidstabdetect=shakiness=6:result=moves.trf"])
+            .args(["-f", "null", "-"])
+            .current_dir(temp.path());
+        let seconds = self.used().duration() as f64 / 1000.0;
+        media::run_with_progress(&mut c, self.cancel, |t| {
+            progress((t / seconds * 0.4).clamp(0.0, 0.4));
+        })?;
+        let mut c = self.input();
+        c.args([
+            "-vf",
+            "vidstabtransform=input=moves.trf:smoothing=20:optzoom=1:interpol=bicubic,unsharp=5:5:0.4",
+        ])
+        .current_dir(temp.path());
+        let file = self.output(&mut c, temp.path());
+        media::run_with_progress(&mut c, self.cancel, |t| {
+            progress((0.4 + t / seconds * 0.6).clamp(0.4, 0.99));
+        })?;
+        self.replace(&file, "steady")
+    }
+
+    fn freeze(&self, at_ms: Ms, duration_ms: Ms) -> Result<Outcome> {
+        let clip = self.clip;
+        if !self.has_picture() {
+            return other("this only works with video");
+        }
+        if at_ms < clip.start_ms || at_ms >= clip.end_ms() {
+            return other("the moment is outside the clip");
+        }
+        if !(100..=600_000).contains(&duration_ms) {
+            return other("the length must be between 100 and 600000 ms");
+        }
+        let local = at_ms - clip.start_ms;
+        let source = self.media.source_in_ms + (local as f64 * self.media.speed) as Ms;
+        let temp = self.folder.temp_dir()?;
+        let file = temp.path().join("frame.png");
+        let untagged = matches!(self.asset.color_space.as_str(), "" | "unknown");
+        let mut c = media::ffmpeg();
+        c.args(["-ss", &media::seconds(source)])
+            .args(media::input(&self.source))
+            .args(["-frames:v", "1"]);
+        if untagged && self.asset.height >= 720 {
+            c.args(["-vf", "scale=in_color_matrix=bt709"]);
+        }
+        c.arg(&file);
+        media::run(&mut c, self.cancel)?;
+        let asset = self.adopt(&file, "frame")?;
+
+        let mut still = Clip::new(
+            at_ms,
+            duration_ms,
+            ClipContent::Media(MediaProps {
+                asset_id: asset.id.clone(),
+                fit: self.media.fit,
+                ..Default::default()
+            }),
+        );
+        still.transform = clip.transform.clone();
+        let t = local as f64;
+        still.transform.x = animated(clip, KeyframeProperty::X, t);
+        still.transform.y = animated(clip, KeyframeProperty::Y, t);
+        still.transform.scale = animated(clip, KeyframeProperty::Scale, t);
+        still.transform.rotation = animated(clip, KeyframeProperty::Rotation, t);
+        still.transform.opacity = animated(clip, KeyframeProperty::Opacity, t);
+        still.effects = clip.effects.clone();
+        still.key = clip.key.clone();
+        still.mask = clip.mask.clone();
+
+        let mut commands = Vec::new();
+        let mut later: Vec<(String, Ms)> = self
+            .track
+            .clips
+            .iter()
+            .filter(|c| c.start_ms >= at_ms)
+            .map(|c| (c.id.clone(), c.start_ms))
+            .collect();
+        if at_ms > clip.start_ms {
+            let new_clip_id = new_id("clip");
+            commands.push(Command::SplitClip {
+                clip_id: clip.id.clone(),
+                at_ms,
+                new_clip_id: new_clip_id.clone(),
+            });
+            later.insert(0, (new_clip_id, at_ms));
+        }
+        commands.extend(
+            later
+                .into_iter()
+                .rev()
+                .map(|(clip_id, start)| Command::MoveClip {
+                    clip_id,
+                    start_ms: start + duration_ms,
+                    track_id: None,
+                }),
+        );
+        commands.push(Command::AddClip {
+            track_id: self.track.id.clone(),
+            clip: still,
+        });
+        Ok(Outcome {
+            asset: Some(asset),
+            command: Command::batch("Freeze frame", commands),
+        })
+    }
+
+    fn remove_silences(&self, min_silence: Ms, padding: Ms) -> Result<Outcome> {
+        if !self.asset.has_audio {
+            return other("this clip has no sound");
+        }
+        let analysis = self.folder.analysis(self.asset, None)?;
+        let used = self.used();
+        let sounds = analysis.sounding(
+            self.asset.duration_ms,
+            min_silence.max(100),
+            padding.clamp(0, 2000),
+        );
+        // Silent parts on the timeline.
+        let mut gaps = Vec::new();
+        let mut at = self.clip.start_ms;
+        for sound in sounds.iter().filter(|s| s.overlap(&used) > 0) {
+            let start = self.to_timeline(sound.start.max(used.start));
+            if start - at >= 50 {
+                gaps.push((at, start));
+            }
+            at = self.to_timeline(sound.end.min(used.end));
+        }
+        if at == self.clip.start_ms {
+            return other("this clip is silent from beginning to end");
+        }
+        if self.clip.end_ms() - at >= 50 {
+            gaps.push((at, self.clip.end_ms()));
+        }
+        if gaps.is_empty() {
+            return other("no silences were found in this clip");
+        }
+        let mut commands = Vec::new();
+        // From the end to the start, so that earlier positions stay valid.
+        for (start, end) in gaps.into_iter().rev() {
+            let clip_id = self.clip.id.clone();
+            if end < self.clip.end_ms() {
+                commands.push(Command::SplitClip {
+                    clip_id: clip_id.clone(),
+                    at_ms: end,
+                    new_clip_id: new_id("clip"),
+                });
+            }
+            let silent = if start > self.clip.start_ms {
+                let new_clip_id = new_id("clip");
+                commands.push(Command::SplitClip {
+                    clip_id,
+                    at_ms: start,
+                    new_clip_id: new_clip_id.clone(),
+                });
+                new_clip_id
+            } else {
+                clip_id
+            };
+            commands.push(Command::RemoveClip {
+                clip_id: silent,
+                ripple: true,
+            });
+        }
+        Ok(Command::batch("Remove silences", commands).into())
+    }
+
+    fn split_scenes(&self) -> Result<Outcome> {
+        if !self.has_picture() {
+            return other("this only works with video");
+        }
+        const EDGE: Ms = 200;
+        let used = self.used();
+        let scenes = self.folder.analysis(self.asset, None)?.scenes;
+        let commands: Vec<Command> = scenes
+            .into_iter()
+            .filter(|s| (used.start..used.end).contains(s))
+            .map(|s| self.to_timeline(s))
+            .filter(|t| *t > self.clip.start_ms + EDGE && *t < self.clip.end_ms() - EDGE)
+            .rev()
+            .map(|at_ms| Command::SplitClip {
+                clip_id: self.clip.id.clone(),
+                at_ms,
+                new_clip_id: new_id("clip"),
+            })
+            .collect();
+        if commands.is_empty() {
+            return other("no scene changes were found in this clip");
+        }
+        Ok(Command::batch("Split scenes", commands).into())
+    }
+
+    fn duck(&self, level: f64, progress: &mut dyn FnMut(f64)) -> Result<Outcome> {
+        if !(0.0..=1.0).contains(&level) {
+            return other("level must be between 0 and 1");
+        }
+        let others: Vec<(&Clip, &MediaProps, &Asset)> = self
+            .seq
+            .tracks
+            .iter()
+            .filter(|t| !t.muted && t.id != self.track.id)
+            .flat_map(|t| &t.clips)
+            .filter(|c| !c.audio.muted && c.start_ms < self.clip.end_ms())
+            .filter(|c| c.end_ms() > self.clip.start_ms)
+            .filter_map(|c| {
+                let m = c.media()?;
+                let asset = self.project.asset(&m.asset_id)?;
+                asset.has_audio.then_some((c, m, asset))
+            })
+            .collect();
+        let mut voices = Vec::new();
+        for (i, (clip, media, asset)) in others.iter().enumerate() {
+            self.cancel.check()?;
+            let analysis = self.folder.analysis(asset, None)?;
+            for sound in analysis.sounding(asset.duration_ms, 700, 100) {
+                let start = to_timeline(clip, media, sound.start).max(clip.start_ms);
+                let end = to_timeline(clip, media, sound.end).min(clip.end_ms());
+                if end > start {
+                    voices.push(Span { start, end });
+                }
+            }
+            progress((i + 1) as f64 / others.len() as f64);
+        }
+        voices.sort_by_key(|v| v.start);
+        let mut keyframes: Vec<Keyframe> = self
+            .clip
+            .keyframes
+            .iter()
+            .filter(|k| k.property != KeyframeProperty::Volume)
+            .cloned()
+            .collect();
+        keyframes.extend(duck_keyframes(self.clip, voices, level));
+        if keyframes
+            .iter()
+            .all(|k| k.property != KeyframeProperty::Volume)
+        {
+            return other("nothing else makes sound during this clip");
+        }
+        keyframes.sort_by_key(|k| k.at_ms);
+        Ok(Command::SetKeyframes {
+            clip_id: self.clip.id.clone(),
+            keyframes,
+        }
+        .into())
+    }
+
+    fn mark_beats(&self) -> Result<Outcome> {
+        let used = self.used();
+        let range = self.clip.start_ms..self.clip.end_ms();
+        let old = self.seq.markers.iter();
+        let mut commands: Vec<Command> = old
+            .filter(|m| m.label == BEAT && range.contains(&m.at_ms))
+            .map(|m| Command::RemoveMarker {
+                marker_id: m.id.clone(),
+            })
+            .collect();
+        let removed = commands.len();
+        let beats = self.folder.analysis(self.asset, None)?.beats;
+        commands.extend(
+            beats
+                .into_iter()
+                .filter(|b| (used.start..used.end).contains(b))
+                .map(|b| Command::AddMarker {
+                    sequence_id: self.seq.id.clone(),
+                    marker: Marker::new(self.to_timeline(b), BEAT),
+                }),
+        );
+        if commands.len() == removed {
+            return other("no beat was found in this clip");
+        }
+        Ok(Command::batch("Mark beats", commands).into())
+    }
+}
+
+fn to_timeline(clip: &Clip, media: &MediaProps, source_ms: Ms) -> Ms {
+    clip.start_ms + ((source_ms - media.source_in_ms) as f64 / media.speed).round() as Ms
+}
+
+/// Volume keyframes that are low during the given parts of the timeline.
+fn duck_keyframes(clip: &Clip, voices: Vec<Span>, level: f64) -> Vec<Keyframe> {
+    const DOWN: Ms = 250;
+    const UP: Ms = 450;
+    /// A clip can only have a limited number of keyframes.
+    const MOST: usize = 100;
+    let mut gap = DOWN + UP + 300;
+    let merged = loop {
+        let mut merged: Vec<Span> = Vec::new();
+        for voice in &voices {
+            match merged.last_mut() {
+                Some(last) if voice.start - last.end < gap => last.end = last.end.max(voice.end),
+                _ => merged.push(*voice),
+            }
+        }
+        if merged.len() <= MOST {
+            break merged;
+        }
+        gap *= 2;
+    };
+    let normal = clip.audio.volume;
+    let inside = |v: &Span| v.start < clip.end_ms() && v.end > clip.start_ms;
+    merged
+        .into_iter()
+        .filter(inside)
+        .flat_map(|v| {
+            let low = normal * level;
+            [
+                (v.start - DOWN, normal),
+                (v.start, low),
+                (v.end, low),
+                (v.end + UP, normal),
+            ]
+        })
+        .map(|(at, value)| Keyframe {
+            property: KeyframeProperty::Volume,
+            at_ms: at - clip.start_ms,
+            value,
+            easing: Easing::Linear,
+        })
+        .collect()
+}

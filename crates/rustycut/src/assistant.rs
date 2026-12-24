@@ -61,6 +61,10 @@ pub struct AssistantReply {
     pub reply: String,
     /// The edits to make, as one step. Missing if nothing was changed.
     pub command: Option<Command>,
+    /// New files that tools made. They have to be part of the project before the command is
+    /// applied.
+    #[serde(default)]
+    pub assets: Vec<crate::Asset>,
 }
 
 /// Plans edits on a copy of the project. The caller applies the returned command.
@@ -131,8 +135,15 @@ track.\n\nProject: {}\n\nCurrent sequence: {}\n\nPlayhead: {} ms. Selected clip:
         let answer = chat(config, &messages, &tools)?;
         let calls = answer["tool_calls"].as_array().cloned().unwrap_or_default();
         if calls.is_empty() {
-            let edits = scratch.take_log();
+            let (mut edits, mut assets) = (Vec::new(), Vec::new());
+            for edit in scratch.take_log() {
+                match edit {
+                    Command::AddAsset { asset } => assets.push(asset),
+                    edit => edits.push(edit),
+                }
+            }
             return Ok(AssistantReply {
+                assets,
                 reply: answer["content"]
                     .as_str()
                     .unwrap_or("Done.")

@@ -142,26 +142,7 @@ fn every_frame_of_a_long_edit_shows_the_right_clip() {
 #[test]
 fn source_position_speed_and_sound_are_exact() {
     let (_dir, folder, mut p) = project();
-    // Every frame is brighter than the one before, and a tone plays from 1.0 to 1.5 s.
-    ffmpeg(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "color=black:s=320x180:r=30:d=3,format=gray,geq=lum='20+2*N'",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=1000:r=48000:d=3,volume='if(between(t,1,1.5),4,0)':eval=frame",
-            "-c:v",
-            "libx264",
-            "-qp",
-            "0",
-            "-c:a",
-            "pcm_s16le",
-        ],
-        &folder.root().join("ramp.mkv"),
-    );
+    ramp(&folder);
     folder.rescan(&mut p).unwrap();
     let asset = p.assets[0].clone();
     assert_eq!((asset.kind, asset.duration_ms), (AssetKind::Video, 3000));
@@ -329,6 +310,151 @@ fn preview_and_export_agree_on_transitions() {
             }
         }
     }
+}
+
+/// A video that gets brighter with every frame, with a tone from 1.0 to 1.5 s.
+fn ramp(folder: &Folder) {
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=320x180:r=30:d=3,format=gray,geq=lum='20+2*N'",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=1000:r=48000:d=3,volume='if(between(t,1,1.5),4,0)':eval=frame",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        &folder.root().join("ramp.mkv"),
+    );
+}
+
+#[test]
+fn clips_can_be_reversed_frozen_and_cut_at_silences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    ramp(&ws.folder);
+    ws.rescan().unwrap();
+    let seq = &ws.project().sequences[0];
+    let (sequence_id, track_id) = (seq.id.clone(), seq.tracks[0].id.clone());
+    ws.apply(Command::UpdateSequence {
+        sequence_id,
+        name: None,
+        width: Some(320),
+        height: Some(180),
+        fps: None,
+        background: None,
+    })
+    .unwrap();
+    let mut clip = media_clip(&ws.project().assets[0].id, 1000, 2000, 500, 1.0);
+    clip.id = "c".into();
+    ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    let start = ws.project().clone();
+    let brightness = |ws: &Workspace, at| rgb(&frame(&ws.folder, ws.project(), at), 160, 90)[0];
+    let run = |ws: &mut Workspace, name: &str, args: serde_json::Value| {
+        rustycut::workspace::call(ws, name, args).map(|_| ())
+    };
+
+    run(&mut ws, "reverse", serde_json::json!({"clip_id": "c"})).unwrap();
+    // The clip showed source frames 15 to 74, which are now in the opposite order.
+    for (at, source) in [(1000, 74), (1500, 59), (2900, 17)] {
+        let (got, want) = (brightness(&ws, at), 20 + 2 * source);
+        assert!((got - want).abs() <= 2, "{at} ms: {got}, expected {want}");
+    }
+    let sound = export(&ws.folder, ws.project());
+    let loudness = media::rms_windows(&sound, 50, None).unwrap();
+    let loud: Vec<usize> = (0..loudness.len()).filter(|i| loudness[*i] > 0.1).collect();
+    assert!(
+        (39..=41).contains(&loud[0]) && (48..=50).contains(loud.last().unwrap()),
+        "{loud:?}"
+    );
+    assert!(ws.folder.root().join("ramp (reversed).mp4").is_file());
+    let files = ws.project().assets.len();
+    ws.rescan().unwrap();
+    assert_eq!(
+        ws.project().assets.len(),
+        files,
+        "the new file is known already"
+    );
+    ws.undo().unwrap();
+    assert_eq!(ws.project().sequences, start.sequences);
+
+    let freeze = serde_json::json!({"clip_id": "c", "at_ms": 2000, "duration_ms": 700});
+    run(&mut ws, "freeze_frame", freeze).unwrap();
+    for (at, source) in [(1900, 42), (2000, 45), (2600, 45), (2800, 48)] {
+        let (got, want) = (brightness(&ws, at), 20 + 2 * source);
+        assert!((got - want).abs() <= 2, "{at} ms: {got}, expected {want}");
+    }
+    ws.undo().unwrap();
+
+    let options = serde_json::json!({"clip_id": "c", "padding_ms": 0, "min_silence_ms": 200});
+    run(&mut ws, "remove_silences", options).unwrap();
+    let clips = &ws.project().sequences[0].tracks[0].clips;
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].start_ms, 1000);
+    assert!(
+        (450..=600).contains(&clips[0].duration_ms),
+        "{}",
+        clips[0].duration_ms
+    );
+    ws.undo().unwrap();
+
+    for tool in [
+        "remove_noise",
+        "enhance_voice",
+        "normalize_sound",
+        "stabilize",
+        "detach_audio",
+        "blur_background",
+    ] {
+        run(&mut ws, tool, serde_json::json!({"clip_id": "c"}))
+            .unwrap_or_else(|e| panic!("{tool}: {e}"));
+        frame(&ws.folder, ws.project(), 1500);
+        ws.undo().unwrap();
+    }
+    assert!(run(&mut ws, "split_scenes", serde_json::json!({"clip_id": "c"})).is_err());
+}
+
+#[test]
+fn music_gets_quiet_while_somebody_speaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    ramp(&ws.folder);
+    ffmpeg(
+        &["-f", "lavfi", "-i", "sine=200:d=6"],
+        &ws.folder.root().join("music.wav"),
+    );
+    ws.rescan().unwrap();
+    let id = |name: &str| {
+        let mut assets = ws.project().assets.iter();
+        assets.find(|a| a.name == name).unwrap().id.clone()
+    };
+    let (voice, music) = (id("ramp.mkv"), id("music.wav"));
+    let tracks: Vec<String> = ws.project().sequences[0]
+        .tracks
+        .iter()
+        .map(|t| t.id.clone())
+        .collect();
+    let mut song = media_clip(&music, 0, 6000, 0, 1.0);
+    song.id = "song".into();
+    for (track, clip) in [(0, media_clip(&voice, 1000, 3000, 0, 1.0)), (2, song)] {
+        let track_id = tracks[track].clone();
+        ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    }
+    let duck = serde_json::json!({"clip_id": "song", "level": 0.25});
+    rustycut::workspace::call(&mut ws, "duck_music", duck)
+        .ok()
+        .unwrap();
+    // The voice is audible from 2.0 to 2.5 s.
+    let song = ws.project().find_clip("song").unwrap().2;
+    let volumes = [500, 2250, 4000].map(|at| evaluate::volume_at(song, at));
+    assert_eq!(volumes, [1.0, 0.25, 1.0]);
 }
 
 #[test]

@@ -3,6 +3,8 @@
 
 use crate::command::{Command, EditError, Result};
 use crate::model::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 fn find<'a>(project: &'a Project, clip_id: &str) -> Result<(&'a Sequence, &'a Track, &'a Clip)> {
     project
@@ -252,6 +254,63 @@ pub fn duplicate_sequence(seq: &Sequence, name: impl Into<String>) -> Sequence {
         marker.id = new_id("mrk");
     }
     copy
+}
+
+/// Ready-made animations for the picture of a clip. They are ordinary keyframes afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Motion {
+    ZoomIn,
+    ZoomOut,
+    PanLeft,
+    PanRight,
+    Shake,
+    Pulse,
+}
+
+impl Motion {
+    pub fn keyframes(self, clip: &Clip) -> Vec<Keyframe> {
+        let t = &clip.transform;
+        let end = clip.duration_ms;
+        let key = |property, at_ms, value| Keyframe {
+            property,
+            at_ms,
+            value,
+            easing: Easing::Linear,
+        };
+        use KeyframeProperty::{Rotation, Scale, X};
+        let big = t.scale * 1.2;
+        match self {
+            Motion::ZoomIn => vec![key(Scale, 0, t.scale), key(Scale, end, big)],
+            Motion::ZoomOut => vec![key(Scale, 0, big), key(Scale, end, t.scale)],
+            // Enlarged a little, so that no edge comes into view.
+            Motion::PanLeft | Motion::PanRight => {
+                let way = if self == Motion::PanLeft { 0.08 } else { -0.08 };
+                vec![
+                    key(Scale, 0, big),
+                    key(X, 0, t.x + way),
+                    key(X, end, t.x - way),
+                ]
+            }
+            Motion::Shake => (0..=(end / 80).min(120))
+                .flat_map(|i| {
+                    let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    let small = if i % 3 == 0 { 0.4 } else { 1.0 };
+                    [
+                        key(X, i * 80, t.x + 0.008 * side * small),
+                        key(Rotation, i * 80, t.rotation + 0.8 * side * small),
+                    ]
+                })
+                .collect(),
+            Motion::Pulse => (0..=(end / 500).min(200))
+                .flat_map(|i| {
+                    let mut up = key(Scale, i * 500, t.scale * 1.08);
+                    up.easing = Easing::EaseOut;
+                    [up, key(Scale, i * 500 + 250, t.scale)]
+                })
+                .collect(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -18,6 +18,8 @@ pub mod analysis;
 #[cfg(feature = "native")]
 pub mod assistant;
 #[cfg(feature = "native")]
+pub mod clip_tools;
+#[cfg(feature = "native")]
 pub mod folder;
 #[cfg(feature = "native")]
 pub mod mcp;

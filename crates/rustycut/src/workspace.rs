@@ -3,6 +3,7 @@
 //! Editing tools are generated from [`Command`], so a new command is available to agents
 //! without extra work.
 
+use crate::clip_tools::{self, ClipTool};
 use crate::command::Command;
 use crate::folder::{Folder, PROJECT_FILE, parse_project};
 use crate::media::{Cancel, Error, Result, io_err, other};
@@ -213,6 +214,47 @@ impl Workspace {
         })
     }
 
+    /// Runs a tool on a clip. The returned edit still has to be applied. New files are part of the
+    /// project already.
+    pub fn clip_tool(
+        &mut self,
+        tool: &ClipTool,
+        progress: impl FnMut(f64),
+    ) -> Result<(Vec<Asset>, Command)> {
+        let outcome = clip_tools::run(
+            &self.folder,
+            &self.project,
+            tool,
+            &Cancel::default(),
+            progress,
+        )?;
+        let assets: Vec<Asset> = outcome.asset.into_iter().collect();
+        self.add_assets(&assets)?;
+        Ok((assets, outcome.command))
+    }
+
+    /// Makes files part of the project unless they are already. This is not an undoable step, just
+    /// like finding a new file in the folder.
+    pub fn add_assets(&mut self, assets: &[Asset]) -> Result<()> {
+        if assets.is_empty() {
+            return Ok(());
+        }
+        self.update(|ws| {
+            for asset in assets {
+                if ws.project.asset(&asset.id).is_some() {
+                    continue;
+                }
+                let command = Command::AddAsset {
+                    asset: asset.clone(),
+                };
+                ws.project.apply(&command)?;
+                ws.log.push(command);
+                ws.changed_outside = true;
+            }
+            Ok(())
+        })
+    }
+
     pub fn reels(&mut self, options: &ReelOptions, progress: impl FnMut(f64)) -> Result<Command> {
         let commands = smart::reels(&self.folder, &self.project, options, progress)?
             .into_iter()
@@ -305,22 +347,23 @@ fn schema_of<T: JsonSchema>() -> Value {
     schema
 }
 
-fn edit_tools() -> Vec<ToolSpec> {
-    let schema = schema_of::<Command>();
+/// One tool for every variant of an enum. `tag` is the field that holds the name of the variant.
+fn variants_of<T: JsonSchema>(tag: &str) -> Vec<ToolSpec> {
+    let schema = schema_of::<T>();
     let variants = schema["oneOf"].as_array().cloned().unwrap_or_default();
     variants
         .into_iter()
         .filter_map(|mut v| {
-            let name = v["properties"]["op"]["const"].as_str()?.to_string();
+            let name = v["properties"][tag]["const"].as_str()?.to_string();
             if INTERNAL.contains(&name.as_str()) {
                 return None;
             }
             let description = v["description"].as_str().unwrap_or(&name).to_string();
             let o = v.as_object_mut()?;
             o.remove("description");
-            o["properties"].as_object_mut()?.remove("op");
+            o["properties"].as_object_mut()?.remove(tag);
             if let Some(required) = o.get_mut("required").and_then(Value::as_array_mut) {
-                required.retain(|r| r != "op");
+                required.retain(|r| r != tag);
             }
             Some(ToolSpec {
                 name,
@@ -409,7 +452,8 @@ pub fn specs() -> Vec<ToolSpec> {
             schema_of::<ExportArgs>(),
         ),
     ];
-    all.extend(edit_tools());
+    all.extend(variants_of::<ClipTool>("tool"));
+    all.extend(variants_of::<Command>("op"));
     all
 }
 
@@ -550,6 +594,17 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             let Some(o) = args.as_object_mut() else {
                 return other("arguments must be an object");
             };
+            let is_clip_tool = variants_of::<ClipTool>("tool")
+                .iter()
+                .any(|t| t.name == name);
+            if is_clip_tool {
+                o.insert("tool".into(), json!(name));
+                let tool: ClipTool = serde_json::from_value(args)
+                    .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
+                ws.reload_if_changed()?;
+                let (assets, command) = ws.clip_tool(&tool, |_| {})?;
+                return done(json!({"new_files": assets, "applied": ws.apply(command)?}));
+            }
             o.insert("op".into(), json!(name));
             let command: Command = serde_json::from_value(args)
                 .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
@@ -573,6 +628,7 @@ mod tests {
             "set_transform",
             "split_clip",
             "set_keyframes",
+            "freeze_frame",
         ] {
             let tool = find(name).unwrap_or_else(|| panic!("{name} is missing"));
             assert_eq!(tool.input_schema["type"], "object");
@@ -580,6 +636,7 @@ mod tests {
             let text = tool.input_schema.to_string();
             assert!(!text.contains("$ref"), "{name}: {text}");
             assert!(tool.input_schema["properties"].get("op").is_none());
+            assert!(tool.input_schema["properties"].get("tool").is_none());
         }
         assert!(find("remove_asset").is_none());
     }

@@ -4,6 +4,7 @@ mod engine;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustycut::assistant::{self, AssistantRequest, LlmConfig};
+use rustycut::clip_tools::ClipTool;
 use rustycut::folder::{Folder, parse_project};
 use rustycut::media::{Cancel, Error, Result};
 use rustycut::render::{self, Encoder, ExportOptions, Quality};
@@ -120,6 +121,13 @@ enum Cmd {
         /// Options as JSON
         #[arg(long, default_value = "{}")]
         options: String,
+    },
+    /// Run a tool on a clip, such as reverse, remove_silences or stabilize
+    ClipTool {
+        #[command(flatten)]
+        target: Target,
+        /// Tool as JSON, for example {"tool": "reverse", "clip_id": "clip_1"}
+        tool: String,
     },
     /// Edit with natural language. Needs RUSTYCUT_LLM_BASE_URL and RUSTYCUT_LLM_MODEL
     Assistant {
@@ -247,6 +255,13 @@ fn run(command: Cmd) -> Result<()> {
             let options: ReelOptions = parse("options", &options)?;
             print(json!({"command": target.open()?.reels(&options, progress())?}));
         }
+        Cmd::ClipTool { target, tool } => {
+            let tool: ClipTool = parse("tool", &tool)?;
+            let mut ws = target.open()?;
+            let (assets, command) = ws.clip_tool(&tool, progress())?;
+            let command = ws.apply(command)?;
+            print(json!({"assets": assets, "command": command}));
+        }
         Cmd::Assistant { target, message } => {
             let request = if message == "-" {
                 parse("request", &read(Path::new("-"))?)?
@@ -258,6 +273,7 @@ fn run(command: Cmd) -> Result<()> {
             };
             let mut ws = target.open()?;
             let mut answer = assistant::run(&ws, &LlmConfig::from_env(), &request)?;
+            ws.add_assets(&answer.assets)?;
             if let Some(command) = answer.command.take() {
                 answer.command = Some(ws.apply(command)?);
             }

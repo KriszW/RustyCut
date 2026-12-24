@@ -6,6 +6,7 @@ use crate::command::{Command, is_safe_relative_path};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -152,7 +153,7 @@ impl Folder {
                     Command::UpdateAsset { asset }
                 }
                 None => {
-                    asset.id = new_id("ast");
+                    asset.id = self.planned_id(path).unwrap_or_else(|| new_id("ast"));
                     Command::AddAsset { asset }
                 }
             });
@@ -193,6 +194,40 @@ impl Folder {
             std::fs::copy(source, &target).map_err(io_err(source.display()))?;
         }
         Ok(())
+    }
+
+    fn planned_id_path(&self, path: &str) -> Result<PathBuf> {
+        let mut hasher = std::hash::DefaultHasher::new();
+        path.hash(&mut hasher);
+        self.cache_path(&format!("{:016x}.id", hasher.finish()))
+    }
+
+    fn planned_id(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(self.planned_id_path(path).ok()?).ok()
+    }
+
+    /// Moves a finished file into the folder and returns it as an asset that still has to be added
+    /// to the project. If somebody finds the file earlier by scanning the folder, it gets the same
+    /// id there.
+    pub fn adopt(&self, file: &Path, name: &str) -> Result<Asset> {
+        let target = self.unused_path(Path::new(name));
+        let path = target
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let id = new_id("ast");
+        let note = self.planned_id_path(&path)?;
+        std::fs::write(&note, &id).map_err(io_err(note.display()))?;
+        // The file can come from another disk, and nobody may see half of it.
+        let partial = self.cache_path(&format!("{id}.partial"))?;
+        if std::fs::rename(file, &partial).is_err() {
+            std::fs::copy(file, &partial).map_err(io_err(partial.display()))?;
+        }
+        std::fs::rename(&partial, &target).map_err(io_err(target.display()))?;
+        let mut asset = media::probe(&target, &path)?;
+        asset.id = id;
+        Ok(asset)
     }
 
     fn unused_path(&self, name: &Path) -> PathBuf {
