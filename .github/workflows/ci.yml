@@ -4,11 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
-  # The apps for phones take long and need licences to be accepted, so they are started by hand.
+  # The apps for phones take long, so they are started by hand.
   workflow_dispatch:
     inputs:
       mobile:
-        description: Build the phone apps. This accepts the Android SDK licences.
+        description: Build the phone apps
         type: boolean
         default: false
 
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - run: npx --yes @tauri-apps/cli@2 build
+      - run: npm ci && npm run tauri build
         working-directory: crates/rustycut-app
       - uses: actions/upload-artifact@v5
         with:
@@ -96,7 +96,7 @@ jobs:
           - os: ubuntu-24.04
             platform: android
             targets: aarch64-linux-android
-            args: --apk --target aarch64
+            args: --apk --debug --target aarch64
           - os: macos-latest
             platform: ios
             targets: aarch64-apple-ios-sim
@@ -117,12 +117,11 @@ jobs:
           distribution: temurin
           java-version: 21
       - if: matrix.platform == 'android'
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
-          echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+        run: echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
       - run: |
-          npx --yes @tauri-apps/cli@2 ${{ matrix.platform }} init --ci
-          npx --yes @tauri-apps/cli@2 ${{ matrix.platform }} build ${{ matrix.args }}
+          npm ci
+          if [ "${{ matrix.platform }}" = ios ]; then npm run tauri ios init -- --ci; fi
+          npm run tauri ${{ matrix.platform }} build -- --ci ${{ matrix.args }}
         working-directory: crates/rustycut-app
       - uses: actions/upload-artifact@v5
         with:

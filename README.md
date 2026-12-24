@@ -25,7 +25,8 @@ administrator.** Everybody else needs an invitation from that account.
 Settings are optional. Copy `.env.example` to `.env` to change the port or to set up the assistant.
 
 - **From other devices:** put a reverse proxy with HTTPS in front, for example Caddy with
-  `reverse_proxy localhost:8000`. WebSockets have to be passed on. The phone app only accepts HTTPS.
+  `reverse_proxy localhost:8000`. WebSockets have to be passed on. Plain HTTP is only
+  suitable inside your own network, because it does not protect passwords. iPhones refuse it.
 - **Backup:** stop the containers and save the volumes `data` (media) and `db` (projects, accounts).
 - **Update:** `git pull && docker compose up -d --build`. The database is updated automatically.
 - **Captions** need a speech model of 148 MB. The administrator can download it in the editor under
@@ -44,8 +45,9 @@ Building it needs [Rust](https://rustup.rs), [Trunk](https://trunkrs.dev), Node.
 ```sh
 rustup target add wasm32-unknown-unknown
 cd crates/rustycut-app
-npx @tauri-apps/cli@2 dev      # try it
-npx @tauri-apps/cli@2 build    # make an installer
+npm install
+npm run tauri dev      # try it
+npm run tauri build    # make an installer
 ```
 
 ## Phone app
@@ -56,9 +58,13 @@ the Android SDK, or a Mac with Xcode for iOS.
 
 ```sh
 cd crates/rustycut-app
-npx @tauri-apps/cli@2 android init && npx @tauri-apps/cli@2 android build --apk
-npx @tauri-apps/cli@2 ios init && npx @tauri-apps/cli@2 ios build
+npm install
+npm run tauri android build -- --apk --debug --target aarch64   # signed with a test key
+npm run tauri ios init && npm run tauri ios build               # not tried yet
 ```
+
+Android only installs signed apps. For a release, leave out `--debug` and
+[sign the app with your own key](https://tauri.app/distribute/sign/android/).
 
 You can also open the server in the browser of the phone. The interface adapts to small screens.
 
