@@ -43,6 +43,7 @@ pub fn run() {
             local::media,
             local::run,
             local::export,
+            local::save_recording,
             local::progress,
             local::cancel_export,
             local::installed,

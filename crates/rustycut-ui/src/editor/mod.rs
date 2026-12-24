@@ -7,6 +7,7 @@ mod export;
 mod inspector;
 mod library;
 mod menu;
+mod record;
 pub mod share;
 mod stage;
 mod timeline;

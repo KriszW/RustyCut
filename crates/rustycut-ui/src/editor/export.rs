@@ -15,6 +15,11 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
     let toasts = expect_context::<Toasts>();
     let quality = RwSignal::new("standard".to_string());
     let encoder = RwSignal::new("x264".to_string());
+    let format = RwSignal::new("mp4".to_string());
+    // Empty for the size and frame rate of the sequence.
+    let size = RwSignal::new(String::new());
+    let fps = RwSignal::new(String::new());
+    let is_sound = move || matches!(format.get().as_str(), "mp3" | "wav");
     let progress = RwSignal::new(None::<u32>);
     let job = RwSignal::new(None::<Job>);
     // A link on the server, or a path on this computer.
@@ -23,14 +28,22 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
 
     let start = move |_| {
         let sequence = session.sequence.with_untracked(|s| s.id.clone());
-        let (quality, encoder) = (quality.get_untracked(), encoder.get_untracked());
+        let mut options = json!({
+            "quality": quality.get_untracked(),
+            "format": format.get_untracked(),
+        });
+        for (name, value) in [("size", size), ("fps", fps)] {
+            if let Ok(number) = value.get_untracked().parse::<u32>() {
+                options[name] = json!(number);
+            }
+        }
         finished.set(None);
         progress.set(Some(0));
         spawn_local(async move {
             let result = match session.account() {
                 Some((id, account)) => {
                     async {
-                        let options = json!({"sequence": sequence, "quality": quality});
+                        options["sequence"] = json!(sequence);
                         let started = session.start_job(&id, &account, "export", options).await?;
                         job.set(Some(started.clone()));
                         let done = session
@@ -61,7 +74,8 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                             }
                         }
                     });
-                    desktop::export(&sequence, &quality, &encoder).await
+                    options["encoder"] = json!(encoder.get_untracked());
+                    desktop::export(&sequence, &options).await
                 }
             };
             progress.try_set(None);
@@ -126,6 +140,50 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
             <div class="stack">
                 <p class="muted">{details}</p>
                 <label class="row-field">
+                    <span>"File type"</span>
+                    {choice(
+                        format,
+                        &[
+                            ("mp4", "MP4 video (plays everywhere)"),
+                            ("webm", "WebM video (smaller, slow)"),
+                            ("gif", "GIF (short, no sound)"),
+                            ("mp3", "MP3 (sound only)"),
+                            ("wav", "WAV (sound only, lossless)"),
+                        ],
+                    )}
+                </label>
+                <Show when=move || !is_sound()>
+                    <label class="row-field">
+                        <span>"Size"</span>
+                        {choice(
+                            size,
+                            &[
+                                ("", "Same as the project"),
+                                ("480", "480p"),
+                                ("720", "720p"),
+                                ("1080", "1080p"),
+                                ("1440", "1440p"),
+                                ("2160", "4K"),
+                            ],
+                        )}
+                    </label>
+                    <label class="row-field">
+                        <span>"Frames per second"</span>
+                        {choice(
+                            fps,
+                            &[
+                                ("", "Same as the project"),
+                                ("15", "15"),
+                                ("24", "24"),
+                                ("25", "25"),
+                                ("30", "30"),
+                                ("50", "50"),
+                                ("60", "60"),
+                            ],
+                        )}
+                    </label>
+                </Show>
+                <label class="row-field">
                     <span>"Quality"</span>
                     {choice(
                         quality,
@@ -164,7 +222,7 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                         <IconView icon=Icon::Check />
                         {move || {
                             if cloud {
-                                "Your video is ready.".to_string()
+                                "Your file is ready.".to_string()
                             } else {
                                 format!("Saved to {}", finished.get().unwrap_or_default())
                             }

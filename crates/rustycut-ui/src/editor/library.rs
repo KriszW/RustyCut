@@ -1,5 +1,7 @@
 //! Media files, text and shapes that can be added to the video.
 
+use super::assistant::SpeechModel;
+use super::record::Recorder;
 use crate::desktop;
 use crate::session::Session;
 use crate::ui::*;
@@ -7,6 +9,7 @@ use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rustycut::*;
+use serde_json::json;
 use web_sys::{DragEvent, FileList};
 
 const ACCEPT: &str = "video/*,audio/*,image/*,.mkv,.mov,.avi,.flac,.opus";
@@ -128,6 +131,7 @@ pub fn MediaLibrary() -> impl IntoView {
                 <IconView icon=Icon::Upload />
                 "Add files"
             </button>
+            <Recorder />
             <input
                 node_ref=picker
                 type="file"
@@ -232,7 +236,7 @@ pub fn TextAndShapes() -> impl IntoView {
         clip.transform.y = y;
         session.add_clip(clip, false, true);
     };
-    let texts: [(&str, &str, TextStyle); 5] = [
+    let texts: [(&str, &str, TextStyle); 10] = [
         ("Title", "font-family: Poppins", |s| {
             let text = TextProps {
                 text: "Title".into(),
@@ -281,6 +285,63 @@ pub fn TextAndShapes() -> impl IntoView {
             };
             (text, 0.0)
         }),
+        ("Typed", "font-family: 'Space Mono'", |s| {
+            let text = TextProps {
+                text: "Once upon a time".into(),
+                font: Font::SpaceMono,
+                size: s * 0.07,
+                animation: TextAnimation::Typewriter,
+                animation_ms: 1500,
+                ..Default::default()
+            };
+            (text, 0.0)
+        }),
+        ("Rising", "font-family: 'DM Serif Display'", |s| {
+            let text = TextProps {
+                text: "A new chapter".into(),
+                font: Font::DmSerifDisplay,
+                size: s * 0.12,
+                animation: TextAnimation::Rise,
+                ..Default::default()
+            };
+            (text, 0.0)
+        }),
+        ("SPOKEN", "font-family: 'Archivo Black'", |s| {
+            let text = TextProps {
+                text: "Every word lights up".into(),
+                font: Font::ArchivoBlack,
+                size: s * 0.08,
+                uppercase: true,
+                stroke_width: s * 0.008,
+                highlight_color: "#ffe000".into(),
+                ..Default::default()
+            };
+            (text, 0.2)
+        }),
+        ("Comic", "font-family: Bangers", |s| {
+            let text = TextProps {
+                text: "Boom!".into(),
+                font: Font::Bangers,
+                size: s * 0.2,
+                color: "#ffe000".into(),
+                stroke_width: s * 0.012,
+                stroke_color: "#b91c1c".into(),
+                ..Default::default()
+            };
+            (text, -0.1)
+        }),
+        ("NEWS", "font-family: 'Archivo Black'", |s| {
+            let text = TextProps {
+                text: "Breaking news".into(),
+                font: Font::ArchivoBlack,
+                size: s * 0.065,
+                uppercase: true,
+                background: "#dc2626".into(),
+                animation: TextAnimation::Fade,
+                ..Default::default()
+            };
+            (text, 0.32)
+        }),
     ];
     let add_shape = move |kind: ShapeKind| {
         let short = session
@@ -321,11 +382,16 @@ pub fn TextAndShapes() -> impl IntoView {
         </div>
         <h2>"Shapes"</h2>
         <div class="tiles">
-            {[
-                (ShapeKind::Rectangle, Icon::Rectangle, "Rectangle"),
-                (ShapeKind::Ellipse, Icon::Ellipse, "Ellipse"),
-            ]
-                .map(|(kind, icon, label)| {
+            {ShapeKind::ALL
+                .map(|kind| {
+                    let picture = svg::shape(
+                        &ShapeProps {
+                            shape: kind,
+                            width: 30.0,
+                            height: 26.0,
+                            ..Default::default()
+                        },
+                    );
                     view! {
                         <button
                             type="button"
@@ -333,12 +399,103 @@ pub fn TextAndShapes() -> impl IntoView {
                             disabled=locked
                             on:click=move |_| add_shape(kind)
                         >
-                            <IconView icon />
-                            {label}
+                            <span class="icon" aria-hidden="true" inner_html=picture.markup></span>
+                            {kind.label()}
                         </button>
                     }
                 })
                 .collect_view()}
         </div>
+        <Captions />
+    }
+}
+
+/// Name, words at once (0 for a number that suits the format) and what differs from the default
+/// style. The size is a fraction of the shorter side of the canvas.
+type CaptionLook = (&'static str, usize, fn(f64) -> TextPatch);
+
+const CAPTIONS: [CaptionLook; 5] = [
+    ("Classic", 0, |_| TextPatch::default()),
+    ("Highlight", 0, |s| TextPatch {
+        font: Some(Font::ArchivoBlack),
+        uppercase: Some(true),
+        size: Some(s * 0.07),
+        highlight_color: Some("#ffe000".into()),
+        ..Default::default()
+    }),
+    ("One word", 1, |s| TextPatch {
+        font: Some(Font::Anton),
+        uppercase: Some(true),
+        size: Some(s * 0.14),
+        color: Some("#ffe000".into()),
+        ..Default::default()
+    }),
+    ("As spoken", 5, |s| TextPatch {
+        size: Some(s * 0.065),
+        animation: Some(TextAnimation::Spoken),
+        ..Default::default()
+    }),
+    ("Box", 0, |s| TextPatch {
+        size: Some(s * 0.055),
+        background: Some("#000000cc".into()),
+        stroke_width: Some(0.0),
+        shadow: Some(false),
+        ..Default::default()
+    }),
+];
+
+/// Captions for everything that is said in the open sequence.
+#[component]
+fn Captions() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let chosen = RwSignal::new(1usize);
+    let no_model = move || session.installed.with(|i| !i.speech_model);
+    let start = move |_| {
+        let (_, words, style) = CAPTIONS[chosen.get_untracked()];
+        let sequence = session.sequence.get_untracked();
+        let short = sequence.width.min(sequence.height) as f64;
+        session.run_tool(
+            "Captions",
+            json!({
+                "tool": "add_captions",
+                "sequence_id": sequence.id,
+                "words_per_caption": words,
+                "style": style(short),
+            }),
+        );
+    };
+    view! {
+        <h2>"Captions"</h2>
+        <p class="muted">"Writes down everything that is said. You can correct each caption."</p>
+        <div class="chips" role="group" aria-label="Caption style">
+            {CAPTIONS
+                .iter()
+                .enumerate()
+                .map(|(i, (name, ..))| {
+                    view! {
+                        <button
+                            type="button"
+                            class="chip"
+                            aria-pressed=move || (chosen.get() == i).to_string()
+                            on:click=move |_| chosen.set(i)
+                        >
+                            {*name}
+                        </button>
+                    }
+                })
+                .collect_view()}
+        </div>
+        <SpeechModel />
+        <button
+            type="button"
+            class="button wide"
+            disabled=move || {
+                no_model() || !session.can_edit.get() || session.working.get().is_some()
+            }
+            on:click=start
+        >
+            <IconView icon=Icon::Magic />
+            "Add captions"
+        </button>
     }
 }

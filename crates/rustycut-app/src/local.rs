@@ -377,11 +377,12 @@ pub async fn export(
     in_background(app, move |app, state| {
         let ws = state.copy()?;
         let sequence = ws.sequence(&sequence_id).map_err(text)?;
+        let ending = options.format.extension();
         let picked = app
             .dialog()
             .file()
-            .set_file_name(format!("{}.mp4", folder_name(&ws.project().name)))
-            .add_filter("MP4 video", &["mp4"])
+            .set_file_name(format!("{}.{ending}", folder_name(&ws.project().name)))
+            .add_filter(ending.to_uppercase(), &[ending])
             .blocking_save_file();
         let Some(target) = picked else {
             return Ok(None);
@@ -401,6 +402,21 @@ pub async fn export(
         )
         .map_err(text)?;
         Ok(Some(target.to_string_lossy().into_owned()))
+    })
+    .await
+}
+
+/// Stores a voice recording in the project folder.
+#[tauri::command]
+pub async fn save_recording(app: AppHandle, name: String, data: Vec<u8>) -> Reply<Asset> {
+    in_background(app, move |_, state| {
+        let ws = state.copy()?;
+        let temp = ws.folder.temp_dir().map_err(text)?;
+        let file = temp.path().join("recording");
+        std::fs::write(&file, data).map_err(text)?;
+        let asset = ws.folder.adopt(&file, &folder_name(&name)).map_err(text)?;
+        state.add_assets(&ws, std::slice::from_ref(&asset))?;
+        Ok(asset)
     })
     .await
 }

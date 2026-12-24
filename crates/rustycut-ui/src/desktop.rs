@@ -2,7 +2,7 @@
 //! here is used.
 
 use crate::api::Installed;
-use rustycut::{Command, Project, ProjectKind};
+use rustycut::{Asset, Command, Project, ProjectKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -129,16 +129,17 @@ pub async fn run<T: DeserializeOwned>(kind: &str, options: &Value) -> Result<T, 
 }
 
 /// Asks where to save and renders. Returns the file, or nothing if the user cancelled.
-pub async fn export(
-    sequence_id: &str,
-    quality: &str,
-    encoder: &str,
-) -> Result<Option<String>, String> {
+pub async fn export(sequence_id: &str, options: &Value) -> Result<Option<String>, String> {
     invoke(
         "export",
-        json!({"sequenceId": sequence_id, "options": {"quality": quality, "encoder": encoder}}),
+        json!({"sequenceId": sequence_id, "options": options}),
     )
     .await
+}
+
+/// Stores a voice recording in the project folder.
+pub async fn save_recording(name: &str, data: Vec<u8>) -> Result<Asset, String> {
+    invoke("save_recording", json!({"name": name, "data": data})).await
 }
 
 pub async fn progress() -> Result<f64, String> {

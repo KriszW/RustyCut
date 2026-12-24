@@ -38,7 +38,6 @@ icons! {
     Down = "arrow-down",
     Download = "download-simple",
     Edit = "pencil-simple",
-    Ellipse = "circle",
     Export = "export",
     FlipH = "flip-horizontal",
     FlipV = "flip-vertical",
