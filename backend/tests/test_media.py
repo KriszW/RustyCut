@@ -1,6 +1,10 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from rustycut_server import jobs
+
 from .conftest import Person, wait_for
 from .test_live import first_track
 
@@ -155,6 +159,18 @@ def test_smart_edit_and_reels_become_editable_sequences(anna: Person, video: Pat
         clip = reel["tracks"][0]["clips"][0]["id"]
         a.apply({"op": "set_transform", "clip_id": clip, "patch": {"scale": 1.2}})
         assert a.receive("applied")
+
+
+def test_a_job_can_finish_right_after_reporting_progress(
+    anna: Person, monkeypatch: pytest.MonkeyPatch
+):
+    async def quick(*_, progress, **__):
+        progress(50)
+        progress(95)
+
+    monkeypatch.setattr(jobs, "run_cli", quick)
+    job = anna.finish_job(anna.create_project(), "export")
+    assert (job["status"], job["progress"]) == ("done", 100)
 
 
 def test_failed_jobs_explain_why(anna: Person):

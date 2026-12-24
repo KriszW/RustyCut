@@ -128,10 +128,14 @@ class JobRunner:
         reports: asyncio.Queue[int | None] = asyncio.Queue()
 
         async def store_progress() -> None:
-            while (percent := await reports.get()) is not None:
+            finished = False
+            while not finished:
+                batch = [await reports.get()]
                 while not reports.empty():
-                    percent = reports.get_nowait() or percent
-                await self._update(job_id, progress=percent)
+                    batch.append(reports.get_nowait())
+                finished = batch[-1] is None
+                if percents := [p for p in batch if p is not None]:
+                    await self._update(job_id, progress=percents[-1])
 
         with tempfile.TemporaryDirectory(prefix="rustycut-") as temp:
             state = Path(temp) / "project.json"
