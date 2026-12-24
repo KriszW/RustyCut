@@ -10,7 +10,7 @@ use crate::media::{Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::render::{self, ExportOptions};
 use crate::skills::{self, Skill};
-use crate::smart::{self, CaptionOptions, ReelOptions, SmartEditOptions};
+use crate::smart::{self, ReelOptions, SmartEditOptions};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -428,11 +428,6 @@ pub fn specs() -> Vec<ToolSpec> {
             schema_of::<TranscriptArgs>(),
         ),
         tool(
-            "add_captions",
-            "Add captions for everything that is said in a sequence, on a track named Captions. Replaces an existing caption track.",
-            schema_of::<CaptionOptions>(),
-        ),
-        tool(
             "smart_edit",
             "Preview feature: build a rough cut from the footage as a new sequence.",
             schema_of::<SmartEditOptions>(),
@@ -522,19 +517,6 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 .ok_or_else(|| Error::Other(format!("asset not found: {}", args.asset_id)))?;
             done(json!({"segments": smart::transcript(&ws.folder, asset)?}))
         }
-        "add_captions" => {
-            ws.reload_if_changed()?;
-            let options: CaptionOptions = parse(args)?;
-            let seq = ws.sequence(&options.sequence_id)?;
-            let command = smart::caption_sequence(&ws.folder, &ws.project, seq, &options)?;
-            let sequence_id = seq.id.clone();
-            ws.apply(command)?;
-            let track = ws.sequence(&sequence_id)?.tracks.last();
-            done(json!({
-                "track_id": track.map(|t| &t.id),
-                "captions": track.map(|t| t.clips.len()),
-            }))
-        }
         "smart_edit" => {
             ws.smart_edit(&parse(args)?, |_| {})?;
             let seq = ws.project.sequences.last().expect("one was just added");
@@ -605,7 +587,16 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                     .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
                 ws.reload_if_changed()?;
                 let (assets, command) = ws.clip_tool(&tool, |_| {})?;
-                return done(json!({"new_files": assets, "applied": ws.apply(command)?}));
+                // Some tools make hundreds of edits, which would only fill the memory of an agent.
+                let edits = match ws.apply(command)? {
+                    Command::Batch { commands, .. } => commands.len(),
+                    _ => 1,
+                };
+                return done(json!({
+                    "new_files": assets,
+                    "edits": edits,
+                    "note": "Call get_sequence to see the result.",
+                }));
             }
             o.insert("op".into(), json!(name));
             let command: Command = serde_json::from_value(args)
@@ -631,6 +622,7 @@ mod tests {
             "split_clip",
             "set_keyframes",
             "freeze_frame",
+            "add_captions",
         ] {
             let tool = find(name).unwrap_or_else(|| panic!("{name} is missing"));
             assert_eq!(tool.input_schema["type"], "object");

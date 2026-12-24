@@ -424,7 +424,7 @@ fn place_captions(track: &mut Track, mut spoken: Vec<Segment>, style: &CaptionSt
 
 const CAPTION_TRACK: &str = "Captions";
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct CaptionOptions {
     /// Empty for the main sequence.

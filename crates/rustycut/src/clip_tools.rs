@@ -9,6 +9,7 @@ use crate::evaluate::animated;
 use crate::folder::Folder;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
+use crate::smart::{self, CaptionOptions};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -60,6 +61,9 @@ pub enum ClipTool {
     MarkBeats { clip_id: String },
     /// Move the sound of a video clip to its own audio track.
     DetachAudio { clip_id: String },
+    /// Add captions for everything that is said in a sequence, on a track named Captions. Replaces
+    /// an existing caption track.
+    AddCaptions(Box<CaptionOptions>),
     /// Show the whole picture of a clip in front of a blurred copy that fills the canvas. Useful
     /// for horizontal footage in a vertical video.
     BlurBackground { clip_id: String },
@@ -98,6 +102,7 @@ impl ClipTool {
             | ClipTool::MarkBeats { clip_id }
             | ClipTool::DetachAudio { clip_id }
             | ClipTool::BlurBackground { clip_id } => clip_id,
+            ClipTool::AddCaptions(_) => "",
         }
     }
 }
@@ -143,6 +148,15 @@ pub fn run(
         ClipTool::DetachAudio { .. } => return Ok(arrange::detach_audio(project, id)?.into()),
         ClipTool::BlurBackground { .. } => {
             return Ok(arrange::blurred_background(project, id)?.into());
+        }
+        ClipTool::AddCaptions(options) => {
+            let seq = if options.sequence_id.is_empty() {
+                project.sequences.first()
+            } else {
+                project.sequence(&options.sequence_id)
+            };
+            let seq = seq.ok_or_else(|| Error::Other("sequence not found".into()))?;
+            return Ok(smart::caption_sequence(folder, project, seq, options)?.into());
         }
         _ => {}
     }
@@ -203,7 +217,9 @@ pub fn run(
         ClipTool::SplitScenes { .. } => s.split_scenes(),
         ClipTool::DuckMusic { level, .. } => s.duck(*level, &mut progress),
         ClipTool::MarkBeats { .. } => s.mark_beats(),
-        ClipTool::DetachAudio { .. } | ClipTool::BlurBackground { .. } => unreachable!(),
+        ClipTool::DetachAudio { .. }
+        | ClipTool::BlurBackground { .. }
+        | ClipTool::AddCaptions(_) => unreachable!("handled above"),
     }
 }
 
@@ -406,12 +422,11 @@ impl Subject<'_> {
         let source = self.media.source_in_ms + (local as f64 * self.media.speed) as Ms;
         let temp = self.folder.temp_dir()?;
         let file = temp.path().join("frame.png");
-        let untagged = matches!(self.asset.color_space.as_str(), "" | "unknown");
         let mut c = media::ffmpeg();
         c.args(["-ss", &media::seconds(source)])
             .args(media::input(&self.source))
             .args(["-frames:v", "1"]);
-        if untagged && self.asset.height >= 720 {
+        if media::is_untagged_hd(self.asset) {
             c.args(["-vf", "scale=in_color_matrix=bt709"]);
         }
         c.arg(&file);

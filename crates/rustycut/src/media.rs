@@ -257,7 +257,13 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
     let duration = video
         .and_then(|v| seconds(&v["duration"]))
         .or_else(|| seconds(&json["format"]["duration"]))
-        .unwrap_or(0.0);
+        .filter(|d| *d > 0.0);
+    let duration = match duration {
+        Some(duration) => duration,
+        None if kind == AssetKind::Image => 0.0,
+        // Recordings made in a browser do not say how long they are.
+        None => measured_seconds(file)?,
+    };
     let (mut width, mut height) = video.map_or((0, 0), |v| {
         let sar = v["sample_aspect_ratio"]
             .as_str()
@@ -303,6 +309,15 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
     })
 }
 
+/// Plays a whole file to find out how long it is.
+fn measured_seconds(file: &Path) -> Result<f64> {
+    let mut c = ffmpeg();
+    c.args(input(file)).args(["-f", "null", "-"]);
+    let mut end = 0.0;
+    run_with_progress(&mut c, &Cancel::default(), |t| end = t)?;
+    Ok(end)
+}
+
 pub(crate) fn seconds(ms: Ms) -> String {
     format!("{:.3}", ms as f64 / 1000.0)
 }
@@ -320,6 +335,12 @@ pub fn thumbnail(source: &Path, at_ms: Ms, height: u32, target: &Path) -> Result
     run(&mut c, &Cancel::default())
 }
 
+/// Whether to read a video as BT.709 although it does not say so. That is what untagged HD video is
+/// in practice, but FFmpeg would assume BT.601 and change the colours.
+pub fn is_untagged_hd(asset: &Asset) -> bool {
+    matches!(asset.color_space.as_str(), "" | "unknown") && asset.height >= 720
+}
+
 /// Writes a small H.264 copy that every browser can play and seek quickly.
 pub fn proxy(source: &Path, asset: &Asset, target: &Path, cancel: &Cancel) -> Result<()> {
     let mut c = ffmpeg();
@@ -327,11 +348,31 @@ pub fn proxy(source: &Path, asset: &Asset, target: &Path, cancel: &Cancel) -> Re
     if asset.kind == AssetKind::Audio {
         c.args(["-vn"]);
     } else {
+        let matrix = if is_untagged_hd(asset) {
+            "bt709"
+        } else {
+            "auto"
+        };
+        c.arg("-vf").arg(format!(
+            "scale='if(gt(iw,ih),-2,min(iw,720))':'if(gt(iw,ih),min(ih,720),-2)':in_color_matrix={matrix}:out_color_matrix=bt709,format=yuv420p"
+        ));
         c.args([
-            "-vf",
-            "scale='if(gt(iw,ih),-2,min(iw,720))':'if(gt(iw,ih),min(ih,720),-2)':out_color_matrix=bt709,format=yuv420p",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-g", "15", "-bf", "0",
-            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "26",
+            "-g",
+            "15",
+            "-bf",
+            "0",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
         ]);
     }
     let partial = target.with_extension("partial");

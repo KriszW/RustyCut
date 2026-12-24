@@ -335,6 +335,7 @@ impl Builder<'_> {
             chain: Vec::new(),
             labels: 0,
         };
+        let mut untagged_hd = false;
         match &clip.content {
             ClipContent::Media(m) => {
                 let asset = self
@@ -365,10 +366,7 @@ impl Builder<'_> {
                         path,
                     ]);
                     l.push(format!("setpts=(PTS-STARTPTS)/{}", num(m.speed)));
-                    // Untagged HD video is BT.709 in practice, but FFmpeg would assume BT.601.
-                    if matches!(asset.color_space.as_str(), "" | "unknown") && asset.height >= 720 {
-                        l.push("setparams=colorspace=bt709");
-                    }
+                    untagged_hd = media::is_untagged_hd(asset);
                 }
             }
             ClipContent::Text(text) if text.is_animated() => {
@@ -403,6 +401,10 @@ impl Builder<'_> {
         l.push(format!("trim=end_frame={count}"));
         // From here on `t` is the time since the clip started.
         l.push(format!("setpts=N+{}", shown.from - first));
+        if untagged_hd {
+            // Newer versions of FFmpeg ignore `setparams` for conversions that they add themselves.
+            l.push("scale=in_color_matrix=bt709");
+        }
         l.push("format=rgba");
 
         let (cw, ch) = (
@@ -630,14 +632,24 @@ impl Builder<'_> {
         // The colours are mixed on the whole canvas first. Then the result covers the picture
         // underneath where the layer is visible.
         let (w, h) = self.output_size();
+        // Added light gets weaker with the opacity, so black stands for nothing there.
+        let adding = clip.effects.blend == BlendMode::Add;
+        let nothing = if adding { "black" } else { "black@0" };
         let empty = l.step(
             &[],
             &format!(
-                "color=c=black@0:s={w}x{h}:r={fps},format=rgba,trim=end_frame={},setpts=N",
+                "color=c={nothing}:s={w}x{h}:r={fps},format=rgba,trim=end_frame={},setpts=N",
                 range.to - range.from
             ),
         );
-        l.step(&[&empty, &layer], &place);
+        let colors = l.step(&[&empty, &layer], &place);
+        if adding {
+            let _ = writeln!(
+                g.filter,
+                "{base}{colors}blend=all_mode={mode},format=rgba{next};"
+            );
+            return Ok(());
+        }
         let [colors, shape] = l.split();
         let alpha = l.step(&[&shape], ALPHA);
         l.from = base;

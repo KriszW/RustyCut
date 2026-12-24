@@ -421,6 +421,53 @@ fn clips_can_be_reversed_frozen_and_cut_at_silences() {
     assert!(run(&mut ws, "split_scenes", serde_json::json!({"clip_id": "c"})).is_err());
 }
 
+/// Browsers write recordings while they happen, so the length is not known at the beginning.
+#[test]
+fn recordings_without_a_length_are_measured() {
+    let (_dir, folder, mut p) = project();
+    let mut live = media::ffmpeg();
+    live.args(["-f", "lavfi", "-i", "sine=300:d=2.5", "-c:a", "libopus"])
+        .args(["-f", "webm", "-live", "1", "pipe:1"]);
+    let bytes = media::output(&mut live).unwrap();
+    std::fs::write(folder.root().join("Voice 1.webm"), bytes).unwrap();
+    folder.rescan(&mut p).unwrap();
+    assert_eq!(p.assets[0].kind, AssetKind::Audio);
+    assert!(
+        (p.assets[0].duration_ms - 2500).abs() < 40,
+        "{:?}",
+        p.assets[0]
+    );
+}
+
+/// HD video without colour information has to look the same in the preview copy and in the export.
+#[test]
+fn preview_copies_have_the_colours_of_the_export() {
+    let (_dir, folder, mut p) = project();
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=0x20c040:s=1280x720:r=30:d=0.5,scale=out_color_matrix=bt709,format=yuv420p,setparams=colorspace=unknown",
+            "-c:v",
+            "libx264",
+        ],
+        &folder.root().join("hd.mp4"),
+    );
+    folder.rescan(&mut p).unwrap();
+    let asset = p.assets[0].clone();
+    assert!(media::is_untagged_hd(&asset), "{asset:?}");
+    let proxy = folder.proxy(&asset, &Cancel::default()).unwrap();
+    add(&mut p, 0, media_clip(&asset.id, 0, 400, 0, 1.0));
+    let exported = rgb(&frame(&folder, &p, 0), 160, 90);
+    let preview = frame_colors(&proxy)[3];
+    let want = [32, 192, 64];
+    assert!(
+        close(preview, want, 8) && close(exported, want, 8),
+        "preview {preview:?}, export {exported:?}"
+    );
+}
+
 #[test]
 fn exports_come_in_other_formats_and_sizes() {
     use rustycut::render::Format;
@@ -614,7 +661,7 @@ fn colour_curves_match_the_preview() {
 #[test]
 fn blend_modes_follow_the_css_formulas() {
     let (_dir, folder, mut p) = project();
-    let (below, above) = ([200.0, 100.0, 50.0], [100.0, 180.0, 230.0]);
+    let (below, above) = ([200.0f64, 100.0, 50.0], [100.0f64, 180.0, 230.0]);
     add(&mut p, 0, rect(0, 1000, "#c86432", 320.0, 180.0));
     let mut top = rect(0, 1000, "#64b4e6", 100.0, 100.0);
     top.transform.opacity = 0.5;
@@ -649,6 +696,10 @@ fn blend_modes_follow_the_css_formulas() {
         })
         .unwrap();
         let want = [0, 1, 2].map(|i| {
+            if blend == BlendMode::Add {
+                // Light is added after it was made transparent.
+                return (below[i] + above[i] / 2.0).min(255.0) as i32;
+            }
             let mixed = formula(below[i] / 255.0, above[i] / 255.0) * 255.0;
             ((below[i] + mixed) / 2.0).round() as i32
         });
