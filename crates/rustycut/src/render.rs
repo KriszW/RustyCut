@@ -368,20 +368,31 @@ impl Builder<'_> {
                     // Under a transition only the last frame is needed.
                     let from = local_start.min(clip_end - 1.0 / fps).max(0.0);
                     let source = m.source_in_ms as f64 / 1000.0 + from * m.speed;
+                    // The picture that is visible at that moment can have begun a little earlier.
+                    let early = source.min(0.5);
+                    // Without an offset, FFmpeg decodes all clips at once and keeps the pictures
+                    // until it is their turn.
+                    let offset = (shown.from - range.from) as f64 / fps;
                     let length = (clip_end - from + 1.0 / fps) * m.speed;
                     l.graph.inputs.push(vec![
                         "-threads".into(),
                         DECODER_THREADS.into(),
+                        "-itsoffset".into(),
+                        num(offset),
                         "-ss".into(),
-                        num(source),
+                        num(source - early),
                         "-t".into(),
-                        num(length),
+                        num(offset + early + length),
                         "-format_whitelist".into(),
                         media::FORMATS.into(),
                         "-i".into(),
                         path,
                     ]);
-                    l.push(format!("setpts=(PTS-STARTPTS)/{}", num(m.speed)));
+                    l.push(format!(
+                        "setpts=(PTS-{}/TB)/{}",
+                        num(offset + early),
+                        num(m.speed)
+                    ));
                     untagged_hd = media::is_untagged_hd(asset);
                     can_be_transparent = false;
                 }
@@ -412,7 +423,7 @@ impl Builder<'_> {
                     .push(still_input(path.to_string_lossy().into_owned(), fps));
             }
         }
-        l.push(format!("fps={fps}"));
+        l.push(format!("fps={fps}:start_time=0"));
         // Hold the last frame so rounding or a transition never leaves a hole.
         l.push("tpad=stop=-1:stop_mode=clone");
         l.push(format!("trim=end_frame={count}"));
@@ -1261,7 +1272,7 @@ pub fn export(
     for (name, files) in [("sounds.txt", &sounds), ("videos.txt", &videos)] {
         if !files.is_empty() {
             let list = temp.path().join(name);
-            write_concat_list(&list, files)?;
+            write_concat_list(&list, files, &pieces, seq.fps)?;
             c.args(["-f", "concat", "-safe", "0", "-i"]).arg(list);
         }
     }
@@ -1346,12 +1357,16 @@ fn encoder_args(c: &mut std::process::Command, options: &ExportOptions, fps: u32
     .args(["-video_track_timescale", &(fps * 1000).to_string()]);
 }
 
-fn write_concat_list(list: &Path, files: &[PathBuf]) -> Result<()> {
+/// The length of every piece is given as well, because FFmpeg 7 forgets the last picture when it
+/// writes the length into a file. The picture would get ahead of the sound at every join.
+fn write_concat_list(list: &Path, files: &[PathBuf], pieces: &[Frames], fps: u32) -> Result<()> {
     let text: String = files
         .iter()
-        .map(|f| {
+        .zip(pieces)
+        .map(|(f, piece)| {
             let name = f.file_name().unwrap_or_default().to_string_lossy();
-            format!("file '{name}'\n")
+            let length = num((piece.to - piece.from) as f64 / fps as f64);
+            format!("file '{name}'\nduration {length}\n")
         })
         .collect();
     std::fs::write(list, text).map_err(io_err(list.display()))
