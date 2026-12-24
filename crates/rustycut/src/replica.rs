@@ -86,7 +86,7 @@ pub struct Presence {
     pub pointer: Option<(f64, f64)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Outgoing {
     pub request_id: String,
     pub command: Command,
@@ -142,6 +142,12 @@ impl Replica {
     /// Edits to send again after a reconnect. The server ignores the ones it already has.
     pub fn pending(&self) -> impl Iterator<Item = &Outgoing> {
         self.pending.iter()
+    }
+
+    /// Takes over edits that an earlier session could not send any more.
+    pub fn adopt(&mut self, edits: Vec<Outgoing>) {
+        self.pending.extend(edits);
+        self.rebuild_view();
     }
 
     pub fn submit(&mut self, command: Command) -> Result<Outgoing, EditError> {
@@ -354,5 +360,15 @@ mod tests {
         let t = &a.project().find_clip("t").unwrap().2.transform;
         assert_eq!((t.x, t.rotation), (0.2, 10.0));
         assert_eq!(a.pending().count(), 1);
+
+        // The window is closed before the edit was sent, and the project opened again.
+        let unsent: Vec<Outgoing> = a.pending().cloned().collect();
+        let mut again = Replica::new(server.project.clone(), server.revision);
+        again.adopt(unsent.clone());
+        assert_eq!(again.project(), a.project());
+        let rev = server.receive(&unsent[0]).unwrap();
+        deliver(rev, &unsent[0], &mut [&mut again]);
+        assert_eq!(again.project(), &server.project);
+        assert!(!again.has_pending());
     }
 }

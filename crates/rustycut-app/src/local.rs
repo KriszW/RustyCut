@@ -1,6 +1,7 @@
 //! Projects in folders on this computer.
 
 use rustycut::assistant::{self, LlmConfig};
+use rustycut::folder::Folder;
 use rustycut::media::{Cancel, Error};
 use rustycut::render::{self, ExportOptions};
 use rustycut::workspace::Workspace;
@@ -213,9 +214,16 @@ pub async fn open_project(app: AppHandle, path: String) -> Reply<Project> {
 }
 
 #[tauri::command]
-pub async fn apply(app: AppHandle, command: Command) -> Reply<()> {
-    in_background(app, |_, state| {
-        state.with(|ws| ws.apply(command).map(|_| ()))
+pub async fn apply(app: AppHandle, path: String, command: Command) -> Reply<()> {
+    in_background(app, move |_, state| {
+        if let Some(open) = &mut *lock(&state.workspace)
+            && Folder::at(Path::new(&path)).is_ok_and(|f| f.root() == open.folder.root())
+        {
+            return open.apply(command).map(|_| ()).map_err(text);
+        }
+        // The user already went on to another project.
+        let mut ws = Workspace::open(Path::new(&path)).map_err(text)?;
+        ws.apply(command).map(|_| ()).map_err(text)
     })
     .await
 }

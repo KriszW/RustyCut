@@ -102,8 +102,9 @@ pub async fn open_project(path: &str) -> Result<Project, String> {
     invoke("open_project", json!({ "path": path })).await
 }
 
-pub async fn apply(command: &Command) -> Result<(), String> {
-    invoke("apply", json!({ "command": command })).await
+/// The path makes sure that a late edit cannot end up in the project that was opened next.
+pub async fn apply(path: &str, command: &Command) -> Result<(), String> {
+    invoke("apply", json!({"path": path, "command": command})).await
 }
 
 /// The project, if another program changed it or files were added to the folder.

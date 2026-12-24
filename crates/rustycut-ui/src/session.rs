@@ -128,7 +128,8 @@ impl Session {
         match source {
             Source::Local(path) => spawn_local(session.run_local(path, receiver)),
             Source::Cloud { id, account } => {
-                spawn_local(session.run_cloud(id, account, receiver));
+                let unsent = session.keep_unsent(&id, &account);
+                spawn_local(session.run_cloud(id, account, receiver, unsent));
                 spawn_local(session.report_presence());
             }
         }
@@ -253,9 +254,10 @@ impl Session {
                 Either::Left((None, _)) => return,
                 Either::Left((Some(Send::Presence(_)), _)) => {}
                 Either::Left((Some(Send::Edit(out)), _)) => {
-                    let result = desktop::apply(&out.command).await;
+                    let result = desktop::apply(&path, &out.command).await;
                     if !self.is_open() {
-                        return;
+                        // Save the rest of the edits. Nobody is looking any more.
+                        continue;
                     }
                     match result {
                         Ok(()) => {
@@ -273,7 +275,7 @@ impl Session {
                 Either::Right(_) => {
                     let changed = desktop::changes().await;
                     if !self.is_open() {
-                        return;
+                        continue;
                     }
                     if let Ok(Some(project)) = changed {
                         revision += 1;
@@ -284,10 +286,16 @@ impl Session {
         }
     }
 
-    async fn run_cloud(self, id: String, account: Account, mut edits: UnboundedReceiver<Send>) {
+    async fn run_cloud(
+        self,
+        id: String,
+        account: Account,
+        mut edits: UnboundedReceiver<Send>,
+        mut unsent: Option<Vec<Outgoing>>,
+    ) {
         let mut delay = 500;
         loop {
-            let was_live = self.connect(&id, &account, &mut edits).await;
+            let was_live = self.connect(&id, &account, &mut edits, &mut unsent).await;
             if !self.is_open() || matches!(self.connection.get_untracked(), Connection::Failed(_)) {
                 return;
             }
@@ -305,12 +313,36 @@ impl Session {
         }
     }
 
+    /// Stores edits in the browser until the server has them, so they survive a closed window.
+    /// Returns the ones that are left from last time.
+    fn keep_unsent(self, id: &str, account: &Account) -> Option<Vec<Outgoing>> {
+        let key = format!("rustycut.unsent.{}.{id}", account.user.id);
+        let read = local_storage()?.get_item(&key).ok().flatten();
+        let left: Option<Vec<Outgoing>> = read.and_then(|text| serde_json::from_str(&text).ok());
+        Effect::new(move |_| {
+            self.replica.with(|r| {
+                // Before the project is loaded, the old edits have to stay where they are.
+                let (Some(r), Some(storage)) = (r, local_storage()) else {
+                    return;
+                };
+                let pending: Vec<&Outgoing> = r.pending().collect();
+                let _ = if pending.is_empty() {
+                    storage.remove_item(&key)
+                } else {
+                    storage.set_item(&key, &json!(pending).to_string())
+                };
+            });
+        });
+        left
+    }
+
     /// Stays connected until something fails. Returns whether the connection worked at all.
     async fn connect(
         self,
         id: &str,
         account: &Account,
         edits: &mut UnboundedReceiver<Send>,
+        unsent: &mut Option<Vec<Outgoing>>,
     ) -> bool {
         let Ok(socket) = WebSocket::open(&account.socket_url(id)) else {
             return false;
@@ -356,7 +388,8 @@ impl Session {
                 }
             };
             if !self.is_open() {
-                return live;
+                // Send the remaining edits; the queue ends after them.
+                continue;
             }
             let Ok(message) = serde_json::from_str::<ServerMessage>(&message) else {
                 self.toasts
@@ -373,6 +406,13 @@ impl Session {
                     ..
                 } => {
                     self.load(project, revision);
+                    if let Some(edits) = unsent.take() {
+                        self.replica.update(|r| {
+                            if let Some(r) = r {
+                                r.adopt(edits);
+                            }
+                        });
+                    }
                     self.can_edit.set(can_edit);
                     self.members.set(members);
                     live = true;
@@ -732,6 +772,10 @@ impl Session {
             self.selected.set(clip_id);
         }
     }
+}
+
+fn local_storage() -> Option<web_sys::Storage> {
+    window().local_storage().ok().flatten()
 }
 
 fn added_sequences(command: &Command) -> Vec<String> {
