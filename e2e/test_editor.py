@@ -21,7 +21,11 @@ PASSWORD = "correct horse battery"
 @pytest.fixture(scope="module")
 def browser():
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel=os.environ.get("RUSTYCUT_E2E_BROWSER"))
+        # A pretend microphone, so that recording can be tested without asking anybody.
+        browser = p.chromium.launch(
+            channel=os.environ.get("RUSTYCUT_E2E_BROWSER"),
+            args=["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
+        )
         yield browser
         browser.close()
 
@@ -32,6 +36,17 @@ def video(tmp_path_factory: pytest.TempPathFactory) -> Path:
     command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=6"]
     command += ["-f", "lavfi", "-i", "sine=440:d=6", "-c:v", "libvpx", "-b:v", "1M"]
     subprocess.run([*command, "-c:a", "libopus", str(file)], check=True)
+    return file
+
+
+@pytest.fixture(scope="module")
+def speech(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Six seconds with sound from 1 to 2 s and from 3 to 5 s."""
+    file = tmp_path_factory.mktemp("media") / "speech.mp4"
+    sound = "sine=440:d=6,volume='if(between(t,1,2)+between(t,3,5),4,0)':eval=frame"
+    command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=6"]
+    command += ["-f", "lavfi", "-i", sound, "-c:v", "libx264", "-pix_fmt", "yuv420p"]
+    subprocess.run([*command, "-c:a", "aac", str(file)], check=True)
     return file
 
 
@@ -133,3 +148,127 @@ def test_two_people_edit_one_video(browser: Browser, video: Path):
     assert download.value.path().stat().st_size > 10_000
 
     assert anna_errors + ben_errors == []
+
+
+def clips(page: Page) -> list[tuple[str, int, int]]:
+    """Name, left edge and width of every clip on the timeline, from top to bottom."""
+    read = """all => all.map(c => [c.querySelector('.clip-label').textContent.trim(),
+        Math.round(parseFloat(c.style.left)), Math.round(parseFloat(c.style.width))])"""
+    return [tuple(c) for c in page.locator(".clip").evaluate_all(read)]
+
+
+def test_editing_tools(browser: Browser, speech: Path):
+    page, errors = open_page(browser)
+    page.goto(URL)
+    page.get_by_label("Email").fill("anna@example.com")
+    page.get_by_label("Password").fill(PASSWORD)
+    page.locator("form button[type=submit]").click()
+    page.get_by_role("button", name="New project").click()
+    page.get_by_label("Name").fill("Tools")
+    page.get_by_text("16:9 for YouTube").click()
+    page.get_by_role("button", name="Create").click()
+    with page.expect_file_chooser() as chooser:
+        page.get_by_role("button", name="Add files").click()
+    chooser.value.set_files(speech)
+    page.get_by_role("button", name="speech.mp4").click()
+    expect(page.locator(".waveform")).to_have_count(1, timeout=30_000)
+
+    # Cut out the silences, take it back, and cut by hand. One second is 60 pixels wide.
+    page.get_by_role("button", name="Remove silences").click()
+    expect(page.locator(".clip")).to_have_count(2, timeout=60_000)
+    assert sum(width for _, _, width in clips(page)) == pytest.approx(3.5 * 60, abs=20)
+    page.keyboard.press("Control+z")
+    expect(page.locator(".clip")).to_have_count(1)
+    page.keyboard.press("Home")
+    for _ in range(2):
+        page.keyboard.press("Shift+ArrowRight")
+        page.keyboard.press("s")
+    assert [c[1:] for c in clips(page)] == [(0, 60), (60, 60), (120, 240)]
+
+    # Select two clips with a rectangle and move them together.
+    page.keyboard.press("Escape")
+    row = page.locator(".track-clips").nth(1).bounding_box()
+    assert row
+    drag(page, row["x"] + 400, row["y"] + 6, -230, 30)
+    expect(page.locator(".clip.selected")).to_have_count(1)
+    page.locator(".clip").nth(1).click(modifiers=["Shift"])
+    expect(page.locator(".clip.selected")).to_have_count(2)
+    last = page.locator(".clip").nth(2).bounding_box()
+    assert last
+    drag(page, last["x"] + 100, last["y"] + 30, 90, 0)
+    assert [c[1:] for c in clips(page)] == [(0, 60), (150, 60), (210, 240)]
+    page.keyboard.press("Control+z")
+
+    # Copy and paste at the end, then delete through the context menu.
+    page.keyboard.press("Control+c")
+    page.keyboard.press("End")
+    page.keyboard.press("Control+v")
+    assert [c[1:] for c in clips(page)][3:] == [(360, 60), (420, 240)]
+    page.locator(".clip.selected").first.click(button="right", position={"x": 20, "y": 30})
+    page.get_by_role("menuitem", name="Delete Del", exact=True).click()
+    expect(page.locator(".clip")).to_have_count(3)
+
+    # A marker can be named, and a clip snaps to it.
+    page.keyboard.press("Home")
+    for _ in range(8):
+        page.keyboard.press("Shift+ArrowRight")
+    page.keyboard.press("m")
+    assert page.locator(".marker").count() == 1, "the playhead stops at the end of the video"
+    page.locator(".marker").click()
+    page.get_by_role("menuitem", name="Rename").click()
+    page.locator("dialog[open]").get_by_label("Name").fill("The end")
+    page.locator("dialog[open]").get_by_role("button", name="Rename").click()
+    expect(page.locator(".marker")).to_have_attribute("title", "The end")
+
+    # Looks and masks change what is shown.
+    page.locator(".clip").first.click()
+    page.keyboard.press("Home")
+    page.get_by_role("button", name="Noir").click()
+    page.locator("summary", has_text="Mask").click()
+    page.get_by_label("Shape").select_option("heart")
+    picture = page.locator(".canvas .picture").first
+    filters = picture.evaluate("e => e.style.filter")
+    assert "#look-" in filters and "saturate(0)" in filters
+    mask = page.locator(".masked").first.evaluate("e => getComputedStyle(e).maskImage")
+    assert "data:image/svg" in mask
+
+    # A tool that makes a new file. The clip then shows that file.
+    page.get_by_role("button", name="Reverse").click()
+    expect(page.locator(".clip-label", has_text="speech (reversed)")).to_have_count(1, timeout=60_000)
+
+    # Text that is typed is only complete at the end.
+    page.keyboard.press("Escape")
+    page.keyboard.press("Home")
+    page.get_by_role("button", name="Text", exact=True).click()
+    page.get_by_role("button", name="Typed").click()
+    hidden = page.locator(".drawing tspan[fill-opacity='0.000']")
+    expect(hidden).to_have_count(4)
+    page.keyboard.press("Shift+ArrowRight")
+    page.keyboard.press("Shift+ArrowRight")
+    expect(hidden).to_have_count(0)
+
+    # Record a voice. It lands on an audio track where the playhead was.
+    page.get_by_role("button", name="Media", exact=True).click()
+    page.keyboard.press("Home")
+    page.get_by_role("button", name="Record voice").click()
+    page.get_by_role("button", name="Stop recording").wait_for()
+    page.wait_for_timeout(1500)
+    page.get_by_role("button", name="Stop recording").click()
+    voice = page.locator(".clip.sound", has_text="Voice 1.webm")
+    expect(voice).to_have_count(1, timeout=30_000)
+    length = next(width for name, _, width in clips(page) if name == "Voice 1.webm")
+    assert 70 <= length <= 180
+
+    page.get_by_role("button", name="Export").first.click()
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_label("File type").select_option("mp3")
+    expect(dialog.get_by_text("Frames per second")).to_have_count(0)
+    dialog.get_by_role("button", name="Export").click()
+    with page.expect_download(timeout=120_000) as download:
+        dialog.get_by_role("link", name="Download").click(timeout=120_000)
+    assert download.value.suggested_filename == "Tools.mp3"
+    if folder := os.environ.get("RUSTYCUT_E2E_SHOTS"):
+        page.keyboard.press("Escape")
+        page.locator(".clip.video").first.click()
+        page.screenshot(path=Path(folder) / "tools.png")
+    assert errors == []
