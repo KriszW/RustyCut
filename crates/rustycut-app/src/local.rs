@@ -187,11 +187,13 @@ pub async fn create_project(
 #[tauri::command]
 pub async fn open_project(app: AppHandle, path: String) -> Reply<Project> {
     in_background(app, move |app, state| {
-        let ws = Workspace::open(Path::new(&path)).map_err(text)?;
+        let mut ws = Workspace::open(Path::new(&path)).map_err(text)?;
         // Only the media of opened projects can be shown.
         app.asset_protocol_scope()
             .allow_directory(ws.folder.root(), true)
             .map_err(text)?;
+        // The window gets the current state now, so there is nothing left to report.
+        ws.take_changed_outside();
         let project = ws.project().clone();
         lock(&state.failed).clear();
         *lock(&state.workspace) = Some(ws);
@@ -223,9 +225,8 @@ pub async fn apply(app: AppHandle, command: Command) -> Reply<()> {
 pub async fn changes(app: AppHandle) -> Reply<Option<Project>> {
     in_background(app, |_, state| {
         state.with(|ws| {
-            let edited = ws.reload_if_changed()?;
-            let files = !ws.rescan()?.is_empty();
-            Ok((edited || files).then(|| ws.project().clone()))
+            ws.rescan()?;
+            Ok(ws.take_changed_outside().then(|| ws.project().clone()))
         })
     })
     .await

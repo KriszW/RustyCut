@@ -24,6 +24,7 @@ pub struct Workspace {
     persistent: bool,
     /// Content of the project file when it was last read or written.
     on_disk: String,
+    changed_outside: bool,
     undo: Vec<Command>,
     redo: Vec<Command>,
     log: Vec<Command>,
@@ -42,6 +43,7 @@ impl Workspace {
             folder,
             project,
             persistent: true,
+            changed_outside: false,
             undo: Vec::new(),
             redo: Vec::new(),
             log: Vec::new(),
@@ -56,6 +58,7 @@ impl Workspace {
             folder,
             project,
             persistent: false,
+            changed_outside: false,
             on_disk: String::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -87,10 +90,17 @@ impl Workspace {
         }
         self.project = parse_project(&text)?;
         self.on_disk = text;
+        self.changed_outside = true;
         // Old undo steps may not fit the new content.
         self.undo.clear();
         self.redo.clear();
         Ok(true)
+    }
+
+    /// Whether the project changed since the last call in another way than through edits made here:
+    /// by another program, or because files were added to the folder.
+    pub fn take_changed_outside(&mut self) -> bool {
+        std::mem::take(&mut self.changed_outside)
     }
 
     fn save(&mut self) -> Result<()> {
@@ -158,6 +168,7 @@ impl Workspace {
             // Another program may have found the same files in the meantime.
             let added = found.into_iter().filter(|c| ws.project.apply(c).is_ok());
             let changes: Vec<Command> = added.collect();
+            ws.changed_outside |= !changes.is_empty();
             ws.log.extend(changes.iter().cloned());
             Ok(changes)
         })
@@ -592,6 +603,9 @@ mod tests {
         assert!(agent.reload_if_changed().unwrap());
         assert_eq!(agent.project().sequences[0].tracks[0].clips.len(), 2);
         assert_eq!(app.project(), agent.project());
+        // The app met the edit of the agent while making its own, and still has to show it.
+        assert!(app.take_changed_outside());
+        assert!(!app.take_changed_outside());
     }
 
     /// The app looks for new files while an agent edits, so nothing may be lost in between.
