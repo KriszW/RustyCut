@@ -1,5 +1,10 @@
-"""Tests run against the real editing engine. Build it first: cargo build -p rustycut-cli."""
+"""Tests run against the real editing engine. Build it first: cargo build -p rustycut-cli.
 
+They use SQLite. To use Postgres, set RUSTYCUT_TEST_DATABASE_URL to a database that only exists for
+tests: everything in it is deleted.
+"""
+
+import asyncio
 import os
 import shutil
 import subprocess
@@ -9,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import create_async_engine
 from starlette.websockets import WebSocketDisconnect
 
 from rustycut_server.config import Settings
@@ -29,9 +35,19 @@ def _find_cli() -> str:
     return str(max(found, key=lambda b: b.stat().st_mtime))
 
 
+async def _delete_everything(url: str) -> None:
+    engine = create_async_engine(url)
+    async with engine.begin() as connection:
+        await connection.exec_driver_sql("DROP SCHEMA public CASCADE")
+        await connection.exec_driver_sql("CREATE SCHEMA public")
+    await engine.dispose()
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     url = os.environ.get("RUSTYCUT_TEST_DATABASE_URL", "")
+    if url:
+        asyncio.run(_delete_everything(url))
     return Settings(data_dir=tmp_path, database_url=url, cli=_find_cli(), secret_key="test")
 
 
