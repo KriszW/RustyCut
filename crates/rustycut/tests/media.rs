@@ -393,11 +393,34 @@ fn clips_can_be_reversed_frozen_and_cut_at_silences() {
     }
     ws.undo().unwrap();
 
+    // The last picture of the file, where nothing comes after it.
+    let trim = |start_ms, duration_ms| Command::TrimClip {
+        clip_id: "c".into(),
+        start_ms,
+        duration_ms,
+    };
+    ws.apply(trim(1000, 2500)).unwrap();
+    let end = serde_json::json!({"clip_id": "c", "at_ms": 3490});
+    run(&mut ws, "freeze_frame", end).unwrap();
+    let got = brightness(&ws, 4000);
+    assert!((got - (20 + 2 * 89)).abs() <= 2, "{got}");
+    ws.undo().unwrap();
+    ws.undo().unwrap();
+
+    // A tool can run again after its first result was deleted from the folder.
+    run(&mut ws, "reverse", serde_json::json!({"clip_id": "c"})).unwrap();
+    ws.undo().unwrap();
+    for name in ["ramp (reversed).mp4", "ramp (reversed) (2).mp4"] {
+        std::fs::remove_file(ws.folder.root().join(name)).unwrap();
+    }
+    run(&mut ws, "reverse", serde_json::json!({"clip_id": "c"})).unwrap();
+    ws.undo().unwrap();
+
     let options = serde_json::json!({"clip_id": "c", "padding_ms": 0, "min_silence_ms": 200});
     run(&mut ws, "remove_silences", options).unwrap();
     let clips = &ws.project().sequences[0].tracks[0].clips;
     assert_eq!(clips.len(), 1);
-    assert_eq!(clips[0].start_ms, 1000);
+    assert_eq!((clips[0].id.as_str(), clips[0].start_ms), ("c", 1000));
     assert!(
         (450..=600).contains(&clips[0].duration_ms),
         "{}",
@@ -519,6 +542,50 @@ fn exports_come_in_other_formats_and_sizes() {
     );
 }
 
+/// Undoing it must not take more edits than doing it, or long recordings become too large to send.
+#[test]
+fn many_silences_are_removed_and_restored_with_few_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    let sound = "sine=300:d=40,volume='if(lt(mod(t,2),1),4,0)':eval=frame";
+    ffmpeg(
+        &["-f", "lavfi", "-i", sound],
+        &ws.folder.root().join("talk.wav"),
+    );
+    ws.rescan().unwrap();
+    let track_id = ws.project().sequences[0].tracks[2].id.clone();
+    let asset = ws.project().assets[0].id.clone();
+    for (id, start, duration) in [("a", 500, 40_000), ("after", 41_000, 1000)] {
+        let mut clip = media_clip(&asset, start, duration, 0, 1.0);
+        clip.id = id.into();
+        let track_id = track_id.clone();
+        ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    }
+    let before = ws.project().clone();
+    let tool = serde_json::from_str(r#"{"tool":"remove_silences","clip_id":"a","padding_ms":0}"#);
+    let (_, command) = ws.clip_tool(&tool.unwrap(), |_| {}).unwrap();
+    let mut project = before.clone();
+    let undo = project.apply(&command).unwrap();
+    let clips = &project.sequences[0].tracks[2].clips;
+    assert_eq!(clips.len(), 21);
+    assert!(
+        clips
+            .windows(2)
+            .take(19)
+            .all(|w| w[0].end_ms() == w[1].start_ms)
+    );
+    let removed = 40_000 - clips[..20].iter().map(|c| c.duration_ms).sum::<Ms>();
+    assert_eq!(clips[20].start_ms, 41_000 - removed);
+    let count = |c: &Command| match c {
+        Command::Batch { commands, .. } => commands.len(),
+        _ => 1,
+    };
+    assert!(count(&undo) <= count(&command));
+    assert!(serde_json::to_string(&undo).unwrap().len() < 60_000);
+    project.apply(&undo).unwrap();
+    assert_eq!(project, before);
+}
+
 #[test]
 fn music_gets_quiet_while_somebody_speaks() {
     let dir = tempfile::tempdir().unwrap();
@@ -553,6 +620,38 @@ fn music_gets_quiet_while_somebody_speaks() {
     let song = ws.project().find_clip("song").unwrap().2;
     let volumes = [500, 2250, 4000].map(|at| evaluate::volume_at(song, at));
     assert_eq!(volumes, [1.0, 0.25, 1.0]);
+}
+
+/// FFmpeg only accepts about 90 conditions inside each other.
+#[test]
+fn a_clip_with_very_many_keyframes_can_be_exported() {
+    let (_dir, folder, mut p) = project();
+    let mut clip = rect(0, 20_000, "#ff0000", 40.0, 40.0);
+    clip.keyframes = (0..480)
+        .map(|i| Keyframe {
+            property: [KeyframeProperty::X, KeyframeProperty::Opacity][i as usize % 2],
+            at_ms: i / 2 * 80,
+            value: if i / 2 % 2 == 0 { 0.2 } else { 0.8 } * if i % 2 == 0 { 0.4 } else { 1.0 },
+            easing: Easing::Linear,
+        })
+        .collect();
+    add(&mut p, 0, clip);
+    for at in [400, 10_000, 19_200] {
+        let layer = &layers_at(&p.sequences[0], at)[0];
+        let picture = frame(&folder, &p, at);
+        let row: Vec<i32> = (0..320).map(|x| rgb(&picture, x, 90)[0]).collect();
+        let hits: Vec<usize> = (0..320).filter(|x| row[*x] > 20).collect();
+        let center = (hits[0] + hits[hits.len() - 1] + 1) as f64 / 2.0;
+        assert!(
+            (center - (0.5 + layer.x) * 320.0).abs() < 2.0,
+            "{at}: {center}"
+        );
+        let brightness = row[center as usize] as f64 / 255.0;
+        assert!(
+            (brightness - layer.opacity).abs() < 0.03,
+            "{at}: {brightness}"
+        );
+    }
 }
 
 #[test]

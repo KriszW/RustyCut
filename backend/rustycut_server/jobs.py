@@ -1,13 +1,15 @@
 """Long-running work: exports, smart edits, reels and the assistant."""
 
 import asyncio
+import contextlib
 import json
 import logging
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .actors import ActorSystem, Apply, Snapshot
@@ -31,6 +33,20 @@ EXPORT_TYPES = {
 def export_file(settings: Settings, job_id: str) -> Path | None:
     """The finished export of a job, unless it was cleaned up."""
     return next(settings.exports_dir.glob(f"{job_id}.*"), None)
+
+
+def reserve_name(folder: Path, file_name: str, taken: set[str]) -> str:
+    """Finds a free name. Creating the file makes sure that nobody else gets the same one."""
+    stem, extension = Path(file_name).stem, Path(file_name).suffix
+    number = 1
+    while True:
+        name = file_name if number == 1 else f"{stem} ({number}){extension}"
+        number += 1
+        if name in taken:
+            continue
+        with contextlib.suppress(FileExistsError):
+            (folder / name).touch(exist_ok=False)
+            return name
 
 
 class JobRunner:
@@ -121,24 +137,31 @@ class JobRunner:
                 .values(status=status)
             )
 
-    async def _add_media(self, project_id: str, assets: list[dict[str, Any]]) -> None:
-        """Makes files that a tool wrote into the project folder part of the project."""
+    async def _add_media(
+        self, project_id: str, assets: list[dict[str, Any]], new_files: Path
+    ) -> None:
+        """Moves files that a tool made into the project folder and makes them part of it."""
         folder = self._settings.projects_dir / project_id
         for asset in assets:
-            async with self._sessions.begin() as db:
-                db.add(
-                    MediaFile(
-                        asset_id=asset["id"],
-                        project_id=project_id,
-                        path=asset["path"],
-                        kind=asset["kind"],
-                    )
-                )
-            command = {"op": "add_asset", "asset": asset}
-            await self._actors.ask(project_id, Apply(command=command, author="Clip tool"))
-            self.prepare_media(
-                project_id, asset["id"], folder / asset["path"], folder / ".rustycut"
-            )
+            document = await self._actors.ask(project_id, Snapshot())
+            source = new_files / asset["path"]
+            # Somebody else can have used the name in the meantime.
+            path = reserve_name(folder, asset["path"], {a["path"] for a in document["assets"]})
+            asset["path"] = asset["name"] = path
+            target = folder / path
+            key = {"asset_id": asset["id"], "project_id": project_id}
+            try:
+                await asyncio.to_thread(shutil.move, source, target)
+                async with self._sessions.begin() as db:
+                    db.add(MediaFile(**key, path=path, kind=asset["kind"]))
+                command = {"op": "add_asset", "asset": asset}
+                await self._actors.ask(project_id, Apply(command=command, author="Clip tool"))
+            except BaseException:
+                target.unlink(missing_ok=True)
+                async with self._sessions.begin() as db:
+                    await db.execute(delete(MediaFile).filter_by(**key))
+                raise
+            self.prepare_media(project_id, asset["id"], target, folder / ".rustycut")
 
     async def _run(self, job_id: str, project_id: str, kind: str, options: dict[str, Any]) -> None:
         try:
@@ -178,6 +201,8 @@ class JobRunner:
             state = Path(temp) / "project.json"
             state.write_text(json.dumps(document), encoding="utf-8")
             target = [str(self._settings.projects_dir / project_id), "--state", str(state)]
+            new_files = Path(temp) / "new"
+            new_files.mkdir()
             stdin = None
             match kind:
                 case "export":
@@ -190,10 +215,11 @@ class JobRunner:
                         if value := options.get(name):
                             arguments.append(f"--{name}={value}")
                 case "assistant":
-                    arguments = ["assistant", *target, "-"]
+                    arguments = ["assistant", *target, f"--new-files={new_files}", "-"]
                     stdin = json.dumps(options)
                 case "clip_tool":
-                    arguments = ["clip-tool", *target, json.dumps(options)]
+                    arguments = ["clip-tool", *target, f"--new-files={new_files}"]
+                    arguments.append(json.dumps(options))
                 case "smart_edit":
                     arguments = ["smart-edit", *target, "--options", json.dumps(options)]
                 case _:
@@ -210,10 +236,11 @@ class JobRunner:
             finally:
                 reports.put_nowait(None)
                 await writer
+            if kind in ("assistant", "clip_tool"):
+                await self._add_media(project_id, result["assets"], new_files)
         if kind == "export":
             return None
         if kind in ("assistant", "clip_tool"):
-            await self._add_media(project_id, result["assets"])
             # The client applies the edits itself, which makes them part of its undo history.
             return result
         await self._actors.ask(project_id, Apply(command=result["command"], author=LABELS[kind]))

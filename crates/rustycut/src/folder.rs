@@ -20,6 +20,8 @@ const TEMP_PREFIX: &str = "temp-";
 #[derive(Clone, Debug)]
 pub struct Folder {
     root: PathBuf,
+    /// Where new files go, unless it is the folder itself.
+    new_files: Option<PathBuf>,
 }
 
 impl Folder {
@@ -52,7 +54,10 @@ impl Folder {
             Some(plain) if !plain.starts_with("UNC") => PathBuf::from(plain),
             _ => root,
         };
-        Ok(Folder { root })
+        Ok(Folder {
+            root,
+            new_files: None,
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -77,11 +82,21 @@ impl Folder {
         Ok(file)
     }
 
+    /// Puts the files that tools make into another folder. The server moves them into the project
+    /// once everything went well, so nothing is left behind after a failure.
+    pub fn with_new_files_in(mut self, dir: &Path) -> Folder {
+        self.new_files = Some(dir.to_path_buf());
+        self
+    }
+
     pub fn asset_path(&self, asset: &Asset) -> Result<PathBuf> {
         if !is_safe_relative_path(&asset.path) {
             return other(format!("{} is outside the project folder", asset.path));
         }
-        let path = self.root.join(&asset.path);
+        let mut path = self.root.join(&asset.path);
+        if let Some(dir) = self.new_files.as_ref().filter(|_| !path.is_file()) {
+            path = dir.join(&asset.path);
+        }
         if !path.is_file() {
             return other(format!("{} is missing from the project folder", asset.path));
         }
@@ -190,7 +205,7 @@ impl Folder {
             let name = source
                 .file_name()
                 .ok_or_else(|| Error::Other("the file has no name".into()))?;
-            let target = self.unused_path(Path::new(name));
+            let target = unused_path(&self.root, Path::new(name), &HashSet::new());
             std::fs::copy(source, &target).map_err(io_err(source.display()))?;
         }
         Ok(())
@@ -209,8 +224,11 @@ impl Folder {
     /// Moves a finished file into the folder and returns it as an asset that still has to be added
     /// to the project. If somebody finds the file earlier by scanning the folder, it gets the same
     /// id there.
-    pub fn adopt(&self, file: &Path, name: &str) -> Result<Asset> {
-        let target = self.unused_path(Path::new(name));
+    pub fn adopt(&self, project: &Project, file: &Path, name: &str) -> Result<Asset> {
+        let dir = self.new_files.as_ref().unwrap_or(&self.root);
+        // A file that was deleted from the folder is still part of the project.
+        let known: HashSet<&str> = project.assets.iter().map(|a| a.path.as_str()).collect();
+        let target = unused_path(dir, Path::new(name), &known);
         let path = target
             .file_name()
             .unwrap_or_default()
@@ -228,18 +246,6 @@ impl Folder {
         let mut asset = media::probe(&target, &path)?;
         asset.id = id;
         Ok(asset)
-    }
-
-    fn unused_path(&self, name: &Path) -> PathBuf {
-        let stem = name.file_stem().unwrap_or_default().to_string_lossy();
-        let ext = name.extension().unwrap_or_default().to_string_lossy();
-        (1..)
-            .map(|n| match n {
-                1 => self.root.join(name),
-                n => self.root.join(format!("{stem} ({n}).{ext}")),
-            })
-            .find(|p| !p.exists())
-            .expect("some name is free")
     }
 
     fn cache_key(asset: &Asset) -> String {
@@ -311,6 +317,19 @@ impl Folder {
         std::fs::write(&path, json).map_err(io_err(path.display()))?;
         Ok(analysis)
     }
+}
+
+fn unused_path(dir: &Path, name: &Path, taken: &HashSet<&str>) -> PathBuf {
+    let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = name.extension().unwrap_or_default().to_string_lossy();
+    (1..)
+        .map(|n| match n {
+            1 => name.to_string_lossy().into_owned(),
+            n => format!("{stem} ({n}).{ext}"),
+        })
+        .find(|name| !taken.contains(name.as_str()) && !dir.join(name).exists())
+        .map(|name| dir.join(name))
+        .expect("some name is free")
 }
 
 pub fn parse_project(json: &str) -> Result<Project> {

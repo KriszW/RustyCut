@@ -414,7 +414,8 @@ pub async fn save_recording(app: AppHandle, name: String, data: Vec<u8>) -> Repl
         let temp = ws.folder.temp_dir().map_err(text)?;
         let file = temp.path().join("recording");
         std::fs::write(&file, data).map_err(text)?;
-        let asset = ws.folder.adopt(&file, &folder_name(&name)).map_err(text)?;
+        let name = folder_name(&name);
+        let asset = ws.folder.adopt(ws.project(), &file, &name).map_err(text)?;
         state.add_assets(&ws, std::slice::from_ref(&asset))?;
         Ok(asset)
     })

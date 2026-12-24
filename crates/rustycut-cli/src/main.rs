@@ -35,16 +35,22 @@ struct Target {
     /// resulting edits. The server uses this for projects that are stored in its database.
     #[arg(long)]
     state: Option<PathBuf>,
+    /// With --state: put files that tools make into this folder instead of the project
+    #[arg(long, requires = "state")]
+    new_files: Option<PathBuf>,
 }
 
 impl Target {
     fn open(&self) -> Result<Workspace> {
         match &self.state {
             None => Workspace::open(&self.folder),
-            Some(file) => Ok(Workspace::detached(
-                Folder::at(&self.folder)?,
-                parse_project(&read(file)?)?,
-            )),
+            Some(file) => {
+                let mut folder = Folder::at(&self.folder)?;
+                if let Some(dir) = &self.new_files {
+                    folder = folder.with_new_files_in(dir);
+                }
+                Ok(Workspace::detached(folder, parse_project(&read(file)?)?))
+            }
         }
     }
 }

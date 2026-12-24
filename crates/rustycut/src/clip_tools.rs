@@ -163,6 +163,10 @@ pub fn run(
     let (seq, track, clip) = project
         .find_clip(id)
         .ok_or_else(|| Error::Other(format!("clip not found: {id}")))?;
+    if track.locked {
+        // Otherwise this would only come up after all the work.
+        return other(format!("track \"{}\" is locked", track.name));
+    }
     let media = clip
         .media()
         .ok_or_else(|| Error::Other("this only works with video and sound".into()))?;
@@ -305,8 +309,8 @@ impl Subject<'_> {
             .to_string_lossy();
         let stem: String = stem.chars().take(120).collect();
         let extension = file.extension().unwrap_or_default().to_string_lossy();
-        self.folder
-            .adopt(file, &format!("{stem} ({suffix}).{extension}"))
+        let name = format!("{stem} ({suffix}).{extension}");
+        self.folder.adopt(self.project, file, &name)
     }
 
     /// Makes the clip show a new file, which contains just the part that it needs.
@@ -422,15 +426,32 @@ impl Subject<'_> {
         let source = self.media.source_in_ms + (local as f64 * self.media.speed) as Ms;
         let temp = self.folder.temp_dir()?;
         let file = temp.path().join("frame.png");
-        let mut c = media::ffmpeg();
-        c.args(["-ss", &media::seconds(source)])
-            .args(media::input(&self.source))
-            .args(["-frames:v", "1"]);
-        if media::is_untagged_hd(self.asset) {
-            c.args(["-vf", "scale=in_color_matrix=bt709"]);
+        // The last picture up to this moment. Asking for the first one after it would find nothing
+        // at the end of the file.
+        let until = source as f64 / 1000.0 + 0.4 / self.seq.fps as f64;
+        for before in [0.3, 3.0, 60.0] {
+            let from = (until - before).max(0.0);
+            let matrix = if media::is_untagged_hd(self.asset) {
+                "bt709"
+            } else {
+                "auto"
+            };
+            let mut c = media::ffmpeg();
+            c.args(["-ss", &format!("{from:.4}")])
+                .args(["-t", &format!("{:.4}", until - from)])
+                .args(media::input(&self.source))
+                .arg("-vf")
+                .arg(format!("reverse,scale=in_color_matrix={matrix}"))
+                .args(["-frames:v", "1"])
+                .arg(&file);
+            media::run(&mut c, self.cancel)?;
+            if file.is_file() {
+                break;
+            }
         }
-        c.arg(&file);
-        media::run(&mut c, self.cancel)?;
+        if !file.is_file() {
+            return other("there is no picture at this moment");
+        }
         let asset = self.adopt(&file, "frame")?;
 
         let mut still = Clip::new(
@@ -520,33 +541,59 @@ impl Subject<'_> {
         if gaps.is_empty() {
             return other("no silences were found in this clip");
         }
-        let mut commands = Vec::new();
-        // From the end to the start, so that earlier positions stay valid.
-        for (start, end) in gaps.into_iter().rev() {
-            let clip_id = self.clip.id.clone();
-            if end < self.clip.end_ms() {
+        // Clips are moved once at the end. Closing every gap on its own would make undoing it grow
+        // with the square of the number of cuts.
+        let clip_id = self.clip.id.clone();
+        let (mut start, mut end) = (self.clip.start_ms, self.clip.end_ms());
+        let total: Ms = gaps.iter().map(|(from, to)| to - from).sum();
+        if gaps[0].0 == start {
+            start = gaps.remove(0).1;
+        }
+        if gaps.last().is_some_and(|g| g.1 == end) {
+            end = gaps.pop().map_or(end, |g| g.0);
+        }
+        let mut commands = vec![Command::TrimClip {
+            clip_id: clip_id.clone(),
+            start_ms: start,
+            duration_ms: end - start,
+        }];
+        // Parts that stay, with their old start.
+        let mut kept = vec![(clip_id.clone(), start)];
+        // From the end to the start, so that the first part is always the original clip.
+        for (from, to) in gaps.iter().rev() {
+            let (silent, sound) = (new_id("clip"), new_id("clip"));
+            for (at_ms, id) in [(*to, &sound), (*from, &silent)] {
                 commands.push(Command::SplitClip {
                     clip_id: clip_id.clone(),
-                    at_ms: end,
-                    new_clip_id: new_id("clip"),
+                    at_ms,
+                    new_clip_id: id.clone(),
                 });
             }
-            let silent = if start > self.clip.start_ms {
-                let new_clip_id = new_id("clip");
-                commands.push(Command::SplitClip {
-                    clip_id,
-                    at_ms: start,
-                    new_clip_id: new_clip_id.clone(),
-                });
-                new_clip_id
-            } else {
-                clip_id
-            };
             commands.push(Command::RemoveClip {
                 clip_id: silent,
-                ripple: true,
+                ripple: false,
+            });
+            kept.insert(1, (sound, *to));
+        }
+        let mut removed = start - self.clip.start_ms;
+        for (i, (clip_id, start)) in kept.into_iter().enumerate() {
+            if i > 0 {
+                removed += gaps[i - 1].1 - gaps[i - 1].0;
+            }
+            commands.push(Command::MoveClip {
+                clip_id,
+                start_ms: start - removed,
+                track_id: None,
             });
         }
+        let later = self.track.clips.iter();
+        commands.extend(later.filter(|c| c.start_ms >= self.clip.end_ms()).map(|c| {
+            Command::MoveClip {
+                clip_id: c.id.clone(),
+                start_ms: c.start_ms - total,
+                track_id: None,
+            }
+        }));
         Ok(Command::batch("Remove silences", commands).into())
     }
 

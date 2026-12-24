@@ -1,7 +1,6 @@
 """Uploading media in resumable pieces, and serving it."""
 
 import asyncio
-import contextlib
 import re
 import unicodedata
 from collections import defaultdict
@@ -15,6 +14,7 @@ from sqlalchemy import select
 from .actors import Apply, Snapshot
 from .deps import Access, App, AppState, Db, Editor
 from .engine import EngineError, run_cli
+from .jobs import reserve_name
 from .models import MediaFile, Upload, new_id
 from .schemas import UploadIn, UploadOut
 from .security import media_query_valid
@@ -142,20 +142,6 @@ async def upload_piece(
     return UploadOut(id=upload_id, received=received, size=received, asset=asset)
 
 
-def _reserve(folder: Path, file_name: str, taken: set[str]) -> str:
-    """Finds a free name. Creating the file makes sure that nobody else gets the same one."""
-    stem, extension = Path(file_name).stem, Path(file_name).suffix
-    number = 1
-    while True:
-        name = file_name if number == 1 else f"{stem} ({number}){extension}"
-        number += 1
-        if name in taken:
-            continue
-        with contextlib.suppress(FileExistsError):
-            (folder / name).touch(exist_ok=False)
-            return name
-
-
 async def _finish(app: App, db: Db, access: Access, upload: Upload) -> dict:
     """Checks the file and makes it part of the project."""
     project_id = access.project.id
@@ -168,7 +154,7 @@ async def _finish(app: App, db: Db, access: Access, upload: Upload) -> dict:
         (folder / path).parent.mkdir(parents=True, exist_ok=True)
     else:
         document = await app.actors.ask(project_id, Snapshot())
-        path = _reserve(folder, upload.file_name, {a["path"] for a in document["assets"]})
+        path = reserve_name(folder, upload.file_name, {a["path"] for a in document["assets"]})
     target = folder / path
     partial = _partial(app, upload)
     await db.delete(upload)

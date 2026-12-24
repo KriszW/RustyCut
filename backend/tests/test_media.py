@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from rustycut_server import jobs
+from rustycut_server.engine import EngineError
 
 from .conftest import Person, wait_for
 from .test_live import first_track
@@ -86,6 +87,32 @@ def test_clip_tools_add_files_that_can_be_played_at_once(anna: Person, video: Pa
 
     job = anna.finish_job(project, "clip_tool", tool="split_scenes", clip_id="nope")
     assert (job["status"], job["error"]) == ("failed", "clip not found: nope")
+
+
+def test_failed_clip_tools_leave_no_files_behind(
+    anna: Person, video: Path, monkeypatch: pytest.MonkeyPatch
+):
+    project = anna.create_project("horizontal")
+    with anna.live(project) as a:
+        asset = anna.upload(project, video)
+        clip = {"id": "c", "start_ms": 0, "duration_ms": 1000}
+        clip["content"] = {"type": "media", "asset_id": asset["id"]}
+        a.apply({"op": "add_clip", "track_id": first_track(a.project), "clip": clip})
+        a.receive("applied")
+    state = anna.client.app.state.rustycut
+    ask = state.actors.ask
+
+    def refuse(project_id: str, message: object):
+        if getattr(message, "author", "") == "Clip tool":
+            raise EngineError("no")
+        return ask(project_id, message)
+
+    monkeypatch.setattr(state.actors, "ask", refuse)
+    job = anna.finish_job(project, "clip_tool", tool="reverse", clip_id="c")
+    assert (job["status"], job["error"]) == ("failed", "no")
+    folder = state.settings.projects_dir / project
+    assert [f.name for f in folder.iterdir() if f.is_file()] == ["clip.mp4"]
+    assert len(anna.request("GET", f"/projects/{project}")["media"]) == 1
 
 
 def test_sound_can_be_exported_alone(anna: Person, video: Path):
