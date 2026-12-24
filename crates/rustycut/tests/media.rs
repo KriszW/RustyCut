@@ -231,6 +231,84 @@ fn preview_and_export_agree_on_positions() {
     }
 }
 
+/// Only the part of a picture that can be seen is enlarged. A mask that hides nothing turns that
+/// off, and the video has to look the same.
+#[test]
+fn what_is_outside_the_canvas_can_be_left_out() {
+    let (_dir, folder, mut p) = project();
+    (p.sequences[0].width, p.sequences[0].height) = (180, 320);
+    let source = "testsrc2=s=640x360:r=30:d=2,gblur=sigma=1";
+    let args = ["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p"];
+    ffmpeg(&args, &folder.root().join("wide.mp4"));
+    folder.rescan(&mut p).unwrap();
+    let asset = p.assets[0].id.clone();
+    let key = |property, at_ms, value| Keyframe {
+        property,
+        at_ms,
+        value,
+        easing: Easing::Linear,
+    };
+    let moving = |kind| {
+        Some(Transition {
+            kind,
+            duration_ms: 300,
+        })
+    };
+    let changes: [fn(&mut Clip); 5] = [
+        |c| (c.transform.x, c.transform.flip_h) = (0.3, true),
+        |c| (c.transform.rotation, c.transform.scale) = (20.0, 1.3),
+        |c| (c.effects.blur, c.transform.scale) = (12.0, 1.1),
+        |c| (c.effects.vignette, c.transform.y) = (0.6, 0.1),
+        |_| {},
+    ];
+    let mut masked = p.clone();
+    for (i, change) in changes.into_iter().enumerate() {
+        let mut clip = media_clip(&asset, i as Ms * 700, 700, 500, 1.0);
+        if let ClipContent::Media(m) = &mut clip.content {
+            m.fit = Fit::Cover;
+        }
+        change(&mut clip);
+        if i == 3 {
+            clip.keyframes = vec![
+                key(KeyframeProperty::Scale, 0, 1.5),
+                key(KeyframeProperty::Scale, 700, 1.0),
+                key(KeyframeProperty::X, 0, 0.0),
+                key(KeyframeProperty::X, 700, 0.5),
+            ];
+        } else if i == 4 {
+            clip.transition = moving(TransitionKind::SlideLeft);
+            clip.exit = moving(TransitionKind::SlideUp);
+        }
+        add(&mut p, 0, clip.clone());
+        clip.mask = Some(Mask {
+            width: 3.0,
+            height: 3.0,
+            ..Default::default()
+        });
+        add(&mut masked, 0, clip);
+    }
+    let pixels = |p: &Project| {
+        let file = export(&folder, p);
+        let mut c = media::ffmpeg();
+        c.arg("-i").arg(file);
+        c.args(["-vf", "scale=60:-1:flags=area,format=rgb24"]);
+        c.args(["-f", "rawvideo", "pipe:1"]);
+        media::output(&mut c).unwrap()
+    };
+    let (some, all) = (pixels(&p), pixels(&masked));
+    assert_eq!(some.len(), all.len());
+    let size = some.len() / 105;
+    for (n, (a, b)) in some.chunks(size).zip(all.chunks(size)).enumerate() {
+        let differences = || a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64);
+        let worst = differences().fold(0.0, f64::max);
+        let mean = differences().sum::<f64>() / size as f64;
+        // Rotating and zooming round to whole pixels, which depends on the size. The first clip
+        // does neither, so it must not move at all.
+        let limit = if n < 21 { 1.0 } else { 3.0 };
+        assert!(worst < 100.0 && mean < limit, "frame {n}: {worst}, {mean}");
+    }
+}
+
 /// Compares the exported picture with `layers_at` at many points, for every way to enter and leave.
 #[test]
 fn preview_and_export_agree_on_transitions() {

@@ -3,7 +3,9 @@
 //! Any time range can be rendered on its own. Long edits are rendered in pieces so that only a
 //! few source files are open at once, and the pieces are joined without re-encoding.
 
-use crate::evaluate::{effective_exit, effective_transition, movement, natural_size, tail_ms};
+use crate::evaluate::{
+    self, effective_exit, effective_transition, movement, natural_size, tail_ms,
+};
 use crate::folder::Folder;
 use crate::look::{self, KeyPlan};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
@@ -18,6 +20,8 @@ use std::sync::OnceLock;
 /// More clips than this in one piece means too many open decoders.
 const MAX_CLIPS_PER_PIECE: usize = 16;
 const AUDIO_RATE: u32 = 48_000;
+/// Every open video keeps some pictures per thread in memory, and 16 can be open.
+const DECODER_THREADS: &str = "4";
 /// Turns transparency into a grey picture.
 const ALPHA: &str = "format=rgba,alphaextract,format=gray";
 
@@ -366,6 +370,8 @@ impl Builder<'_> {
                     let source = m.source_in_ms as f64 / 1000.0 + from * m.speed;
                     let length = (clip_end - from + 1.0 / fps) * m.speed;
                     l.graph.inputs.push(vec![
+                        "-threads".into(),
+                        DECODER_THREADS.into(),
                         "-ss".into(),
                         num(source),
                         "-t".into(),
@@ -412,17 +418,30 @@ impl Builder<'_> {
         l.push(format!("trim=end_frame={count}"));
         // From here on `t` is the time since the clip started.
         l.push(format!("setpts=N+{}", shown.from - first));
-        if untagged_hd {
-            // Newer versions of FFmpeg ignore `setparams` for conversions that they add themselves.
-            l.push("scale=in_color_matrix=bt709");
-        }
-        l.push("format=rgba");
 
         let (cw, ch) = (
             1.0 - t.crop_left - t.crop_right,
             1.0 - t.crop_top - t.crop_bottom,
         );
-        if cw < 1.0 || ch < 1.0 {
+        let size = |v: f64| (v * k).round().clamp(1.0, 16_000.0);
+        let (width, height) = (size(nw * cw), size(nh * ch));
+        let cropped = cw < 1.0 || ch < 1.0;
+        // Newer versions of FFmpeg ignore `setparams` for conversions that they add themselves.
+        let matrix = if untagged_hd {
+            ":in_color_matrix=bt709"
+        } else {
+            ""
+        };
+        // Exact borders and clean edges need the colours of every single pixel before scaling.
+        let colors_first = cropped || clip.key.is_some();
+        let mut scale = format!("scale={width}:{height}:flags=bicubic");
+        if colors_first {
+            if untagged_hd {
+                l.push(format!("scale={}", &matrix[1..]));
+            }
+            l.push("format=rgba");
+        }
+        if cropped {
             l.push(format!(
                 "crop=w='max(1,iw*{})':h='max(1,ih*{})':x='iw*{}':y='ih*{}'",
                 num(cw),
@@ -431,9 +450,39 @@ impl Builder<'_> {
                 num(t.crop_top)
             ));
         }
-        let size = |v: f64| (v * k).round().clamp(1.0, 16_000.0);
-        let (width, height) = (size(nw * cw), size(nh * ch));
-        l.push(format!("scale={width}:{height}:flags=bicubic,setsar=1"));
+        let mut visible = (width, height);
+        let asset = clip.media().and_then(|m| self.project.asset(&m.asset_id));
+        if let Some(asset) = asset.filter(|_| !cropped) {
+            let part = self.visible_part(clip, shown, first, (nw, nh));
+            let column = trim(asset.width, width, part.0);
+            let row = trim(asset.height, height, part.1);
+            if column.is_some() || row.is_some() {
+                // If the file is not what it was, for example because it was replaced, all of it is
+                // used.
+                let same = format!("eq(iw,{})*eq(ih,{})", asset.width, asset.height);
+                let part = |cut: Option<(u32, f64)>, name: &str, full: f64| match cut {
+                    None => (name.to_string(), num(full)),
+                    Some((kept, size)) => (
+                        format!("if({same},{kept},{name})"),
+                        format!("if(eq({name},{kept}),{size},{full})"),
+                    ),
+                };
+                let (columns, new_width) = part(column, "iw", width);
+                let (rows, new_height) = part(row, "ih", height);
+                l.push(format!("crop=w='{columns}':h='{rows}'"));
+                scale = format!("scale=w='{new_width}':h='{new_height}':flags=bicubic");
+                visible = (column.map_or(width, |c| c.1), row.map_or(height, |r| r.1));
+            }
+        }
+        if !colors_first {
+            scale += matrix;
+        }
+        l.push(scale);
+        // Keying is more exact in whatever format the scaled picture has.
+        if !colors_first {
+            l.push("format=rgba");
+        }
+        l.push("setsar=1");
         if let Some(plan) = clip.key.as_ref().and_then(KeyPlan::new) {
             if can_be_transparent {
                 let [picture, copy] = l.split();
@@ -471,8 +520,10 @@ impl Builder<'_> {
             let picture = l.end();
             let markup = svg::vignette(clip.effects.vignette, nw * cw, nh * ch);
             let input = still(&mut l, "vignette", markup)?;
-            let dark = l.step(&[&input], &hold);
-            l.step(&[&picture, &dark], "overlay=format=rgb,format=rgba");
+            let (w, h) = visible;
+            let dark = l.step(&[&input], &format!("{hold},crop={w}:{h}"));
+            let centered = "overlay=x=(W-w)/2:y=(H-h)/2:format=rgb,format=rgba";
+            l.step(&[&picture, &dark], centered);
         }
         if let Some(mask) = &clip.mask {
             let picture = l.end();
@@ -681,6 +732,46 @@ impl Builder<'_> {
         let mixed = l.step(&[&mixed, &alpha], "alphamerge");
         let _ = writeln!(g.filter, "{under}{mixed}overlay=format=rgb{next};");
         Ok(())
+    }
+
+    /// How much of a picture is ever on the canvas, as a share of its width and height around its
+    /// centre. A wide video that fills a vertical canvas is three times as wide as the canvas, and
+    /// enlarging all of it would take most of the time of an export.
+    fn visible_part(
+        &self,
+        clip: &Clip,
+        shown: Frames,
+        first: i64,
+        (width, height): (f64, f64),
+    ) -> (f64, f64) {
+        let covers = [
+            effective_transition(clip).map(|(kind, _)| movement(kind, false)),
+            effective_exit(clip).map(|(kind, _)| movement(kind, true)),
+        ]
+        .iter()
+        .flatten()
+        .any(|m| m.cover.is_some() || m.circle);
+        // These depend on where the edges of the picture are.
+        if covers || clip.mask.is_some() {
+            return (1.0, 1.0);
+        }
+        let (w, h) = (self.seq.width as f64, self.seq.height as f64);
+        let mut half = (0.0f64, 0.0f64);
+        for n in shown.from..shown.to {
+            let local = (n - first) as f64 * 1000.0 / self.seq.fps as f64;
+            let l = evaluate::layer("", clip, local.round() as Ms);
+            let (sin, cos) = l.rotation.to_radians().sin_cos();
+            // The canvas as seen from the centre of the picture.
+            let (x, y) = (-l.x * w, -l.y * h);
+            let (x, y) = (x * cos + y * sin, y * cos - x * sin);
+            let (sin, cos) = (sin.abs(), cos.abs());
+            half.0 = half.0.max((x.abs() + (w * cos + h * sin) / 2.0) / l.scale);
+            half.1 = half.1.max((y.abs() + (w * sin + h * cos) / 2.0) / l.scale);
+        }
+        // Blurring also uses what is around a pixel.
+        let around = 8.0 + 4.0 * clip.effects.blur;
+        let share = |half: f64, size: f64| (2.0 * (half + around) / size).min(1.0);
+        (share(half.0, width), share(half.1, height))
     }
 
     /// Draws a picture for every change of a text and lists them with their durations.
@@ -903,6 +994,26 @@ impl Builder<'_> {
         pieces.push(Frames { from, to: total });
         pieces
     }
+}
+
+/// Cuts off the same amount at both ends of `source` pixels that would become `size` pixels, if
+/// less than `part` of them is needed. Returns how many are kept and what size they get.
+fn trim(source: u32, size: f64, part: f64) -> Option<(u32, f64)> {
+    if part > 0.9 {
+        return None;
+    }
+    let least = (source as f64 * part).ceil() as u32;
+    // Colours are often stored for pairs of pixels, so each end loses an even number.
+    let most = source.saturating_sub(least) / 4;
+    (most.saturating_sub(31).max(1)..=most)
+        .map(|n| {
+            let cut = 4.0 * n as f64 * size / source as f64;
+            // The centre only stays exactly where it is if an even number is missing.
+            let rounded = (cut / 2.0).round() * 2.0;
+            ((cut - rounded).abs(), source - 4 * n, size - rounded)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, kept, size)| (kept, size))
 }
 
 /// The name of a blend mode in FFmpeg, which takes the lower picture first.

@@ -229,18 +229,19 @@ pub fn layers_at(seq: &Sequence, at_ms: Ms) -> Vec<Layer> {
         for (i, clip) in track.clips.iter().enumerate() {
             let end = clip.end_ms() + tail_ms(track, i);
             if at_ms >= clip.start_ms && at_ms < end {
-                layers.push(layer(track, clip, at_ms - clip.start_ms));
+                layers.push(layer(&track.id, clip, at_ms - clip.start_ms));
             }
         }
     }
     layers
 }
 
-fn layer(track: &Track, clip: &Clip, local: Ms) -> Layer {
+/// The placement of a clip `local` milliseconds after its start.
+pub(crate) fn layer(track_id: &str, clip: &Clip, local: Ms) -> Layer {
     let t = local as f64;
     let mut out = Layer {
         clip_id: clip.id.clone(),
-        track_id: track.id.clone(),
+        track_id: track_id.into(),
         x: animated(clip, KeyframeProperty::X, t),
         y: animated(clip, KeyframeProperty::Y, t),
         scale: animated(clip, KeyframeProperty::Scale, t),
