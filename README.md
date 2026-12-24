@@ -57,6 +57,8 @@ Settings are optional. Copy `.env.example` to `.env` to change the port or to se
   suitable inside your own network, because it does not protect passwords. iPhones refuse it.
 - **Backup:** stop the containers and save the volumes `data` (media) and `db` (projects, accounts).
 - **Update:** `git pull && docker compose up -d --build`. The database is updated automatically.
+  Update the apps at the same time, because older ones may not understand a newer server.
+- **Size:** 4 cores and 4 GB of memory are enough for a team, including exports.
 - **Captions** need a speech model of 148 MB. The administrator can download it in the editor under
   *Auto*. It runs on your server.
 
@@ -185,12 +187,57 @@ cd backend && pip install -e . --group dev && pytest
 
 `e2e/test_editor.py` drives a running server in a real browser; see the top of that file.
 
+### Performance
+
+Measured on a Ryzen 7 5700X3D (8 cores) with an RTX 4070 Ti. Each script explains at its top how to
+run it.
+
+**Working together** (`loadtest/collaboration.py`). Everybody moves the pointer all the time and
+edits every two seconds. The test also checks that everybody gets the same edits in the same order
+and that the server stores the right project.
+
+| | An edit reaches the others after (median / 95 %) | Server load |
+|---|---|---|
+| 10 people in one project | 4 / 75 ms | 0.1 cores |
+| 50 people in one project | 5 / 76 ms | 0.2 cores |
+| 100 people in one project | 16 / 97 ms | 0.5 cores |
+| 100 projects with 3 people each | 33 / 86 ms | 1 core |
+| 200 projects with 3 people each | 2.7 / 5.6 s | overloaded |
+
+An edit is on the disk before anybody sees it. The 75 ms come from the virtual disk of Docker
+Desktop, which now and then takes that long. An export on the same 4 cores makes edits 3 ms slower.
+Every open project needs about 8 MB of memory.
+
+**Interface** (`loadtest/interface.py`), from the input until the result is on the screen:
+
+| Clips in the project | Open | Split or undo | Drag a clip |
+|---|---|---|---|
+| 100 | 0.3 s | 13 ms | 6 ms |
+| 1,000 | 0.3 s | 12 ms | 6 ms |
+| 5,000 | 0.6 s | 15 ms | 6 ms |
+
+**Export** (`loadtest/export.py`) of 16:9 footage as a vertical video. 2x means that one minute of
+video takes half a minute.
+
+| 1080 ? 1920, 30 frames per second | Processor | NVIDIA card |
+|---|---|---|
+| Only cuts | 3.3x | 4.3x |
+| Titles, zooms and fades | 1.5x | 1.5x |
+| The same with a look | 1.1x | 1.1x |
+| Only cuts, in 4K | 1.1x | 1.7x |
+
+On only 4 cores, the first two reach 1.3x and 0.65x. An export then needs 1.6 GB of memory.
+
+`cargo bench -p rustycut` measures the editing library alone. A single edit takes less than 0.1 ms,
+even with 10,000 clips.
+
 ## Known limits
 
 - The virality score is a rule of thumb: it compares moments of one video by loudness, pace, first
   words and natural breaks. It cannot predict views.
 - HDR footage is not converted, so its colours look flat.
-- The server runs as a single process. That is enough for a team, not for a public service.
+- The server runs as a single process, which is enough for about 300 people at the same time. It is
+  not made for a public service.
 - Sharpness looks a little stronger in the preview than in the export, because the preview is smaller.
 - Recording a voice needs HTTPS or `localhost`, because browsers block the microphone elsewhere.
 - In the preview, sound is not louder than 100 %. The export applies volumes up to 200 %.
