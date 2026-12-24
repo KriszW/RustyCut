@@ -112,10 +112,10 @@ fn load_fonts() {
     for font in Font::ALL {
         let descriptors = web_sys::FontFaceDescriptors::new();
         descriptors.set_weight(&font.weight().to_string());
-        let mut data = font.data().to_vec();
+        let data = font.data().to_vec();
         let face = web_sys::FontFace::new_with_u8_array_and_descriptors(
             font.family(),
-            &mut data,
+            &data,
             &descriptors,
         );
         if let Ok(face) = face {

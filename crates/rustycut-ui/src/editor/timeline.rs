@@ -235,6 +235,13 @@ fn Toolbar() -> impl IntoView {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Switch {
+    Mute,
+    Hide,
+    Lock,
+}
+
 #[component]
 fn TrackRow(id: String, zoom: RwSignal<f64>) -> impl IntoView {
     let session = expect_context::<Session>();
@@ -245,14 +252,14 @@ fn TrackRow(id: String, zoom: RwSignal<f64>) -> impl IntoView {
             .with(|s| id.with_value(|id| s.track(id).cloned()))
             .unwrap_or_else(|| Track::new("", TrackKind::Visual))
     });
-    let update = move |change: fn(&Track) -> (Option<bool>, Option<bool>, Option<bool>)| {
-        let (muted, hidden, locked) = track.with_untracked(change);
+    let toggle = move |switch: Switch| {
+        let (muted, hidden, locked) = track.with_untracked(|t| (t.muted, t.hidden, t.locked));
         session.apply(Command::UpdateTrack {
             track_id: id.get_value(),
             name: None,
-            muted,
-            hidden,
-            locked,
+            muted: (switch == Switch::Mute).then_some(!muted),
+            hidden: (switch == Switch::Hide).then_some(!hidden),
+            locked: (switch == Switch::Lock).then_some(!locked),
         });
     };
     let is_audio = Memo::new(move |_| track.with(|t| t.kind == TrackKind::Audio));
@@ -288,20 +295,20 @@ fn TrackRow(id: String, zoom: RwSignal<f64>) -> impl IntoView {
                         icon=icon(|t| t.hidden, Icon::Hidden, Icon::Visible)
                         label=label("Hide")
                         pressed=flag(|t| t.hidden)
-                        on_press=move |()| update(|t| (None, Some(!t.hidden), None))
+                        on_press=move |()| toggle(Switch::Hide)
                     />
                 </Show>
                 <IconButton
                     icon=icon(|t| t.muted, Icon::Muted, Icon::Sound)
                     label=label("Mute")
                     pressed=flag(|t| t.muted)
-                    on_press=move |()| update(|t| (Some(!t.muted), None, None))
+                    on_press=move |()| toggle(Switch::Mute)
                 />
                 <IconButton
                     icon=icon(|t| t.locked, Icon::Lock, Icon::Unlocked)
                     label=label("Lock")
                     pressed=flag(|t| t.locked)
-                    on_press=move |()| update(|t| (None, None, Some(!t.locked)))
+                    on_press=move |()| toggle(Switch::Lock)
                 />
             </div>
             <div

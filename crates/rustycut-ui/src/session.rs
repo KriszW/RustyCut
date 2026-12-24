@@ -46,7 +46,7 @@ pub struct MediaLinks {
 }
 
 enum Send {
-    Edit(Outgoing),
+    Edit(Box<Outgoing>),
     Presence(Presence),
 }
 
@@ -207,7 +207,7 @@ impl Session {
             .unwrap_or(Ok(None));
         match result {
             Ok(Some(out)) => {
-                self.send(Send::Edit(out));
+                self.send(Send::Edit(Box::new(out)));
                 true
             }
             Ok(None) => false,

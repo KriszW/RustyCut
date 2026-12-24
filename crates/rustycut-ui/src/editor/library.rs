@@ -216,10 +216,13 @@ fn AssetItem(asset: Asset) -> impl IntoView {
     }
 }
 
+/// Makes a text and its vertical position for a canvas whose shorter side has the given length.
+type TextStyle = fn(f64) -> (TextProps, f64);
+
 #[component]
 pub fn TextAndShapes() -> impl IntoView {
     let session = expect_context::<Session>();
-    let add_text = move |style: fn(f64) -> (TextProps, f64)| {
+    let add_text = move |style: TextStyle| {
         // Sizes follow the shorter side, so they suit both formats.
         let short = session
             .sequence
@@ -229,7 +232,7 @@ pub fn TextAndShapes() -> impl IntoView {
         clip.transform.y = y;
         session.add_clip(clip, false, true);
     };
-    let texts: [(&str, &str, fn(f64) -> (TextProps, f64)); 5] = [
+    let texts: [(&str, &str, TextStyle); 5] = [
         ("Title", "font-family: Poppins", |s| {
             let text = TextProps {
                 text: "Title".into(),
