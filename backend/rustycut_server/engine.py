@@ -14,6 +14,15 @@ _LINE_LIMIT = 256 * 1024 * 1024
 """Projects are sent as a single line of JSON."""
 
 
+class RawJson(str):
+    """Text that is JSON already. Large projects are passed on without converting them, because
+    that would hold up everybody on the server."""
+
+
+def to_json(value: Any) -> str:
+    return value if isinstance(value, RawJson) else json.dumps(value)
+
+
 class EngineError(Exception):
     """The engine refused a request. The message is meant for users."""
 
@@ -41,9 +50,13 @@ class Engine:
         )
 
     async def request(self, method: str, **arguments: Any) -> Any:
+        return json.loads(await self.request_text(method, **arguments))
+
+    async def request_text(self, method: str, **arguments: Any) -> RawJson:
         """Only one request may be in progress at a time. Actors guarantee that."""
         assert self._process.stdin and self._process.stdout  # noqa: S101
-        line = json.dumps({"method": method, **arguments}) + "\n"
+        fields = {"method": method, **arguments}.items()
+        line = "{" + ",".join(f'"{name}":{to_json(value)}' for name, value in fields) + "}\n"
         try:
             self._process.stdin.write(line.encode())
             await self._process.stdin.drain()
@@ -52,10 +65,10 @@ class Engine:
             raise EngineCrashed from e
         if not answer:
             raise EngineCrashed
-        message = json.loads(answer)
-        if "error" in message:
-            raise EngineError(message["error"])
-        return message["ok"]
+        prefix = b'{"ok":'
+        if not answer.startswith(prefix):
+            raise EngineError(json.loads(answer)["error"])
+        return RawJson(answer.rstrip()[len(prefix) : -1].decode())
 
     async def close(self) -> None:
         if self._process.stdin:

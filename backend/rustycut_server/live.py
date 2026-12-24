@@ -6,7 +6,7 @@ import contextlib
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
-from .actors import Apply, Connection, Join, Leave, Move, ProjectGone, Resync
+from .actors import Apply, Connection, Join, Leave, ProjectGone, Resync
 from .deps import AppState, find_access, user_for_token
 from .schemas import (
     ApplyMessage,
@@ -30,7 +30,7 @@ async def live(socket: WebSocket, project_id: str, app: AppState) -> None:
     if connection is None:
         await socket.close(NOT_ALLOWED)
         return
-    app.actors.ask(project_id, Join(connection))
+    app.actors.tell(project_id, Join(connection))
     receiver = asyncio.create_task(_receive(socket, project_id, connection, app))
     sender = asyncio.create_task(_send(socket, connection))
     try:
@@ -38,7 +38,7 @@ async def live(socket: WebSocket, project_id: str, app: AppState) -> None:
     finally:
         # First, because everything that is awaited here may itself be cancelled.
         if app.actors.is_running(project_id):
-            app.actors.ask(project_id, Leave(connection.member_id))
+            app.actors.tell(project_id, Leave(connection.member_id))
         for task in (receiver, sender):
             task.cancel()
         await asyncio.wait([receiver, sender])
@@ -72,7 +72,7 @@ async def _receive(
             message = client_message.validate_json(await socket.receive_text())
             match message:
                 case ApplyMessage():
-                    app.actors.ask(
+                    app.actors.tell(
                         project_id,
                         Apply(
                             command=message.command,
@@ -82,12 +82,12 @@ async def _receive(
                         ),
                     )
                 case PresenceMessage():
-                    app.actors.ask(project_id, Move(member_id, message.presence))
+                    app.actors.move(project_id, member_id, message.presence)
                 case ResyncMessage():
-                    app.actors.ask(project_id, Resync(member_id))
+                    app.actors.tell(project_id, Resync(member_id))
 
 
 async def _send(socket: WebSocket, connection: Connection) -> None:
     with contextlib.suppress(WebSocketDisconnect, RuntimeError):
         while (message := await connection.outbox.get()) is not None:
-            await socket.send_json(message)
+            await socket.send_text(message)

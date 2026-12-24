@@ -491,14 +491,14 @@ impl Session {
                 ServerMessage::Left { member_id } => {
                     self.members.update(|m| m.retain(|x| x.id != member_id));
                 }
-                ServerMessage::Presence {
-                    member_id,
-                    presence,
-                } => self.members.update(|m| {
-                    if let Some(member) = m.iter_mut().find(|x| x.id == member_id) {
-                        member.presence = presence;
+                ServerMessage::Positions { members } => self.members.update(|all| {
+                    for member in all {
+                        if let Some(presence) = members.get(&member.id) {
+                            member.presence = presence.clone();
+                        }
                     }
                 }),
+                ServerMessage::Unknown => {}
             }
             for answer in &answers {
                 if write.send(text(answer)).await.is_err() {

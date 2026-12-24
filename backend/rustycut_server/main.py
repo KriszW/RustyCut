@@ -25,6 +25,7 @@ from . import __version__, accounts, live, media, projects
 from .actors import ActorSystem
 from .config import Settings
 from .deps import App
+from .engine import to_json
 from .jobs import JobRunner
 from .models import Invite, Session, Upload, now
 from .security import RateLimiter
@@ -55,7 +56,9 @@ def _content_policy(web_dir: Path | None) -> str:
 
 
 def _create_engine(settings: Settings) -> AsyncEngine:
-    engine = create_async_engine(settings.database_url)
+    # Every open project stores its edits on its own. With fewer connections than that, most of
+    # them would be opened and closed again for a single edit.
+    engine = create_async_engine(settings.database_url, json_serializer=to_json, pool_size=20)
     if engine.dialect.name == "sqlite":
 
         @event.listens_for(engine.sync_engine, "connect")

@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
@@ -45,8 +47,7 @@ def test_people_see_each_others_edits_and_position(anna: Person):
 
         presence = {"sequence_id": "s", "playhead_ms": 1200, "clip_id": "", "pointer": [0.1, 0.2]}
         b.socket.send_json({"type": "presence", "presence": presence})
-        moved = a.receive("presence")
-        assert (moved["member_id"], moved["presence"]) == (joined["id"], presence)
+        assert a.receive("positions")["members"] == {joined["id"]: presence}
     # Both left. Edits are still there for the next person.
     with ben.live(project) as b:
         assert len(clips(b.project)) == 1
@@ -124,6 +125,71 @@ def test_a_crashed_engine_loses_nothing(anna: Person):
         assert (a.welcome["revision"], len(clips(a.project))) == (1, 1)
         a.apply(text_clip(track, 3000), "after-crash")
         assert a.receive("applied")["revision"] == 2
+
+
+@pytest.fixture
+def slow_engine(monkeypatch: pytest.MonkeyPatch):
+    """Edits that are sent right after each other are then waiting together."""
+    request = actors.Engine.request_text
+
+    async def slow(*arguments, **more):
+        await asyncio.sleep(0.2)
+        return await request(*arguments, **more)
+
+    monkeypatch.setattr(actors.Engine, "request_text", slow)
+
+
+def test_edits_that_wait_together_are_answered_in_order(anna: Person, slow_engine: None):
+    project = anna.create_project()
+    with anna.live(project) as a:
+        track = first_track(a.project)
+        starts = {"one": 0, "two": 2000, "overlaps": 2500, "three": 5000}
+        for request in ("one", "two", "two", "overlaps", "three"):
+            a.apply(text_clip(track, starts[request]), request)
+        answers = [a.socket.receive_json() for _ in range(5)]
+        assert [(m["type"], m["request_id"], m.get("revision")) for m in answers] == [
+            ("applied", "one", 1),
+            ("applied", "two", 2),
+            ("duplicate", "two", None),
+            ("rejected", "overlaps", None),
+            ("applied", "three", 3),
+        ]
+
+
+def test_nobody_hears_about_edits_that_were_not_stored(anna: Person, slow_engine: None):
+    project = anna.create_project()
+    system = anna.client.app.state.rustycut.actors
+    with anna.live(project) as a:
+        track = first_track(a.project)
+        for i in range(4):
+            a.apply(text_clip(track, i * 2000), f"edit-{i}")
+        assert a.receive("applied")["request_id"] == "edit-0"
+        # The other three are waiting together, and at most one of them is already applied.
+        system._actors[project][0]._engine._process.kill()
+        with pytest.raises(WebSocketDisconnect):
+            a.receive("applied")
+    with anna.live(project) as a:
+        assert (a.welcome["revision"], len(clips(a.project))) == (1, 1)
+        for i in range(4):
+            a.apply(text_clip(track, i * 2000), f"edit-{i}")
+        assert a.receive("duplicate")["request_id"] == "edit-0"
+        assert [a.receive("applied")["revision"] for _ in range(3)] == [2, 3, 4]
+
+
+def test_the_project_is_saved_while_people_keep_moving(
+    anna: Person, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(actors, "SAVE_AFTER_SECONDS", 0.3)
+    project = anna.create_project()
+    with anna.live(project) as a:
+        a.apply({"op": "rename_project", "name": "Renamed"})
+        a.receive("applied")
+
+        def move_and_look() -> str:
+            a.socket.send_json({"type": "presence", "presence": {"playhead_ms": 1}})
+            return anna.request("GET", "/projects")[0]["name"]
+
+        wait_for(move_and_look, lambda name: name == "Renamed", 10)
 
 
 def test_idle_actors_save_and_stop(anna: Person, monkeypatch: pytest.MonkeyPatch):

@@ -23,14 +23,15 @@ enum Request {
         command: Box<Command>,
     },
     Snapshot,
+    Name,
 }
 
 pub fn serve(input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
     let mut project: Option<Project> = None;
     for line in input.lines() {
         let answer = match handle(&mut project, &line?) {
-            Ok(v) => json!({ "ok": v }),
-            Err(e) => json!({ "error": e }),
+            Ok(text) => format!(r#"{{"ok":{text}}}"#),
+            Err(e) => json!({ "error": e }).to_string(),
         };
         writeln!(output, "{answer}")?;
         output.flush()?;
@@ -38,23 +39,25 @@ pub fn serve(input: impl BufRead, mut output: impl Write) -> std::io::Result<()>
     Ok(())
 }
 
-fn handle(project: &mut Option<Project>, line: &str) -> Result<Value, String> {
+/// Returns JSON text. Projects can be large, so they are only converted once.
+fn handle(project: &mut Option<Project>, line: &str) -> Result<String, String> {
+    fn text(value: &impl serde::Serialize) -> Result<String, String> {
+        serde_json::to_string(value).map_err(|e| e.to_string())
+    }
     let request: Request = serde_json::from_str(line).map_err(|e| e.to_string())?;
     match request {
-        Request::New { name, kind } => Ok(json!(project.insert(Project::new(name, kind)))),
+        Request::New { name, kind } => text(project.insert(Project::new(name, kind))),
         Request::Open { project: json } => {
             *project = Some(parse_project(&json.to_string()).map_err(|e| e.to_string())?);
-            Ok(Value::Null)
+            text(&())
         }
         Request::Apply { mut command } => {
             let project = project.as_mut().ok_or("no project is open")?;
             command.assign_ids();
             project.apply(&command).map_err(|e| e.to_string())?;
-            Ok(json!(command))
+            text(&command)
         }
-        Request::Snapshot => {
-            let project = project.as_ref().ok_or("no project is open")?;
-            Ok(json!(project))
-        }
+        Request::Snapshot => text(project.as_ref().ok_or("no project is open")?),
+        Request::Name => text(&project.as_ref().ok_or("no project is open")?.name),
     }
 }

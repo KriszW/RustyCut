@@ -6,7 +6,7 @@
 use crate::command::{Command, EditError};
 use crate::model::{Ms, Project};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// Messages from a client to the project actor on the server.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,10 +60,13 @@ pub enum ServerMessage {
     Left {
         member_id: String,
     },
-    Presence {
-        member_id: String,
-        presence: Presence,
+    /// New positions of everybody who moved since the last message of this kind.
+    Positions {
+        members: HashMap<String, Presence>,
     },
+    /// From a newer server. Clients ignore it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One connection. The same person has one member per open window.
