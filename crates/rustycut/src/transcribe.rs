@@ -86,15 +86,11 @@ fn engine() -> Option<Engine> {
     })
 }
 
-pub fn transcribe(source: &Path, model: &Path, work_dir: &Path) -> Result<Vec<Segment>> {
+pub fn transcribe(source: &Path, model: &Path, temp: &Path) -> Result<Vec<Segment>> {
     let source = source.canonicalize().map_err(io_err(source.display()))?;
-    let temp = tempfile::Builder::new()
-        .prefix("speech-")
-        .tempdir_in(work_dir)
-        .map_err(io_err("creating a temporary folder"))?;
     let mut segments = match engine() {
-        Some(Engine::WhisperCli) => with_cli(&source, model, temp.path())?,
-        Some(Engine::FfmpegFilter) => with_filter(&source, model, temp.path())?,
+        Some(Engine::WhisperCli) => with_cli(&source, model, temp)?,
+        Some(Engine::FfmpegFilter) => with_filter(&source, model, temp)?,
         None => return other(NO_ENGINE),
     };
     for s in &mut segments {

@@ -281,7 +281,9 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
             .file_name()
             .and_then(OsStr::to_str)
             .unwrap_or(relative)
-            .to_string(),
+            .chars()
+            .take(200)
+            .collect(),
         path: relative.to_string(),
         kind,
         duration_ms: if kind == AssetKind::Image {

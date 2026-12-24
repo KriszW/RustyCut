@@ -374,3 +374,51 @@ fn files_in_the_folder_belong_to_the_project() {
     assert_eq!(paths(&ws), [("day 1/ünï.png".to_string(), false)]);
     assert_eq!(ws.project().assets[0].id, id);
 }
+
+/// Splitting or trimming can leave a clip shorter than its fade.
+#[test]
+fn a_fade_longer_than_the_clip_looks_like_in_the_preview() {
+    let (_dir, folder, mut p) = project();
+    let mut clip = rect(0, 400, "#ffffff", 320.0, 180.0);
+    clip.fade_out_ms = 1000;
+    clip.fade_in_ms = 600;
+    add(&mut p, 0, clip);
+    for at in [100, 200, 300] {
+        let want = layers_at(&p.sequences[0], at)[0].opacity * 255.0;
+        let got = rgb(&frame(&folder, &p, at), 160, 90)[0];
+        assert!(
+            (got as f64 - want).abs() <= 3.0,
+            "{at} ms: {got}, expected {want}"
+        );
+    }
+    assert_eq!(frame_colors(&export(&folder, &p)).len(), 12);
+}
+
+#[test]
+fn odd_files_and_failed_saves_do_no_harm() {
+    let (_dir, folder, _) = project();
+    let photo = &["-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1"];
+    ffmpeg(photo, &folder.root().join("good.png"));
+    std::fs::write(folder.root().join("broken.mp4"), "not a video").unwrap();
+    let mut ws = Workspace::open(folder.root()).unwrap();
+    assert_eq!(ws.project().assets.len(), 1);
+
+    // A folder in place of the temporary file makes saving impossible.
+    let blocker = folder.root().join("project.rustycut.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let rename = |name: &str| Command::RenameProject { name: name.into() };
+    assert!(ws.apply(rename("Failed")).is_err());
+    std::fs::remove_dir(&blocker).unwrap();
+    let background = Command::UpdateSequence {
+        sequence_id: ws.project().sequences[0].id.clone(),
+        name: Some("Saved".into()),
+        width: None,
+        height: None,
+        fps: None,
+        background: None,
+    };
+    ws.apply(background).unwrap();
+    let saved = Workspace::open(folder.root()).unwrap();
+    assert_eq!(saved.project().name, "Test");
+    assert_eq!(saved.project().sequences[0].name, "Saved");
+}

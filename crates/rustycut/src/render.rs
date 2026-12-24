@@ -299,7 +299,17 @@ impl Builder<'_> {
         }
         if clip.fade_out_ms > 0 {
             let start = clip.duration_ms - clip.fade_out_ms;
-            chain.push(fade("out", start, clip.fade_out_ms));
+            if start < 0 {
+                // The fade is longer than the clip, so it is already partly transparent at the
+                // beginning. FFmpeg cannot start in the middle of a fade.
+                let first = clip.duration_ms as f64 / clip.fade_out_ms as f64;
+                chain.push(format!("colorchannelmixer=aa={}", num(first)));
+            }
+            chain.push(fade(
+                "out",
+                start.max(0),
+                clip.fade_out_ms.min(clip.duration_ms),
+            ));
         }
 
         let (rotation, spinning) = property_expr(clip, KeyframeProperty::Rotation, "t");
@@ -612,13 +622,6 @@ fn ffmpeg_with_graph(g: &Graph, script: &Path) -> Result<std::process::Command> 
     Ok(c)
 }
 
-fn temp_dir(folder: &Folder) -> Result<tempfile::TempDir> {
-    tempfile::Builder::new()
-        .prefix("render-")
-        .tempdir_in(folder.cache_path("")?)
-        .map_err(io_err("creating a temporary folder"))
-}
-
 /// Renders the picture at one moment as a PNG. `max_side` limits the longer side in pixels.
 pub fn frame(
     folder: &Folder,
@@ -628,7 +631,7 @@ pub fn frame(
     max_side: u32,
     target: &Path,
 ) -> Result<()> {
-    let temp = temp_dir(folder)?;
+    let temp = folder.temp_dir()?;
     let longest = seq.width.max(seq.height) as f64;
     let builder = Builder {
         folder,
@@ -670,7 +673,7 @@ pub fn export(
     if total == 0 {
         return other("the sequence is empty");
     }
-    let temp = temp_dir(folder)?;
+    let temp = folder.temp_dir()?;
     let builder = Builder {
         folder,
         project,
