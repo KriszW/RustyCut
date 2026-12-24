@@ -5,6 +5,7 @@ import base64
 import contextlib
 import hashlib
 import logging
+import mimetypes
 import re
 import time
 from collections.abc import AsyncIterator
@@ -165,7 +166,7 @@ def _serve_web(api: FastAPI, folder: Path) -> None:
     }
 
     @api.get("/{path:path}", include_in_schema=False)
-    async def web(path: str) -> Response:
+    async def web(path: str, request: Request) -> Response:
         file = files.get(f"/{path}")
         if file is None and path.startswith("api/"):
             return Response(status_code=404)
@@ -176,4 +177,10 @@ def _serve_web(api: FastAPI, folder: Path) -> None:
         # The build puts a hash of the content into most file names.
         hashed = re.search(r"-[0-9a-f]{12,}", file.name)
         cache = "public, max-age=31536000, immutable" if hashed else "no-cache"
-        return FileResponse(file, headers={"Cache-Control": cache})
+        headers = {"Cache-Control": cache, "Vary": "Accept-Encoding"}
+        media_type = mimetypes.guess_type(file.name)[0]
+        packed = files.get(f"/{path}.gz")
+        if packed and "gzip" in request.headers.get("accept-encoding", ""):
+            headers["Content-Encoding"] = "gzip"
+            file = packed
+        return FileResponse(file, headers=headers, media_type=media_type)

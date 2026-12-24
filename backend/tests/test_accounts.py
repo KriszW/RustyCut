@@ -1,4 +1,12 @@
+import base64
+import gzip
+import hashlib
+from pathlib import Path
+
 from fastapi.testclient import TestClient
+
+from rustycut_server.config import Settings
+from rustycut_server.main import create_app
 
 from .conftest import PASSWORD, Person
 
@@ -61,3 +69,25 @@ def test_an_invitation_can_include_a_project(anna: Person):
     project = anna.create_project()
     ben = anna.invite("Ben", project_id=project, role="editor")
     assert [p["id"] for p in ben.request("GET", "/projects")] == [project]
+
+
+def test_the_website_is_served_with_a_strict_policy(settings: Settings, tmp_path: Path):
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<script>start()</script>")
+    (web / "app-0123456789abcdef.js").write_text("plain")
+    (web / "app-0123456789abcdef.js.gz").write_bytes(gzip.compress(b"plain"))
+    (web / ".hidden").write_text("secret")
+    settings.web_dir = web
+    with TestClient(create_app(settings)) as client:
+        page = client.get("/")
+        digest = base64.b64encode(hashlib.sha256(b"start()").digest()).decode()
+        assert f"'sha256-{digest}'" in page.headers["content-security-policy"]
+        script = client.get("/app-0123456789abcdef.js")
+        assert (script.text, script.headers["content-encoding"]) == ("plain", "gzip")
+        assert "immutable" in script.headers["cache-control"]
+        plain = client.get("/app-0123456789abcdef.js", headers={"Accept-Encoding": "identity"})
+        assert "content-encoding" not in plain.headers
+        assert client.get("/.hidden").text == page.text
+        assert client.get("/api/nothing").status_code == 404
+        assert client.get("/%2e%2e/rustycut.db").text == page.text
