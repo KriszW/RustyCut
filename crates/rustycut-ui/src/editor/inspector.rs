@@ -1,11 +1,13 @@
 //! Exact values for the selected clip, or for the sequence if nothing is selected. Everything that
 //! can be dragged elsewhere can also be typed here.
 
+use super::actions::{Needs, TOOLS};
 use super::stage::set_text;
 use crate::session::Session;
 use crate::ui::*;
 use leptos::prelude::*;
-use rustycut::evaluate::{animated, place, set_keyframe};
+use rustycut::arrange::{self, Motion};
+use rustycut::evaluate::{animated, natural_size, place, set_keyframe};
 use rustycut::*;
 
 /// A number that can be edited with a slider or by typing.
@@ -52,6 +54,32 @@ fn shape(clip: &Clip, patch: ShapePatch) -> Command {
         clip_id: clip.id.clone(),
         patch,
     }
+}
+
+fn set_key(clip: &Clip, change: impl FnOnce(&mut ChromaKey)) -> Command {
+    let mut key = clip.key.clone().unwrap_or_default();
+    change(&mut key);
+    Command::SetKey {
+        clip_id: clip.id.clone(),
+        key: Some(key),
+    }
+}
+
+fn set_mask(clip: &Clip, change: impl FnOnce(&mut Mask)) -> Command {
+    let mut mask = clip.mask.clone().unwrap_or_default();
+    change(&mut mask);
+    Command::SetMask {
+        clip_id: clip.id.clone(),
+        mask: Some(mask),
+    }
+}
+
+fn key_of(clip: &Clip) -> ChromaKey {
+    clip.key.clone().unwrap_or_default()
+}
+
+fn mask_of(clip: &Clip) -> Mask {
+    clip.mask.clone().unwrap_or_default()
 }
 
 fn text_of(clip: &Clip) -> TextProps {
@@ -137,8 +165,9 @@ const POSITION: [Number; 5] = [
         (0.0, 100.0),
         1.0,
         "%",
-        |c, _| c.transform.opacity * 100.0,
-        |c, t, v| transform(c, t, patch!(TransformPatch { opacity: v / 100.0 }))
+        |c, t| animated(c, KeyframeProperty::Opacity, t as f64) * 100.0,
+        |c, t, v| transform(c, t, patch!(TransformPatch { opacity: v / 100.0 })),
+        Some(KeyframeProperty::Opacity)
     ),
 ];
 
@@ -259,14 +288,189 @@ const LOOK: [Number; 5] = [
     ),
 ];
 
+const COLOUR: [Number; 7] = [
+    number!(
+        "Warmth",
+        (-100.0, 100.0),
+        1.0,
+        "%",
+        |c, _| c.effects.temperature * 100.0,
+        |c, _, v| effects(
+            c,
+            patch!(EffectsPatch {
+                temperature: v / 100.0
+            })
+        )
+    ),
+    number!(
+        "Tint",
+        (-100.0, 100.0),
+        1.0,
+        "%",
+        |c, _| c.effects.tint * 100.0,
+        |c, _, v| effects(c, patch!(EffectsPatch { tint: v / 100.0 }))
+    ),
+    number!(
+        "Shadows",
+        (-100.0, 100.0),
+        1.0,
+        "%",
+        |c, _| c.effects.shadows * 100.0,
+        |c, _, v| effects(c, patch!(EffectsPatch { shadows: v / 100.0 }))
+    ),
+    number!(
+        "Highlights",
+        (-100.0, 100.0),
+        1.0,
+        "%",
+        |c, _| c.effects.highlights * 100.0,
+        |c, _, v| effects(
+            c,
+            patch!(EffectsPatch {
+                highlights: v / 100.0
+            })
+        )
+    ),
+    number!(
+        "Fade",
+        (0.0, 100.0),
+        1.0,
+        "%",
+        |c, _| c.effects.fade * 100.0,
+        |c, _, v| effects(c, patch!(EffectsPatch { fade: v / 100.0 }))
+    ),
+    number!(
+        "Sharpness",
+        (0.0, 100.0),
+        1.0,
+        "%",
+        |c, _| c.effects.sharpen * 100.0,
+        |c, _, v| effects(c, patch!(EffectsPatch { sharpen: v / 100.0 }))
+    ),
+    number!(
+        "Vignette",
+        (0.0, 100.0),
+        1.0,
+        "%",
+        |c, _| c.effects.vignette * 100.0,
+        |c, _, v| effects(
+            c,
+            patch!(EffectsPatch {
+                vignette: v / 100.0
+            })
+        )
+    ),
+];
+
+const KEY: [Number; 3] = [
+    number!(
+        "Range",
+        (0.0, 100.0),
+        1.0,
+        "%",
+        |c, _| key_of(c).tolerance * 100.0,
+        |c, _, v| set_key(c, |k| k.tolerance = v / 100.0)
+    ),
+    number!(
+        "Soft edge",
+        (0.0, 100.0),
+        1.0,
+        "%",
+        |c, _| key_of(c).softness * 100.0,
+        |c, _, v| set_key(c, |k| k.softness = v / 100.0)
+    ),
+    number!(
+        "Colour spill",
+        (0.0, 100.0),
+        1.0,
+        "%",
+        |c, _| key_of(c).spill * 100.0,
+        |c, _, v| set_key(c, |k| k.spill = v / 100.0)
+    ),
+];
+
+const MASK: [Number; 7] = [
+    number!(
+        "X",
+        (-100.0, 100.0),
+        1.0,
+        "%",
+        |c, _| mask_of(c).x * 100.0,
+        |c, _, v| set_mask(c, |m| m.x = v / 100.0)
+    ),
+    number!(
+        "Y",
+        (-100.0, 100.0),
+        1.0,
+        "%",
+        |c, _| mask_of(c).y * 100.0,
+        |c, _, v| set_mask(c, |m| m.y = v / 100.0)
+    ),
+    number!(
+        "Width",
+        (1.0, 200.0),
+        1.0,
+        "%",
+        |c, _| mask_of(c).width * 100.0,
+        |c, _, v| set_mask(c, |m| m.width = v / 100.0)
+    ),
+    number!(
+        "Height",
+        (1.0, 200.0),
+        1.0,
+        "%",
+        |c, _| mask_of(c).height * 100.0,
+        |c, _, v| set_mask(c, |m| m.height = v / 100.0)
+    ),
+    number!(
+        "Rotation",
+        (-180.0, 180.0),
+        1.0,
+        "°",
+        |c, _| mask_of(c).rotation,
+        |c, _, v| set_mask(c, |m| m.rotation = v)
+    ),
+    number!(
+        "Corners",
+        (0.0, 100.0),
+        1.0,
+        "%",
+        |c, _| mask_of(c).corner_radius * 100.0,
+        |c, _, v| set_mask(c, |m| m.corner_radius = v / 100.0)
+    ),
+    number!(
+        "Soft edge",
+        (0.0, 100.0),
+        1.0,
+        "%",
+        |c, _| mask_of(c).feather * 100.0,
+        |c, _, v| set_mask(c, |m| m.feather = v / 100.0)
+    ),
+];
+
+/// Changes the keyframe at this moment if the volume is animated.
+fn set_volume(clip: &Clip, at: Ms, v: f64) -> Command {
+    let mut keyframes = clip.keyframes.clone();
+    let is_volume = |k: &Keyframe| k.property == KeyframeProperty::Volume;
+    if !keyframes.iter().any(is_volume) {
+        return audio(clip, patch!(AudioPatch { volume: v / 100.0 }));
+    }
+    set_keyframe(&mut keyframes, KeyframeProperty::Volume, at, v / 100.0);
+    Command::SetKeyframes {
+        clip_id: clip.id.clone(),
+        keyframes,
+    }
+}
+
 const SOUND: [Number; 3] = [
     number!(
         "Volume",
         (0.0, 200.0),
         1.0,
         "%",
-        |c, _| c.audio.volume * 100.0,
-        |c, _, v| audio(c, patch!(AudioPatch { volume: v / 100.0 }))
+        |c, t| animated(c, KeyframeProperty::Volume, t as f64) * 100.0,
+        set_volume,
+        Some(KeyframeProperty::Volume)
     ),
     number!(
         "Fade in",
@@ -323,7 +527,7 @@ const FADES: [Number; 2] = [
     ),
 ];
 
-const TEXT: [Number; 3] = [
+const TEXT: [Number; 4] = [
     number!(
         "Size",
         (8.0, 400.0),
@@ -353,7 +557,29 @@ const TEXT: [Number; 3] = [
             })
         )
     ),
+    number!(
+        "Spacing",
+        (-20.0, 60.0),
+        0.5,
+        "px",
+        |c, _| text_of(c).letter_spacing,
+        |c, _, v| text(c, patch!(TextPatch { letter_spacing: v }))
+    ),
 ];
+
+const TEXT_TIME: Number = number!(
+    "Time",
+    (0.1, 5.0),
+    0.1,
+    "s",
+    |c, _| text_of(c).animation_ms as f64 / 1000.0,
+    |c, _, v| text(
+        c,
+        patch!(TextPatch {
+            animation_ms: ((v * 1000.0) as Ms).max(1)
+        })
+    )
+);
 
 const SHAPE: [Number; 4] = [
     number!(
@@ -390,15 +616,23 @@ const SHAPE: [Number; 4] = [
     ),
 ];
 
-/// Quick looks: brightness, contrast, saturation, hue.
-const PRESETS: [(&str, [f64; 4]); 7] = [
-    ("None", [1.0, 1.0, 1.0, 0.0]),
-    ("Cinematic", [0.94, 1.14, 0.86, 0.0]),
-    ("Vivid", [1.03, 1.1, 1.3, 0.0]),
-    ("Warm", [1.03, 1.04, 1.1, -6.0]),
-    ("Cold", [0.98, 1.08, 0.9, 8.0]),
-    ("Vintage", [1.06, 0.88, 0.72, -8.0]),
-    ("Black & white", [1.0, 1.18, 0.0, 0.0]),
+/// Quick looks: brightness, contrast, saturation, hue, temperature, tint, shadows, highlights, fade
+/// and vignette.
+type Look = [f64; 10];
+#[rustfmt::skip]
+const PRESETS: [(&str, Look); 12] = [
+    ("None",          [1.00, 1.00, 1.00, 0.0, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00]),
+    ("Cinematic",     [0.98, 1.10, 0.90, 0.0, 0.12, -0.08, -0.25, -0.10, 0.12, 0.35]),
+    ("Vivid",         [1.02, 1.08, 1.35, 0.0, 0.05, 0.00, 0.10, 0.00, 0.00, 0.00]),
+    ("Warm",          [1.02, 1.03, 1.08, 0.0, 0.40, 0.05, 0.05, 0.00, 0.00, 0.00]),
+    ("Cold",          [1.00, 1.06, 0.92, 0.0, -0.40, 0.00, 0.00, 0.05, 0.00, 0.00]),
+    ("Golden hour",   [1.05, 1.00, 1.15, -4.0, 0.60, 0.10, 0.25, -0.15, 0.10, 0.15]),
+    ("Vintage",       [1.04, 0.92, 0.72, 0.0, 0.30, 0.10, 0.20, -0.30, 0.55, 0.30]),
+    ("Film",          [1.00, 1.04, 0.88, 0.0, 0.08, -0.12, 0.15, -0.35, 0.35, 0.15]),
+    ("Moody",         [0.88, 1.12, 0.70, 0.0, -0.15, -0.10, -0.30, -0.20, 0.15, 0.50]),
+    ("Dreamy",        [1.08, 0.88, 1.05, 0.0, 0.12, 0.20, 0.40, 0.10, 0.40, 0.00]),
+    ("Black & white", [1.00, 1.15, 0.00, 0.0, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00]),
+    ("Noir",          [0.92, 1.40, 0.00, 0.0, 0.00, 0.00, -0.40, 0.10, 0.00, 0.70]),
 ];
 
 #[component]
@@ -470,21 +704,30 @@ fn ClipFields(kind: Kind) -> impl IntoView {
     };
     let sound = matches!(kind, Kind::Audio | Kind::Picture { sound: true, .. });
     let has_speed = matches!(kind, Kind::Audio | Kind::Picture { moving: true, .. });
+    let several = move || session.selection.with(Vec::len);
+    let many = Memo::new(move |_| several() > 1);
     view! {
         <h2 class="inspector-title">{title}</h2>
+        <Show when=move || many.get()>
+            <p class="muted inspector-note">
+                {move || format!("{} clips are selected. Changes apply to all of the same type.", several())}
+            </p>
+        </Show>
         {(kind == Kind::Text).then(|| view! { <TextFields /> })}
         {(kind == Kind::Shape).then(|| view! { <ShapeFields /> })}
         {visual
             .then(|| {
                 view! {
                     <Section title="Position">
-                        {numbers(&POSITION)} <PositionButtons media=matches!(kind, Kind::Picture { .. }) />
+                        {numbers(&POSITION)} <EasingField />
+                        <PositionButtons media=matches!(kind, Kind::Picture { .. }) />
                     </Section>
                 }
             })}
         <Section title="Time">
             <Timing has_speed />
         </Section>
+        {has_speed.then(|| view! { <Tools /> })}
         {sound
             .then(|| {
                 view! {
@@ -504,11 +747,21 @@ fn ClipFields(kind: Kind) -> impl IntoView {
                     <Section title="Look">
                         <Presets />
                         {numbers(&LOOK)}
+                        {numbers(&COLOUR)}
+                        <Choice
+                            label="Mix with below"
+                            options=BLEND_MODES
+                            get=|c| name_of(&c.effects.blend)
+                            set=|c, v| Some(effects(c, patch!(EffectsPatch { blend: from_name(v)? })))
+                        />
                     </Section>
-                    <Section title="Start and end">
+                    <Section title="Animation">
                         <TransitionField />
                         {numbers(&FADES)}
+                        <Motions />
                     </Section>
+                    {matches!(kind, Kind::Picture { .. }).then(|| view! { <KeyFields /> })}
+                    <MaskFields />
                     <Section title="Crop" open=false>
                         {numbers(&CROP)}
                     </Section>
@@ -552,9 +805,11 @@ fn NumberField(number: Number) -> impl IntoView {
     });
     let command = move |text: String| {
         let v: f64 = text.replace(',', ".").trim().parse().ok()?;
-        let clip = session.clip.get_untracked()?;
-        let at = untrack(local);
-        Some((number.set)(&clip, at, v))
+        let at = session.playhead.get_untracked();
+        session.for_selected(|c| {
+            let local = (at - c.start_ms).clamp(0, c.duration_ms);
+            (number.set)(c, local, v)
+        })
     };
     let preview = move |ev| {
         if let Some(c) = command(event_target_value(&ev)) {
@@ -644,8 +899,9 @@ fn Switch(
                 type="checkbox"
                 prop:checked=move || session.clip.with(|c| c.as_ref().is_some_and(get))
                 on:change=move |ev| {
-                    if let Some(clip) = session.clip.get_untracked() {
-                        session.apply(set(&clip, event_target_checked(&ev)));
+                    let on = event_target_checked(&ev);
+                    if let Some(command) = session.for_selected(|c| set(c, on)) {
+                        session.apply(command);
                     }
                 }
             />
@@ -672,9 +928,14 @@ fn Choice(
         <label class="row-field">
             <span>{label}</span>
             <select on:change=move |ev| {
-                let clip = session.clip.get_untracked();
-                if let Some(c) = clip.and_then(|c| set(&c, &event_target_value(&ev))) {
-                    session.apply(c);
+                let value = event_target_value(&ev);
+                let main = session.clip.get_untracked();
+                let Some(known) = main.and_then(|c| set(&c, &value)) else {
+                    return;
+                };
+                let change = session.for_selected(|c| set(c, &value).unwrap_or(known.clone()));
+                if let Some(command) = change {
+                    session.apply(command);
                 }
             }>
                 {options
@@ -698,6 +959,9 @@ fn ColorField(
     /// Whether the colour can be switched off.
     #[prop(default = false)]
     optional: bool,
+    /// The first colour after it was switched on.
+    #[prop(default = "#000000")]
+    switched_on: &'static str,
     get: fn(&Clip) -> String,
     set: fn(&Clip, String) -> Command,
 ) -> impl IntoView {
@@ -715,8 +979,7 @@ fn ColorField(
         })
     };
     let change = move |color: String, store: bool| {
-        if let Some(clip) = session.clip.get_untracked() {
-            let command = set(&clip, color);
+        if let Some(command) = session.for_selected(|c| set(c, color.clone())) {
             if store {
                 session.apply(command);
             } else {
@@ -734,7 +997,7 @@ fn ColorField(
                             prop:checked=move || value.with(|v| !v.is_empty())
                             on:change=move |ev| {
                                 let on = event_target_checked(&ev);
-                                change(if on { "#000000".into() } else { String::new() }, true);
+                                change(if on { switched_on.into() } else { String::new() }, true);
                             }
                         />
                         {label}
@@ -756,11 +1019,299 @@ fn ColorField(
     }
 }
 
+const BLEND_MODES: &[(&str, &str)] = &[
+    ("normal", "Normal"),
+    ("multiply", "Multiply (darker)"),
+    ("screen", "Screen (lighter)"),
+    ("overlay", "Overlay"),
+    ("hard_light", "Hard light"),
+    ("darken", "Darken"),
+    ("lighten", "Lighten"),
+    ("add", "Add light"),
+    ("difference", "Difference"),
+];
+
+const EASINGS: &[(&str, &str)] = &[
+    ("ease_in_out", "Smooth"),
+    ("linear", "Even"),
+    ("ease_in", "Slow start"),
+    ("ease_out", "Slow end"),
+    ("back", "Overshoot"),
+    ("hold", "Jump"),
+];
+
+/// How the clip moves between its keyframes.
+#[component]
+fn EasingField() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let has_keyframes = Memo::new(move |_| {
+        let some = |c: &Clip| !c.keyframes.is_empty();
+        session.clip.with(|c| c.as_ref().is_some_and(some))
+    });
+    view! {
+        <Show when=move || has_keyframes.get()>
+            <Choice
+                label="Keyframe movement"
+                options=EASINGS
+                get=|c| c.keyframes.first().map(|k| name_of(&k.easing)).unwrap_or_default()
+                set=|c, v| {
+                    let easing = from_name(v)?;
+                    let mut keyframes = c.keyframes.clone();
+                    keyframes.iter_mut().for_each(|k| k.easing = easing);
+                    Some(Command::SetKeyframes {
+                        clip_id: c.id.clone(),
+                        keyframes,
+                    })
+                }
+            />
+        </Show>
+    }
+}
+
+const MOTIONS: [(&str, Option<Motion>); 7] = [
+    ("No movement", None),
+    ("Zoom in", Some(Motion::ZoomIn)),
+    ("Zoom out", Some(Motion::ZoomOut)),
+    ("Pan left", Some(Motion::PanLeft)),
+    ("Pan right", Some(Motion::PanRight)),
+    ("Pulse", Some(Motion::Pulse)),
+    ("Shake", Some(Motion::Shake)),
+];
+
+/// Ready-made movements. They replace the keyframes of the picture.
+#[component]
+fn Motions() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let apply = move |motion: Option<Motion>| {
+        let command = session.for_selected(|c| {
+            let sound = |k: &&Keyframe| k.property == KeyframeProperty::Volume;
+            let mut keyframes: Vec<Keyframe> = c.keyframes.iter().filter(sound).cloned().collect();
+            keyframes.extend(motion.map(|m| m.keyframes(c)).unwrap_or_default());
+            Command::SetKeyframes {
+                clip_id: c.id.clone(),
+                keyframes,
+            }
+        });
+        if let Some(command) = command {
+            session.apply(command);
+        }
+    };
+    view! {
+        <p class="field-title">"Movement"</p>
+        <div class="chips" role="group" aria-label="Movement">
+            {MOTIONS
+                .map(|(name, motion)| {
+                    view! {
+                        <button type="button" class="chip" on:click=move |_| apply(motion)>
+                            {name}
+                        </button>
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn KeyFields() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let on = Memo::new(move |_| {
+        let has_key = |c: &Clip| c.key.is_some();
+        session.clip.with(|c| c.as_ref().is_some_and(has_key))
+    });
+    let pick = move |_| {
+        leptos::task::spawn_local(async move {
+            let Some(color) = pick_color().await else {
+                return;
+            };
+            if let Some(c) = session.for_selected(|c| set_key(c, |k| k.color = color.clone())) {
+                session.apply(c);
+            }
+        });
+    };
+    view! {
+        <Section title="Green screen" open=false>
+            <Switch
+                label="Make a colour transparent"
+                get=|c| c.key.is_some()
+                set=|c, on| Command::SetKey {
+                    clip_id: c.id.clone(),
+                    key: on.then(ChromaKey::default),
+                }
+            />
+            <Show when=move || on.get()>
+                <ColorField
+                    label="Colour"
+                    get=|c| key_of(c).color
+                    set=|c, v| set_key(c, |k| k.color = v)
+                />
+                {can_pick_color()
+                    .then(|| {
+                        view! {
+                            <button type="button" class="button quiet small" on:click=pick>
+                                <IconView icon=Icon::Picker />
+                                "Pick from the picture"
+                            </button>
+                        }
+                    })}
+                {numbers(&KEY)}
+            </Show>
+        </Section>
+    }
+}
+
+const MASKS: &[(&str, &str)] = &[
+    ("", "None"),
+    ("rectangle", "Rectangle"),
+    ("ellipse", "Ellipse"),
+    ("circle", "Circle"),
+    ("triangle", "Triangle"),
+    ("diamond", "Diamond"),
+    ("hexagon", "Hexagon"),
+    ("star", "Star"),
+    ("heart", "Heart"),
+    ("arrow", "Arrow"),
+    ("speech_bubble", "Speech bubble"),
+];
+
+#[component]
+fn MaskFields() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let on = Memo::new(move |_| {
+        let has_mask = |c: &Clip| c.mask.is_some();
+        session.clip.with(|c| c.as_ref().is_some_and(has_mask))
+    });
+    let choose = move |ev| {
+        let name: String = event_target_value(&ev);
+        let project = session.project.get_untracked();
+        let sequence = session.sequence.get_untracked();
+        let command = session.for_selected(|c| {
+            let mask = (!name.is_empty()).then(|| {
+                let mut mask = mask_of(c);
+                // Everything but the plain shapes looks odd when it is stretched.
+                if name != "rectangle" && name != "ellipse" {
+                    let (w, h) = natural_size(&project, &sequence, c);
+                    let w = w * (1.0 - c.transform.crop_left - c.transform.crop_right);
+                    let h = h * (1.0 - c.transform.crop_top - c.transform.crop_bottom);
+                    let side = w.min(h);
+                    (mask.width, mask.height) = (side / w, side / h);
+                }
+                mask.shape = match name.as_str() {
+                    "circle" => ShapeKind::Ellipse,
+                    other => from_name(other).unwrap_or(ShapeKind::Rectangle),
+                };
+                mask
+            });
+            Command::SetMask {
+                clip_id: c.id.clone(),
+                mask,
+            }
+        });
+        if let Some(command) = command {
+            session.apply(command);
+        }
+    };
+    let shape = Memo::new(move |_| {
+        let shape = |c: &Clip| c.mask.as_ref().map(|m| name_of(&m.shape));
+        let name = session.clip.with(|c| c.as_ref().and_then(shape));
+        name.unwrap_or_default()
+    });
+    view! {
+        <Section title="Mask" open=false>
+            <label class="row-field">
+                <span>"Shape"</span>
+                <select on:change=choose>
+                    {MASKS
+                        .iter()
+                        .map(|(v, text)| {
+                            view! {
+                                <option value=*v selected=move || shape.get() == *v>
+                                    {*text}
+                                </option>
+                            }
+                        })
+                        .collect_view()}
+                </select>
+            </label>
+            <Show when=move || on.get()>
+                {numbers(&MASK)}
+                <Switch
+                    label="Hide the inside"
+                    get=|c| mask_of(c).invert
+                    set=|c, on| set_mask(c, |m| m.invert = on)
+                />
+            </Show>
+        </Section>
+    }
+}
+
+/// Tools that calculate something. They run in the background.
+#[component]
+fn Tools() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let usable = move |needs: Needs| session.can_use(needs);
+    let busy = move || session.working.get().is_some();
+    view! {
+        <Section title="Tools">
+            <div class="tools">
+                <Show when=move || usable(Needs::Picture) && usable(Needs::Sound)>
+                    <button
+                        type="button"
+                        class="tool"
+                        title="Moves the sound to its own track"
+                        on:click=move |_| session.detach_audio()
+                    >
+                        "Detach audio"
+                    </button>
+                </Show>
+                <Show when=move || usable(Needs::Picture)>
+                    <button
+                        type="button"
+                        class="tool"
+                        title="Shows the whole picture in front of a blurred copy"
+                        on:click=move |_| session.blur_background()
+                    >
+                        "Blurred background"
+                    </button>
+                </Show>
+                {TOOLS
+                    .map(|t| {
+                        view! {
+                            <Show when=move || usable(t.needs)>
+                                <button
+                                    type="button"
+                                    class="tool"
+                                    title=t.hint
+                                    disabled=busy
+                                    on:click=move |_| session.use_tool(t)
+                                >
+                                    {t.label}
+                                </button>
+                            </Show>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+        </Section>
+    }
+}
+
 const FONTS: &[(&str, &str)] = &[
     ("poppins", "Poppins"),
     ("anton", "Anton"),
     ("bebas_neue", "Bebas Neue"),
     ("pacifico", "Pacifico"),
+    ("bangers", "Bangers"),
+    ("archivo_black", "Archivo Black"),
+    ("dm_serif_display", "DM Serif Display"),
+    ("space_mono", "Space Mono"),
+];
+const TEXT_ANIMATIONS: &[(&str, &str)] = &[
+    ("none", "At once"),
+    ("typewriter", "Typed"),
+    ("fade", "Word by word"),
+    ("rise", "Rising words"),
+    ("spoken", "As they are spoken"),
 ];
 const ALIGNMENTS: &[(&str, &str)] = &[("left", "Left"), ("center", "Centre"), ("right", "Right")];
 
@@ -783,6 +1334,13 @@ fn TextFields() -> impl IntoView {
         session
             .clip
             .with(|c| c.as_ref().map(|c| text_of(c).text).unwrap_or_default())
+    });
+    let timed = Memo::new(move |_| {
+        let animation = |c: &Clip| {
+            let animation = text_of(c).animation;
+            animation != TextAnimation::None && animation != TextAnimation::Spoken
+        };
+        session.clip.with(|c| c.as_ref().is_some_and(animation))
     });
     let edit = move |ev, store: bool| {
         if let Some(clip) = session.clip.get_untracked() {
@@ -837,6 +1395,27 @@ fn TextFields() -> impl IntoView {
                 get=|c| text_of(c).shadow
                 set=|c, on| text(c, patch!(TextPatch { shadow: on }))
             />
+            <Switch
+                label="Capital letters"
+                get=|c| text_of(c).uppercase
+                set=|c, on| text(c, patch!(TextPatch { uppercase: on }))
+            />
+            <Choice
+                label="Words appear"
+                options=TEXT_ANIMATIONS
+                get=|c| name_of(&text_of(c).animation)
+                set=|c, v| Some(text(c, patch!(TextPatch { animation: from_name(v)? })))
+            />
+            <Show when=move || timed.get()>
+                <NumberField number=TEXT_TIME />
+            </Show>
+            <ColorField
+                label="Highlight spoken word"
+                optional=true
+                switched_on="#ffe000"
+                get=|c| text_of(c).highlight_color
+                set=|c, v| text(c, patch!(TextPatch { highlight_color: v }))
+            />
         </Section>
     }
 }
@@ -870,6 +1449,37 @@ fn PositionButtons(media: bool) -> impl IntoView {
             if let Some(clip) = session.clip.get_untracked() {
                 session.apply(edit(&clip));
             }
+        }
+    };
+    // -1 is the left or top edge of the canvas, 0 the middle and 1 the right or bottom edge.
+    let align = move |x: Option<f64>, y: Option<f64>| {
+        let project = session.project.get_untracked();
+        let sequence = session.sequence.get_untracked();
+        let at = session.playhead.get_untracked();
+        let command = session.for_selected(|c| {
+            let local = (at - c.start_ms).clamp(0, c.duration_ms);
+            let now = |p| animated(c, p, local as f64);
+            let t = &c.transform;
+            let (w, h) = natural_size(&project, &sequence, c);
+            let w = w * (1.0 - t.crop_left - t.crop_right) * now(KeyframeProperty::Scale);
+            let h = h * (1.0 - t.crop_top - t.crop_bottom) * now(KeyframeProperty::Scale);
+            // Size of the box around the rotated clip.
+            let (sin, cos) = now(KeyframeProperty::Rotation).to_radians().sin_cos();
+            let (sin, cos) = (sin.abs(), cos.abs());
+            let free_x = 0.5 - (w * cos + h * sin) / sequence.width as f64 / 2.0;
+            let free_y = 0.5 - (w * sin + h * cos) / sequence.height as f64 / 2.0;
+            transform(
+                c,
+                local,
+                TransformPatch {
+                    x: x.map(|x| x * free_x),
+                    y: y.map(|y| y * free_y),
+                    ..Default::default()
+                },
+            )
+        });
+        if let Some(command) = command {
+            session.apply(command);
         }
     };
     let flag = move |get: fn(&Clip) -> bool| {
@@ -923,6 +1533,20 @@ fn PositionButtons(media: bool) -> impl IntoView {
                 "Reset"
             </button>
         </div>
+        <div class="button-row" role="group" aria-label="Align">
+            {[
+                (Icon::AlignLeft, "Align left", Some(-1.0), None),
+                (Icon::AlignCenterH, "Centre horizontally", Some(0.0), None),
+                (Icon::AlignRight, "Align right", Some(1.0), None),
+                (Icon::AlignTop, "Align to the top", None, Some(-1.0)),
+                (Icon::AlignCenterV, "Centre vertically", None, Some(0.0)),
+                (Icon::AlignBottom, "Align to the bottom", None, Some(1.0)),
+            ]
+                .map(|(icon, label, x, y)| {
+                    view! { <IconButton icon label on_press=move |()| align(x, y) /> }
+                })
+                .collect_view()}
+        </div>
         {media
             .then(|| {
                 view! {
@@ -943,13 +1567,43 @@ fn PositionButtons(media: bool) -> impl IntoView {
 #[component]
 fn Presets() -> impl IntoView {
     let session = expect_context::<Session>();
-    let is_active = move |v: [f64; 4]| {
+    let is_active = move |v: Look| {
         session.clip.with(|c| {
             c.as_ref().is_some_and(|c| {
                 let e = &c.effects;
-                [e.brightness, e.contrast, e.saturation, e.hue] == v
+                let now = [
+                    e.brightness,
+                    e.contrast,
+                    e.saturation,
+                    e.hue,
+                    e.temperature,
+                    e.tint,
+                    e.shadows,
+                    e.highlights,
+                    e.fade,
+                    e.vignette,
+                ];
+                now == v
             })
         })
+    };
+    let choose = move |v: Look| {
+        let patch = EffectsPatch {
+            brightness: Some(v[0]),
+            contrast: Some(v[1]),
+            saturation: Some(v[2]),
+            hue: Some(v[3]),
+            temperature: Some(v[4]),
+            tint: Some(v[5]),
+            shadows: Some(v[6]),
+            highlights: Some(v[7]),
+            fade: Some(v[8]),
+            vignette: Some(v[9]),
+            ..Default::default()
+        };
+        if let Some(command) = session.for_selected(|c| effects(c, patch.clone())) {
+            session.apply(command);
+        }
     };
     view! {
         <div class="chips" role="group" aria-label="Quick looks">
@@ -960,23 +1614,7 @@ fn Presets() -> impl IntoView {
                             type="button"
                             class="chip"
                             aria-pressed=move || is_active(v).to_string()
-                            on:click=move |_| {
-                                if let Some(clip) = session.clip.get_untracked() {
-                                    session
-                                        .apply(
-                                            effects(
-                                                &clip,
-                                                EffectsPatch {
-                                                    brightness: Some(v[0]),
-                                                    contrast: Some(v[1]),
-                                                    saturation: Some(v[2]),
-                                                    hue: Some(v[3]),
-                                                    ..Default::default()
-                                                },
-                                            ),
-                                        );
-                                }
-                            }
+                            on:click=move |_| choose(v)
                         >
                             {name}
                         </button>
@@ -1129,7 +1767,32 @@ const TRANSITIONS: &[(&str, &str)] = &[
     ("slide_up", "Slide up"),
     ("slide_down", "Slide down"),
     ("zoom", "Zoom"),
+    ("wipe_left", "Wipe left"),
+    ("wipe_right", "Wipe right"),
+    ("wipe_up", "Wipe up"),
+    ("wipe_down", "Wipe down"),
+    ("circle", "Circle"),
+    ("spin", "Spin"),
+    ("pop", "Pop"),
 ];
+
+const EXIT_LENGTH: Number = number!(
+    "Length",
+    (0.1, 3.0),
+    0.1,
+    "s",
+    |c, _| c
+        .exit
+        .as_ref()
+        .map_or(0.0, |t| t.duration_ms as f64 / 1000.0),
+    |c, _, v| Command::SetExit {
+        clip_id: c.id.clone(),
+        exit: c.exit.clone().map(|t| Transition {
+            duration_ms: ((v * 1000.0) as Ms).max(1),
+            ..t
+        }),
+    }
+);
 
 const TRANSITION_LENGTH: Number = number!(
     "Length",
@@ -1157,6 +1820,11 @@ fn TransitionField() -> impl IntoView {
             .clip
             .with(|c| c.as_ref().is_some_and(|c| c.transition.is_some()))
     });
+    let has_exit = Memo::new(move |_| {
+        session
+            .clip
+            .with(|c| c.as_ref().is_some_and(|c| c.exit.is_some()))
+    });
     view! {
         <Choice
             label="Enter with"
@@ -1172,6 +1840,21 @@ fn TransitionField() -> impl IntoView {
         />
         <Show when=move || has_transition.get()>
             <NumberField number=TRANSITION_LENGTH />
+        </Show>
+        <Choice
+            label="Leave with"
+            options=TRANSITIONS
+            get=|c| c.exit.as_ref().map(|t| name_of(&t.kind)).unwrap_or_default()
+            set=|c, v| Some(Command::SetExit {
+                clip_id: c.id.clone(),
+                exit: from_name(v).map(|kind| Transition {
+                    kind,
+                    duration_ms: c.exit.as_ref().map_or(500, |t| t.duration_ms),
+                }),
+            })
+        />
+        <Show when=move || has_exit.get()>
+            <NumberField number=EXIT_LENGTH />
         </Show>
     }
 }
@@ -1198,6 +1881,24 @@ fn SequenceFields() -> impl IntoView {
         session
             .sequence
             .with(|s| format!("{}x{}", s.width, s.height))
+    };
+    let add_sequence = move |copy: bool| {
+        let now = session.sequence.get_untracked();
+        let count = session.project.with_untracked(|p| p.sequences.len());
+        let sequence = if copy {
+            arrange::duplicate_sequence(&now, format!("{} copy", now.name))
+        } else {
+            let mut new = Sequence::new(format!("Sequence {}", count + 1), ProjectKind::Vertical);
+            (new.width, new.height, new.fps) = (now.width, now.height, now.fps);
+            new
+        };
+        let id = sequence.id.clone();
+        if session.apply(Command::AddSequence {
+            sequence,
+            index: None,
+        }) {
+            session.select_sequence(&id);
+        }
     };
     let sizes = [
         ("1080x1920", "Vertical 9:16"),
@@ -1280,6 +1981,14 @@ fn SequenceFields() -> impl IntoView {
                     }
                 />
             </label>
+            <div class="button-row">
+                <button type="button" class="button quiet small" on:click=move |_| add_sequence(false)>
+                    "New sequence"
+                </button>
+                <button type="button" class="button quiet small" on:click=move |_| add_sequence(true)>
+                    "Duplicate sequence"
+                </button>
+            </div>
             <p class="muted">"Select something in the picture or on the timeline to change it."</p>
         </div>
     }
