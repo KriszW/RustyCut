@@ -216,11 +216,11 @@ fn TopBar() -> impl IntoView {
                     </For>
                 </ul>
             </Show>
-            <button class="button quiet" on:click=move |_| sharing.set(true)>
+            <button class="button quiet" aria-label="Share" on:click=move |_| sharing.set(true)>
                 <IconView icon=Icon::People />
                 <span class="wide-only">"Share"</span>
             </button>
-            <button class="button primary" on:click=move |_| exporting.set(true)>
+            <button class="button primary" aria-label="Export" on:click=move |_| exporting.set(true)>
                 <IconView icon=Icon::Export />
                 <span class="wide-only">"Export"</span>
             </button>
