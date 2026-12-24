@@ -1,0 +1,14 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!design-system
+!backend
+**/dist
+**/target
+**/gen
+**/tests
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/.venv

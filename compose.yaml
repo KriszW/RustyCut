@@ -1,0 +1,46 @@
+# Start everything with: docker compose up -d
+# Then open http://localhost:8000 and create the first account.
+
+services:
+  app:
+    build: .
+    image: rustycut
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${RUSTYCUT_PORT:-8000}:8000"
+    env_file:
+      # Optional settings, see .env.example.
+      - path: .env
+        required: false
+    environment:
+      RUSTYCUT_DATABASE_URL: postgresql+asyncpg://rustycut:${POSTGRES_PASSWORD:-rustycut}@db/rustycut
+    # Lets the assistant reach a model server on this computer, also on Linux.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - data:/data
+    # Lets running exports and edits finish saving.
+    stop_grace_period: 30s
+
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    # The database is only reachable from the app, not from outside.
+    environment:
+      POSTGRES_USER: rustycut
+      POSTGRES_DB: rustycut
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rustycut}
+    volumes:
+      - db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rustycut"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  data:
+  db:
