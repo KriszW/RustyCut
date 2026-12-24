@@ -26,6 +26,11 @@ const PEAK_MS: f64 = 20.0;
 #[derive(Clone, Copy)]
 struct Marquee(RwSignal<Option<[f64; 4]>>);
 
+/// The times between which clips are drawn. A long video has thousands of clips, but only a few of
+/// them are on the screen.
+#[derive(Clone, Copy)]
+struct Drawn(Memo<(Ms, Ms)>);
+
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
     Whole,
@@ -48,6 +53,29 @@ pub fn Timeline() -> impl IntoView {
     let scroller = NodeRef::<html::Div>::new();
     let marquee = RwSignal::new(None);
     provide_context(Marquee(marquee));
+    // Scroll position and width of the visible part in pixels.
+    let visible = RwSignal::new((0.0, 1000.0));
+    let look = move || {
+        if let Some(s) = scroller.get_untracked() {
+            visible.set((s.scroll_left() as f64, s.client_width() as f64));
+        }
+    };
+    Effect::new(move |_| {
+        if scroller.get().is_some() {
+            look();
+        }
+    });
+    let resized = window_event_listener(leptos::ev::resize, move |_| look());
+    on_cleanup(move || resized.remove());
+    // One screen more on each side. It moves in whole screens, so scrolling rarely changes it.
+    let drawn = Memo::new(move |_| {
+        let (left, width) = visible.get();
+        let width = f64::max(width, 200.0);
+        let screen = (left / width).floor();
+        let time = |screen: f64| (screen * width / zoom.get() * 1000.0) as Ms;
+        (time(screen - 1.0).max(0), time(screen + 3.0))
+    });
+    provide_context(Drawn(drawn));
     let width = move || {
         let length = session.sequence.with(|s| s.duration_ms());
         (length as f64 / 1000.0 + 20.0) * zoom.get()
@@ -87,8 +115,9 @@ pub fn Timeline() -> impl IntoView {
             .into_iter()
             .find(|s| s * zoom.get() >= 70.0)
             .unwrap_or(1800.0);
-        let count = ((width() / zoom.get()) / step) as usize;
-        (0..=count.min(2000))
+        let (from, to) = drawn.get();
+        let end = (to as f64 / 1000.0).min(width() / zoom.get());
+        ((from as f64 / 1000.0 / step) as usize..=(end / step) as usize)
             .map(|i| {
                 let seconds = i as f64 * step;
                 view! {
@@ -150,7 +179,7 @@ pub fn Timeline() -> impl IntoView {
                     on_press=move |()| zoom.update(|z| *z = (*z * 1.5).min(500.0))
                 />
             </div>
-            <div class="timeline-scroll" node_ref=scroller>
+            <div class="timeline-scroll" node_ref=scroller on:scroll=move |_| look()>
                 <div class="timeline-content" style:width=move || format!("calc(var(--track-head) + {}px)", width())>
                     <div class="ruler-row">
                         <div class="track-head corner"></div>
@@ -412,6 +441,7 @@ fn TrackRow(id: String, zoom: RwSignal<f64>) -> impl IntoView {
     let session = expect_context::<Session>();
     let menus = expect_context::<Menus>();
     let marquee = expect_context::<Marquee>();
+    let Drawn(drawn) = expect_context();
     let id = StoredValue::new(id);
     let track = Memo::new(move |_| {
         session
@@ -436,7 +466,13 @@ fn TrackRow(id: String, zoom: RwSignal<f64>) -> impl IntoView {
         Signal::derive(move || if track.with(f) { on } else { off })
     };
     let label = move |verb: &'static str| Signal::derive(move || format!("{verb} {}", name.get()));
-    let clips = move || track.with(|t| t.clips.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+    let clips = move || {
+        let (from, to) = drawn.get();
+        track.with(|t| {
+            let clips = t.between(from, to).iter();
+            clips.map(|c| c.id.clone()).collect::<Vec<_>>()
+        })
+    };
     let drop = move |ev: web_sys::DragEvent| {
         ev.prevent_default();
         let asset = ev

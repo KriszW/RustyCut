@@ -279,3 +279,81 @@ def test_editing_tools(browser: Browser, speech: Path):
         page.locator(".clip.video").first.click()
         page.screenshot(path=Path(folder) / "tools.png")
     assert errors == []
+
+
+def test_a_long_timeline_only_draws_what_is_near(browser: Browser):
+    page, errors = open_page(browser)
+    page.goto(URL)
+    page.get_by_label("Email").fill("anna@example.com")
+    page.get_by_label("Password").fill(PASSWORD)
+    page.locator("form button[type=submit]").click()
+    page.get_by_role("button", name="New project").wait_for()
+
+    # Ten minutes with a new title every second.
+    account = {"email": "anna@example.com", "password": PASSWORD}
+    token = page.request.post(f"{URL}/api/auth/login", data=account).json()["token"]
+    titles = [
+        {
+            "id": f"c{i}",
+            "start_ms": i * 1000,
+            "duration_ms": 1000,
+            "content": {"type": "text", "text": f"Title {i}"},
+        }
+        for i in range(600)
+    ]
+    tracks = [
+        {"id": "low", "name": "Low", "kind": "visual", "clips": titles},
+        {"id": "high", "name": "High", "kind": "visual"},
+    ]
+    size = {"width": 1920, "height": 1080, "fps": 30}
+    document = {
+        "schema_version": 1,
+        "id": "prj_long",
+        "name": "Long",
+        "kind": "horizontal",
+        "sequences": [{"id": "main", "name": "Main", **size, "tracks": tracks}],
+    }
+    body = {"name": "Long", "kind": "horizontal", "document": document}
+    headers = {"Authorization": f"Bearer {token}"}
+    made = page.request.post(f"{URL}/api/projects", data=body, headers=headers)
+    assert made.ok, made.text()
+    page.goto(f"{URL}/#/project/{made.json()['id']}")
+
+    first, last = page.locator("[data-clip=c0]"), page.locator("[data-clip=c599]")
+    expect(first).to_be_visible()
+    expect(last).to_have_count(0)
+    assert page.locator(".clip").count() < 150
+    page.keyboard.press("End")
+    page.keyboard.press("Space")
+    page.keyboard.press("Space")
+    scroll = page.locator(".timeline-scroll")
+    scroll.evaluate("e => e.scrollLeft = 599 * 60 - 300")
+    expect(last).to_be_visible()
+    expect(first).to_have_count(0)
+    expect(page.locator(".ruler span", has_text="9:58")).to_have_count(1)
+
+    # Drag it to the other track. Its element is removed twice meanwhile: when it changes the track
+    # and when that part of the timeline is no longer drawn.
+    box = last.bounding_box()
+    assert box
+    x, y = box["x"] + 30, box["y"] + 25
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x - 60, y - 52, steps=4)
+    expect(page.locator(".track", has_text="High").locator("[data-clip=c599]")).to_have_count(1)
+    scroll.evaluate("e => e.scrollLeft = 0")
+    expect(last).to_have_count(0)
+    page.mouse.up()
+    expect(page.get_by_role("button", name="Undo")).to_be_enabled()
+    scroll.evaluate("e => e.scrollLeft = 599 * 60 - 300")
+    high = page.locator(".track", has_text="High").locator("[data-clip=c599]")
+    expect(high).to_have_css("left", f"{598 * 60}px")
+    page.keyboard.press("Control+z")
+    expect(high).to_have_count(0)
+    expect(last).to_be_visible()
+
+    # When everything fits on the screen, everything is there.
+    for _ in range(12):
+        page.locator(".timeline-zoom").get_by_label("Zoom out").click()
+    expect(page.locator(".clip")).to_have_count(600)
+    assert errors == []

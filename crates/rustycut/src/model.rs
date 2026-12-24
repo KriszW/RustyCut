@@ -241,20 +241,30 @@ impl Track {
     /// The start closest to `wanted` where a clip of `duration` fits without overlapping.
     pub fn free_start(&self, wanted: Ms, duration: Ms, ignore: Option<&str>) -> Ms {
         let wanted = wanted.max(0);
-        let others: Vec<(Ms, Ms)> = self
+        let others = self
             .clips
             .iter()
             .filter(|c| Some(c.id.as_str()) != ignore)
-            .map(|c| (c.start_ms, c.end_ms()))
-            .collect();
-        let fits = |s: Ms| s >= 0 && others.iter().all(|&(a, b)| s + duration <= a || s >= b);
-        others
-            .iter()
-            .flat_map(|&(a, b)| [a - duration, b])
-            .chain([wanted])
-            .filter(|&s| fits(s))
-            .min_by_key(|&s| (s - wanted).abs())
-            .unwrap_or(wanted)
+            .map(|c| (c.start_ms, c.end_ms()));
+        let mut gap_start = 0;
+        let mut best = Ms::MAX;
+        for (start, end) in others.chain([(Ms::MAX, Ms::MAX)]) {
+            if start - gap_start >= duration {
+                let nearest = wanted.clamp(gap_start, start - duration);
+                if nearest.abs_diff(wanted) < best.abs_diff(wanted) {
+                    best = nearest;
+                }
+            }
+            gap_start = end;
+        }
+        best
+    }
+
+    /// The clips that are at least partly inside a time range.
+    pub fn between(&self, from: Ms, to: Ms) -> &[Clip] {
+        let first = self.clips.partition_point(|c| c.end_ms() <= from);
+        let end = self.clips.partition_point(|c| c.start_ms < to);
+        &self.clips[first..end.max(first)]
     }
 
     pub fn end_ms(&self) -> Ms {
