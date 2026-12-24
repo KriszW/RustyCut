@@ -138,3 +138,20 @@ def test_idle_actors_save_and_stop(anna: Person, monkeypatch: pytest.MonkeyPatch
     assert anna.request("GET", "/projects")[0]["name"] == "Renamed"
     with anna.live(project) as a:
         assert (a.project["name"], a.welcome["revision"]) == ("Renamed", 1)
+
+
+def test_people_can_try_again_if_a_project_does_not_start(
+    anna: Person, monkeypatch: pytest.MonkeyPatch
+):
+    project = anna.create_project()
+
+    async def fail(*_):
+        raise OSError("out of memory")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(actors.Engine, "start", fail)
+        # Being disconnected is what makes the client connect again.
+        with pytest.raises(WebSocketDisconnect), anna.live(project):
+            pass
+    with anna.live(project) as a:
+        assert a.welcome["revision"] == 0

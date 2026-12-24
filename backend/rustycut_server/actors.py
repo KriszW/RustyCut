@@ -149,6 +149,7 @@ class ProjectActor:
 
     async def run(self) -> None:
         reason: BaseException = ProjectGone()
+        message: Message | None = None
         current: asyncio.Future[Any] | None = None
         try:
             await self._load()
@@ -184,12 +185,16 @@ class ProjectActor:
             self._retire(self)
             for connection in self._connections.values():
                 connection.close()
-            waiting = [current] if current else []
+            waiting = [(message, current)] if message and current else []
             while not self.inbox.empty():
-                waiting.append(self.inbox.get_nowait()[1])
-            for future in waiting:
-                if not future.done():
-                    future.set_exception(reason)
+                waiting.append(self.inbox.get_nowait())
+            for unanswered, future in waiting:
+                if future.done():
+                    continue
+                future.set_exception(reason)
+                # Somebody who was about to join has to know that nothing will come.
+                if isinstance(unanswered, Join):
+                    unanswered.connection.close()
             if self._engine:
                 await self._engine.close()
 
