@@ -274,7 +274,7 @@ fn layer(track: &Track, clip: &Clip, local: Ms) -> Layer {
             let side = if mirrored { (side + 2) % 4 } else { side };
             out.covered[side] = out.covered[side].max(left);
         }
-        if m.circle {
+        if m.circle && left > 0.0 {
             out.circle = Some(out.circle.unwrap_or(1.0).min(1.0 - left));
         }
     }

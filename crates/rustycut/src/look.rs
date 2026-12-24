@@ -123,7 +123,7 @@ pub fn svg_filter(e: &Effects, key: Option<&ChromaKey>) -> String {
         let w = plan.weights.map(|w| -w / plan.soft);
         let _ = write!(
             out,
-            r#"<feColorMatrix in="SourceGraphic" values="{rows}0 0 0 0 1" result="limit"/><feBlend in="SourceGraphic" in2="limit" mode="darken" result="clean"/><feColorMatrix in="SourceGraphic" values="0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 {} {} {} 0 {}" result="matte"/><feComposite in="clean" in2="matte" operator="in"/>"#,
+            r#"<feColorMatrix in="SourceGraphic" values="{rows}0 0 0 0 1" result="limit"/><feBlend in="SourceGraphic" in2="limit" mode="darken" result="clean"/><feColorMatrix in="SourceGraphic" values="0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 {} {} {} 0 {}" result="matte"/><feComposite in="clean" in2="matte" operator="in"/><feComposite in2="SourceGraphic" operator="in"/>"#,
             w[0],
             w[1],
             w[2],

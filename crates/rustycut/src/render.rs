@@ -230,33 +230,39 @@ fn property_expr(clip: &Clip, property: KeyframeProperty, t: &str) -> (String, b
         let v = crate::evaluate::animated(clip, property, 0.0);
         return (num(v), false);
     };
-    let mut expr = num(last.value);
     if keys.len() == 1 {
-        return (expr, false);
+        return (num(last.value), false);
     }
-    for pair in keys.windows(2).rev() {
+    // Each part ends at the given second.
+    let seconds = |k: &Keyframe| k.at_ms as f64 / 1000.0;
+    let mut parts = vec![(seconds(keys[0]), num(keys[0].value))];
+    for pair in keys.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        let (ta, tb) = (a.at_ms as f64 / 1000.0, b.at_ms as f64 / 1000.0);
-        if tb <= ta {
+        let (from, to) = (seconds(a), seconds(b));
+        if to <= from {
             continue;
         }
-        let p = format!("({t}-{})/{}", num(ta), num(tb - ta));
+        let p = format!("({t}-{})/{}", num(from), num(to - from));
         let p = ease_expr(a.easing, &p);
-        expr = format!(
-            "if(lt({t},{}),{}+{}*{p},{expr})",
-            num(tb),
-            num(a.value),
-            num(b.value - a.value)
-        );
+        let value = format!("{}+{}*{p}", num(a.value), num(b.value - a.value));
+        parts.push((to, value));
     }
-    let first = keys[0];
-    (
-        format!(
-            "if(lt({t},{}),{},{expr})",
-            num(first.at_ms as f64 / 1000.0),
-            num(first.value)
-        ),
-        true,
+    parts.push((f64::MAX, num(last.value)));
+    (choose(&parts, t), true)
+}
+
+/// Picks the part that contains `t`. FFmpeg only accepts about 90 conditions inside each other, so
+/// they form a balanced tree.
+fn choose(parts: &[(f64, String)], t: &str) -> String {
+    if let [(_, value)] = parts {
+        return value.clone();
+    }
+    let (left, right) = parts.split_at(parts.len() / 2);
+    let border = num(left[left.len() - 1].0);
+    format!(
+        "if(lt({t},{border}),{},{})",
+        choose(left, t),
+        choose(right, t)
     )
 }
 
@@ -290,7 +296,9 @@ impl Builder<'_> {
                     from: first.max(range.from),
                     to: end.min(range.to),
                 };
-                if shown.from >= shown.to {
+                let asset = clip.media().and_then(|m| self.project.asset(&m.asset_id));
+                let only_sound = asset.is_some_and(|a| a.kind == AssetKind::Audio);
+                if shown.from >= shown.to || only_sound {
                     continue;
                 }
                 self.layer(&mut g, clip, shown, range, layer)?;
@@ -336,6 +344,8 @@ impl Builder<'_> {
             labels: 0,
         };
         let mut untagged_hd = false;
+        // Videos are always solid.
+        let mut can_be_transparent = true;
         match &clip.content {
             ClipContent::Media(m) => {
                 let asset = self
@@ -367,6 +377,7 @@ impl Builder<'_> {
                     ]);
                     l.push(format!("setpts=(PTS-STARTPTS)/{}", num(m.speed)));
                     untagged_hd = media::is_untagged_hd(asset);
+                    can_be_transparent = false;
                 }
             }
             ClipContent::Text(text) if text.is_animated() => {
@@ -424,7 +435,16 @@ impl Builder<'_> {
         let (width, height) = (size(nw * cw), size(nh * ch));
         l.push(format!("scale={width}:{height}:flags=bicubic,setsar=1"));
         if let Some(plan) = clip.key.as_ref().and_then(KeyPlan::new) {
-            chroma_key(&mut l, &plan);
+            if can_be_transparent {
+                let [picture, copy] = l.split();
+                let alpha = l.step(&[&copy], ALPHA);
+                l.from = picture;
+                l.push("format=rgb24,format=rgba");
+                chroma_key(&mut l, &plan);
+                l.multiply_alpha(&alpha);
+            } else {
+                chroma_key(&mut l, &plan);
+            }
         }
         self.effects(clip, max_scale, &mut l);
         // Pictures that belong to this layer repeat like every other still.
