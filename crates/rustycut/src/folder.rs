@@ -64,6 +64,15 @@ impl Folder {
         std::fs::rename(&temp, &target).map_err(io_err(target.display()))
     }
 
+    /// Keeps other programs from changing the project file until the result is dropped. Everybody
+    /// who reads, changes and writes the project has to hold this.
+    pub fn lock(&self) -> Result<std::fs::File> {
+        let path = self.cache_path("lock")?;
+        let file = std::fs::File::create(&path).map_err(io_err(path.display()))?;
+        file.lock().map_err(io_err(path.display()))?;
+        Ok(file)
+    }
+
     pub fn asset_path(&self, asset: &Asset) -> Result<PathBuf> {
         if !is_safe_relative_path(&asset.path) {
             return other(format!("{} is outside the project folder", asset.path));

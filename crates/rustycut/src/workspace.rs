@@ -101,13 +101,22 @@ impl Workspace {
         Ok(())
     }
 
-    fn run(&mut self, mut command: Command) -> Result<(Command, Command)> {
+    /// Changes the latest version of the project and saves it, without letting anybody in between.
+    fn update<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let _lock = self.persistent.then(|| self.folder.lock()).transpose()?;
         self.reload_if_changed()?;
-        command.assign_ids();
-        let inverse = self.project.apply(&command)?;
+        let result = change(self)?;
         self.save()?;
-        self.log.push(command.clone());
-        Ok((command, inverse))
+        Ok(result)
+    }
+
+    fn run(&mut self, mut command: Command) -> Result<(Command, Command)> {
+        command.assign_ids();
+        self.update(|ws| {
+            let inverse = ws.project.apply(&command)?;
+            ws.log.push(command.clone());
+            Ok((command, inverse))
+        })
     }
 
     /// Applies an edit and returns it with all ids filled in.
@@ -140,12 +149,18 @@ impl Workspace {
 
     pub fn rescan(&mut self) -> Result<Vec<Command>> {
         self.reload_if_changed()?;
-        let changes = self.folder.rescan(&mut self.project)?;
-        if !changes.is_empty() {
-            self.save()?;
-            self.log.extend(changes.iter().cloned());
+        // Reading new files can take a while, so the project is not locked during that.
+        let found = self.folder.rescan(&mut self.project.clone())?;
+        if found.is_empty() {
+            return Ok(found);
         }
-        Ok(changes)
+        self.update(|ws| {
+            // Another program may have found the same files in the meantime.
+            let added = found.into_iter().filter(|c| ws.project.apply(c).is_ok());
+            let changes: Vec<Command> = added.collect();
+            ws.log.extend(changes.iter().cloned());
+            Ok(changes)
+        })
     }
 
     /// Skills that can be used in this project.
@@ -577,5 +592,31 @@ mod tests {
         assert!(agent.reload_if_changed().unwrap());
         assert_eq!(agent.project().sequences[0].tracks[0].clips.len(), 2);
         assert_eq!(app.project(), agent.project());
+    }
+
+    /// The app looks for new files while an agent edits, so nothing may be lost in between.
+    #[test]
+    fn simultaneous_edits_and_rescans_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Workspace::create(dir.path(), "Shared", ProjectKind::Vertical).unwrap();
+        let tracks = project.project().sequences[0].tracks.clone();
+        std::thread::scope(|scope| {
+            for track in &tracks[..2] {
+                scope.spawn(|| {
+                    let mut ws = Workspace::open(dir.path()).unwrap();
+                    for i in 0..40 {
+                        let clip =
+                            Clip::new(i * 100, 100, ClipContent::Shape(ShapeProps::default()));
+                        let track_id = track.id.clone();
+                        ws.apply(Command::AddClip { track_id, clip }).unwrap();
+                        ws.rescan().unwrap();
+                    }
+                });
+            }
+        });
+        let project = Workspace::open(dir.path()).unwrap();
+        for track in &project.project().sequences[0].tracks[..2] {
+            assert_eq!(track.clips.len(), 40);
+        }
     }
 }
