@@ -974,7 +974,12 @@ impl Project {
                 range("size", t.size, 4.0, 1000.0)?;
                 range("stroke_width", t.stroke_width, 0.0, 100.0)?;
                 range("line_height", t.line_height, 0.5, 4.0)?;
+                range("letter_spacing", t.letter_spacing, -50.0, 200.0)?;
+                if !(1..=60_000).contains(&t.animation_ms) {
+                    return invalid("animation_ms must be between 1 and 60000");
+                }
                 check_color("color", &t.color, false)?;
+                check_color("highlight_color", &t.highlight_color, true)?;
                 check_color("background", &t.background, true)?;
                 check_color("stroke_color", &t.stroke_color, true)
             }

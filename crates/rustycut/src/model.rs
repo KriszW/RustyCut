@@ -344,6 +344,16 @@ patchable! {
         shadow: bool = false,
         align: Align = Align::Center,
         line_height: f64 = 1.2,
+        /// Extra space between letters in canvas pixels, -50 to 200.
+        letter_spacing: f64 = 0.0,
+        /// Show everything in capital letters.
+        uppercase: bool = false,
+        /// How the words appear.
+        animation: TextAnimation = TextAnimation::None,
+        /// Time until all of the text is visible. Not used by `spoken`.
+        animation_ms: Ms = 800,
+        /// Colour of the word that is being spoken, for captions. Empty for none.
+        highlight_color: String = String::new(),
     }
 }
 
@@ -380,6 +390,25 @@ pub enum Font {
     Anton,
     BebasNeue,
     Pacifico,
+    Bangers,
+    ArchivoBlack,
+    DmSerifDisplay,
+    SpaceMono,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAnimation {
+    None,
+    /// Letter by letter, as if it was typed.
+    Typewriter,
+    /// Word by word.
+    Fade,
+    /// Word by word, moving up into place.
+    Rise,
+    /// Each word appears when it is spoken. The times are estimated from the length of the words,
+    /// so the clip has to last as long as the sentence.
+    Spoken,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

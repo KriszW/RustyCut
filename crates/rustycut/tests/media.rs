@@ -486,6 +486,35 @@ fn blend_modes_follow_the_css_formulas() {
     }
 }
 
+/// Typed text gets wider with every letter, so its right edge shows which frame was drawn.
+#[test]
+fn animated_text_changes_on_the_right_frames() {
+    let (_dir, folder, mut p) = project();
+    let text = TextProps {
+        text: "IIIIIIIIII".into(),
+        size: 40.0,
+        align: Align::Left,
+        animation: TextAnimation::Typewriter,
+        animation_ms: 1000,
+        ..Default::default()
+    };
+    add(&mut p, 0, Clip::new(500, 2000, ClipContent::Text(text)));
+    let widths: Vec<u32> = [500, 800, 1000, 1500, 2400]
+        .map(|at| {
+            let picture = frame(&folder, &p, at);
+            (0..320).filter(|x| rgb(&picture, *x, 92)[0] > 128).count() as u32
+        })
+        .to_vec();
+    let letter = widths[4] / 10;
+    let letters: Vec<u32> = widths.iter().map(|w| (w + letter / 2) / letter).collect();
+    assert_eq!(letters, [0, 3, 5, 10, 10], "{widths:?}");
+    let video = frame_colors(&export(&folder, &p));
+    assert_eq!(video.len(), 75);
+    let steps: Vec<usize> = (1..75).filter(|&n| video[n][0] > video[n - 1][0]).collect();
+    assert_eq!(steps.first(), Some(&18));
+    assert!(steps.last().is_some_and(|n| *n <= 45), "{steps:?}");
+}
+
 #[test]
 fn a_green_screen_becomes_transparent() {
     let (_dir, folder, mut p) = project();

@@ -310,6 +310,17 @@ impl Builder<'_> {
                     }
                 }
             }
+            ClipContent::Text(text) if text.is_animated() => {
+                let list = self.animated_text(clip, text, first, shown, k)?;
+                l.graph.inputs.push(vec![
+                    "-f".into(),
+                    "concat".into(),
+                    "-safe".into(),
+                    "0".into(),
+                    "-i".into(),
+                    list.to_string_lossy().into_owned(),
+                ]);
+            }
             ClipContent::Text(_) | ClipContent::Shape(_) => {
                 let drawing = match &clip.content {
                     ClipContent::Text(text) => svg::text(text),
@@ -577,6 +588,46 @@ impl Builder<'_> {
         let mixed = l.step(&[&mixed, &alpha], "alphamerge");
         let _ = writeln!(g.filter, "{under}{mixed}overlay=format=rgb{next};");
         Ok(())
+    }
+
+    /// Draws a picture for every change of a text and lists them with their durations.
+    fn animated_text(
+        &self,
+        clip: &Clip,
+        text: &TextProps,
+        first: i64,
+        shown: Frames,
+        scale: f64,
+    ) -> Result<PathBuf> {
+        let fps = self.seq.fps as f64;
+        let mut pictures: Vec<(String, i64)> = Vec::new();
+        let mut last = String::new();
+        for n in shown.from..shown.to {
+            let at = ((n - first) as f64 * 1000.0 / fps).round() as Ms;
+            let drawing = svg::text_at(text, at, clip.duration_ms);
+            if drawing.markup != last {
+                let name = format!("{}-{n}.png", clip.id);
+                rasterise(&drawing, scale, &self.temp.join(&name))?;
+                pictures.push((name, 0));
+                last = drawing.markup;
+            }
+            if let Some(picture) = pictures.last_mut() {
+                picture.1 += 1;
+            }
+        }
+        let mut list = String::from("ffconcat version 1.0\n");
+        for (name, frames) in pictures {
+            let _ = write!(
+                list,
+                "file '{name}'\noption framerate {fps}\nduration {}\n",
+                num(frames as f64 / fps)
+            );
+        }
+        let path = self
+            .temp
+            .join(format!("{}-{}.ffconcat", clip.id, shown.from));
+        std::fs::write(&path, list).map_err(io_err(path.display()))?;
+        Ok(path)
     }
 
     /// The same arithmetic as the CSS filter functions.

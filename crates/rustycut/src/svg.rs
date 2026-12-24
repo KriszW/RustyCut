@@ -11,7 +11,16 @@ pub struct Drawing {
 }
 
 impl Font {
-    pub const ALL: [Font; 4] = [Font::Poppins, Font::Anton, Font::BebasNeue, Font::Pacifico];
+    pub const ALL: [Font; 8] = [
+        Font::Poppins,
+        Font::Anton,
+        Font::BebasNeue,
+        Font::Pacifico,
+        Font::Bangers,
+        Font::ArchivoBlack,
+        Font::DmSerifDisplay,
+        Font::SpaceMono,
+    ];
 
     pub fn family(self) -> &'static str {
         match self {
@@ -19,12 +28,17 @@ impl Font {
             Font::Anton => "Anton",
             Font::BebasNeue => "Bebas Neue",
             Font::Pacifico => "Pacifico",
+            Font::Bangers => "Bangers",
+            Font::ArchivoBlack => "Archivo Black",
+            Font::DmSerifDisplay => "DM Serif Display",
+            Font::SpaceMono => "Space Mono",
         }
     }
 
     pub fn weight(self) -> u32 {
         match self {
             Font::Poppins => 600,
+            Font::SpaceMono => 700,
             _ => 400,
         }
     }
@@ -35,6 +49,10 @@ impl Font {
             Font::Anton => include_bytes!("../fonts/Anton-Regular.ttf"),
             Font::BebasNeue => include_bytes!("../fonts/BebasNeue-Regular.ttf"),
             Font::Pacifico => include_bytes!("../fonts/Pacifico-Regular.ttf"),
+            Font::Bangers => include_bytes!("../fonts/Bangers-Regular.ttf"),
+            Font::ArchivoBlack => include_bytes!("../fonts/ArchivoBlack-Regular.ttf"),
+            Font::DmSerifDisplay => include_bytes!("../fonts/DMSerifDisplay-Regular.ttf"),
+            Font::SpaceMono => include_bytes!("../fonts/SpaceMono-Bold.ttf"),
         }
     }
 }
@@ -45,8 +63,9 @@ struct Metrics {
     widths: Vec<f64>,
 }
 
-fn measure(font: Font, size: f64, lines: &[&str]) -> Metrics {
-    let face = ttf_parser::Face::parse(font.data(), 0).expect("bundled fonts are valid");
+fn measure(t: &TextProps, lines: &[&str]) -> Metrics {
+    let size = t.size;
+    let face = ttf_parser::Face::parse(t.font.data(), 0).expect("bundled fonts are valid");
     let k = size / face.units_per_em() as f64;
     let widths = lines
         .iter()
@@ -57,6 +76,7 @@ fn measure(font: Font, size: f64, lines: &[&str]) -> Metrics {
                     // Drawn with a system font, so leave room for a full-width glyph.
                     None => size,
                 })
+                .map(|w| w + t.letter_spacing)
                 .sum()
         })
         .collect();
@@ -87,9 +107,132 @@ fn open(width: f64, height: f64) -> String {
     )
 }
 
+/// A piece of a line whose letters all look the same.
+#[derive(Clone, Debug, PartialEq)]
+struct Run {
+    text: String,
+    opacity: f64,
+    /// Distance below the final place.
+    drop: f64,
+    highlighted: bool,
+}
+
+/// When each word is spoken, estimated from the length of the words.
+fn spoken_at(words: &[&str], duration: Ms) -> Vec<f64> {
+    let length = |w: &&str| w.chars().count() as f64 + 1.0;
+    let total: f64 = words.iter().map(length).sum();
+    let mut done = 0.0;
+    words
+        .iter()
+        .map(|w| {
+            let at = duration as f64 * done / total;
+            done += length(w);
+            at
+        })
+        .collect()
+}
+
+/// The lines of a text as they look `at` ms after the start of the clip.
+fn runs(t: &TextProps, lines: &[&str], at: f64, duration: Ms) -> Vec<Vec<Run>> {
+    let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+    let spoken = spoken_at(&words, duration);
+    let current = spoken.iter().rposition(|start| *start <= at);
+    let progress = (at / t.animation_ms as f64).clamp(0.0, 1.0);
+    let letters: usize = words.iter().map(|w| w.chars().count()).sum();
+    let typed = (progress * letters as f64 + 1e-6) as usize;
+    let (mut word, mut letter) = (0, 0);
+    let mut out = Vec::new();
+    for line in lines {
+        let mut runs: Vec<Run> = Vec::new();
+        let mut add = |text: &str, opacity: f64, drop: f64, highlighted: bool| {
+            if text.is_empty() {
+                return;
+            }
+            let run = Run {
+                text: text.into(),
+                opacity: (opacity * 100.0).round() / 100.0,
+                drop: (drop * 100.0).round() / 100.0,
+                highlighted,
+            };
+            match runs.last_mut() {
+                Some(last)
+                    if (last.opacity, last.drop, last.highlighted)
+                        == (run.opacity, run.drop, run.highlighted) =>
+                {
+                    last.text += text;
+                }
+                _ => runs.push(run),
+            }
+        };
+        for part in line.split_inclusive(char::is_whitespace) {
+            let bare = part.trim_end();
+            let space = &part[bare.len()..];
+            if bare.is_empty() {
+                add(space, 1.0, 0.0, false);
+                continue;
+            }
+            let lit = !t.highlight_color.is_empty() && current == Some(word);
+            // Every word needs 40 % of the time and they start one after the other.
+            let first = 0.6 * word as f64 / (words.len() - 1).max(1) as f64;
+            let shown = ((progress - first) / 0.4).clamp(0.0, 1.0);
+            match t.animation {
+                TextAnimation::None => add(bare, 1.0, 0.0, lit),
+                TextAnimation::Typewriter => {
+                    let visible = typed.saturating_sub(letter);
+                    let cut = bare.char_indices().nth(visible).map_or(bare.len(), |c| c.0);
+                    add(&bare[..cut], 1.0, 0.0, lit);
+                    add(&bare[cut..], 0.0, 0.0, lit);
+                }
+                TextAnimation::Fade => add(bare, shown, 0.0, lit),
+                TextAnimation::Rise => {
+                    add(
+                        bare,
+                        shown,
+                        t.size * 0.5 * (1.0 - Easing::EaseOut.at(shown)),
+                        lit,
+                    );
+                }
+                TextAnimation::Spoken => {
+                    let visible = current.is_some_and(|c| c >= word);
+                    add(bare, f64::from(u8::from(visible)), 0.0, lit);
+                }
+            }
+            add(space, 1.0, 0.0, false);
+            word += 1;
+            letter += bare.chars().count();
+        }
+        out.push(runs);
+    }
+    out
+}
+
+impl TextProps {
+    /// Whether the text changes while it is on the screen.
+    pub fn is_animated(&self) -> bool {
+        self.animation != TextAnimation::None || !self.highlight_color.is_empty()
+    }
+}
+
+/// The text in its final state.
 pub fn text(t: &TextProps) -> Drawing {
-    let lines: Vec<&str> = t.text.split('\n').collect();
-    let m = measure(t.font, t.size, &lines);
+    let still = TextProps {
+        animation: TextAnimation::None,
+        highlight_color: String::new(),
+        ..t.clone()
+    };
+    text_at(&still, 0, 1)
+}
+
+/// The text `at_ms` after the start of a clip that lasts `duration_ms`.
+pub fn text_at(t: &TextProps, at_ms: Ms, duration_ms: Ms) -> Drawing {
+    let words = if t.uppercase {
+        t.text.to_uppercase()
+    } else {
+        t.text.clone()
+    };
+    let lines: Vec<&str> = words.split('\n').collect();
+    let runs = runs(t, &lines, at_ms as f64, duration_ms);
+    let m = measure(t, &lines);
     let line = t.size * t.line_height;
     let pad = t.stroke_width + t.size * if t.background.is_empty() { 0.12 } else { 0.3 };
     let widest = m.widths.iter().copied().fold(0.0, f64::max);
@@ -116,20 +259,52 @@ pub fn text(t: &TextProps) -> Drawing {
         t.font.weight(),
         t.size
     );
+    let font = if t.letter_spacing == 0.0 {
+        font
+    } else {
+        format!(r#"{font} letter-spacing="{:.2}""#, t.letter_spacing)
+    };
     let first = pad + (line - (m.ascent + m.descent)) / 2.0 + m.ascent;
-    let mut draw = |dx: f64, style: &str| {
-        for (i, content) in lines.iter().enumerate() {
+    // `opacity` has no effect on parts of a text, but the opacity of its paint does.
+    let mut draw = |dx: f64, style: &str, paint: &str, full: f64, lit: Option<&str>| {
+        for (i, runs) in runs.iter().enumerate() {
             let y = first + line * i as f64 + dx;
-            let _ = write!(
-                svg,
-                r#"<text x="{:.2}" y="{y:.2}" {font} {style}>{}</text>"#,
-                x + dx,
-                escape(content)
-            );
+            let _ = write!(svg, r#"<text x="{:.2}" y="{y:.2}" {font} {style}>"#, x + dx);
+            let mut drop = 0.0;
+            for run in runs {
+                let mut attributes = String::new();
+                if run.opacity < 1.0 {
+                    let _ = write!(
+                        attributes,
+                        r#" {paint}-opacity="{:.3}""#,
+                        run.opacity * full
+                    );
+                }
+                if run.drop != drop {
+                    let _ = write!(attributes, r#" dy="{:.2}""#, run.drop - drop);
+                    drop = run.drop;
+                }
+                if let Some(color) = lit.filter(|_| run.highlighted) {
+                    let _ = write!(attributes, r#" fill="{color}""#);
+                }
+                let content = escape(&run.text);
+                let _ = if attributes.is_empty() {
+                    write!(svg, "{content}")
+                } else {
+                    write!(svg, "<tspan{attributes}>{content}</tspan>")
+                };
+            }
+            svg.push_str("</text>");
         }
     };
     if t.shadow {
-        draw(t.size * 0.05, r##"fill="#000000" fill-opacity="0.55""##);
+        draw(
+            t.size * 0.05,
+            r##"fill="#000000" fill-opacity="0.55""##,
+            "fill",
+            0.55,
+            None,
+        );
     }
     if t.stroke_width > 0.0 && !t.stroke_color.is_empty() {
         // Half of a stroke lies inside the glyph and is covered by the fill drawn on top.
@@ -140,9 +315,18 @@ pub fn text(t: &TextProps) -> Drawing {
                 t.stroke_color,
                 t.stroke_width * 2.0
             ),
+            "stroke",
+            1.0,
+            None,
         );
     }
-    draw(0.0, &format!(r#"fill="{}""#, t.color));
+    draw(
+        0.0,
+        &format!(r#"fill="{}""#, t.color),
+        "fill",
+        1.0,
+        Some(&t.highlight_color),
+    );
     svg.push_str("</svg>");
     Drawing {
         markup: svg,
@@ -330,4 +514,58 @@ pub fn data_url(markup: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn look(animation: TextAnimation, at: f64) -> Vec<(String, f64, bool)> {
+        let t = TextProps {
+            animation,
+            animation_ms: 1000,
+            highlight_color: "#ffe000".into(),
+            ..Default::default()
+        };
+        // Words of 3, 4 and 2 letters take 4, 5 and 3 twelfths of the clip.
+        let lines = runs(&t, &["one four", "ab"], at, 1200);
+        let runs = lines.into_iter().flatten();
+        runs.map(|r| (r.text, r.opacity, r.highlighted)).collect()
+    }
+
+    #[test]
+    fn words_light_up_and_appear_when_they_are_spoken() {
+        let run = |t: &str, opacity: f64, lit: bool| (t.to_string(), opacity, lit);
+        assert_eq!(
+            look(TextAnimation::None, 500.0),
+            [
+                run("one ", 1.0, false),
+                run("four", 1.0, true),
+                run("ab", 1.0, false)
+            ]
+        );
+        assert_eq!(
+            look(TextAnimation::Spoken, 450.0),
+            [
+                run("one ", 1.0, false),
+                run("four", 1.0, true),
+                run("ab", 0.0, false)
+            ]
+        );
+        let last = look(TextAnimation::Spoken, 899.0).pop();
+        assert_eq!(last, Some(run("ab", 0.0, false)));
+        let last = look(TextAnimation::Spoken, 901.0).pop();
+        assert_eq!(last, Some(run("ab", 1.0, true)));
+    }
+
+    #[test]
+    fn typing_shows_one_letter_after_the_other() {
+        let visible = |at: f64| -> String {
+            let runs = look(TextAnimation::Typewriter, at).into_iter();
+            runs.filter(|r| r.1 > 0.0).map(|r| r.0).collect()
+        };
+        assert_eq!(visible(0.0).trim(), "");
+        assert_eq!(visible(555.6), "one fo");
+        assert_eq!(visible(1000.0), "one fourab");
+    }
 }
