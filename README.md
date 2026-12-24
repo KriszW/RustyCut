@@ -3,13 +3,41 @@
 An AI-assisted video editor for desktop, web and phone, with a server you host yourself.
 
 - **Two kinds of projects:** vertical 9:16 for Shorts, Reels and TikTok, and standard 16:9.
-- **Edit directly:** drag, scale and rotate on the picture; trim, split and layer on the timeline;
-  keyframes, transitions, colour looks, text, shapes and sound.
+- **Edit directly:** drag, scale and rotate on the picture; trim, split and layer on the timeline.
+  [Everything it can do](#editing).
 - **Say what you want:** the assistant edits with natural language and can use *skills*.
 - **Smart edit and Reels (preview):** build a first cut from raw footage, or find the best moments
   of a long video. The results are normal sequences that you can keep editing.
 - **Work together:** everybody sees each other's edits, selection and pointer live.
 - **Open for agents:** an MCP server and a command line do everything without a window.
+
+## Editing
+
+| | |
+|---|---|
+| **Timeline** | Any number of tracks, several selected clips at once, copy and paste (also only the look), snapping, markers, waveforms, trimming to the playhead, several sequences per project |
+| **Picture** | Position, scale, rotation, crop, mirroring, alignment, opacity, 9 blend modes, masks in 9 shapes with soft edges, green screen with spill removal |
+| **Colour** | Brightness, contrast, saturation, hue, warmth, tint, shadows, highlights, fade, sharpness, blur, vignette, and 11 ready-made looks |
+| **Motion** | Keyframes for position, scale, rotation, opacity and volume with 6 kinds of movement; 13 ways to enter and leave; ready-made zooms, pans, pulse and shake |
+| **Text** | 8 fonts, outline, shadow, box, spacing; typed, fading, rising and spoken words; highlight for the word that is being said; automatic captions in 5 styles; 9 shapes |
+| **Sound** | Volume, fades, detaching from video, voice recording, noise removal, clear voice, even loudness, music that gets quiet under speech |
+| **Clip tools** | Speed, reverse, freeze frame, stabilise, smooth slow motion, remove silences, split at scenes, mark beats, blurred background |
+| **Export** | MP4, WebM, GIF, MP3 and WAV, from 480p to 4K and 15 to 60 frames per second |
+
+Tools that calculate new media, such as *Reverse*, save it as a new file in the project. The original
+stays as it is.
+
+| Key | | Key | |
+|---|---|---|---|
+| Space, K | Play and pause | Ctrl+C, X, V | Copy, cut, paste |
+| S | Split at the playhead | Ctrl+Shift+V | Paste only the look |
+| Q, W | Cut off what is before or after the playhead | Ctrl+D | Duplicate |
+| M | Add a marker | Ctrl+A | Select everything |
+| Left, Right | One frame; with Shift one second | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
+| Up, Down | Previous or next cut or marker | Delete | Delete; with Shift the gap closes |
+
+Shift+click adds a clip to the selection, and dragging on an empty part of the timeline selects
+everything inside the rectangle.
 
 ## Run your own server
 
@@ -119,7 +147,9 @@ rustycut smart-edit trip                      # build a rough cut
 rustycut reels trip --options '{"count": 5}'
 rustycut assistant trip "/color-grade make it warm"
 rustycut frame trip --at 1500 -o frame.png
+rustycut clip-tool trip '{"tool": "remove_silences", "clip_id": "clip_1"}'
 rustycut export trip -o trip.mp4
+rustycut export trip --format gif --size 360 -o trip.gif
 ```
 
 `rustycut --help` lists everything. The assistant needs `RUSTYCUT_LLM_BASE_URL`,
@@ -161,4 +191,6 @@ cd backend && pip install -e . --group dev && pytest
   words and natural breaks. It cannot predict views.
 - HDR footage is not converted, so its colours look flat.
 - The server runs as a single process. That is enough for a team, not for a public service.
+- Sharpness looks a little stronger in the preview than in the export, because the preview is smaller.
+- Recording a voice needs HTTPS or `localhost`, because browsers block the microphone elsewhere.
 - In the preview, sound is not louder than 100 %. The export applies volumes up to 200 %.
