@@ -90,7 +90,7 @@ async def _clean_up(app: App) -> None:
                 if file.name not in active and file.stat().st_mtime < time.time() - 3600:
                     file.unlink(missing_ok=True)
             oldest = time.time() - app.settings.export_days * 86400
-            for file in app.settings.exports_dir.glob("*.mp4"):
+            for file in app.settings.exports_dir.iterdir():
                 if file.stat().st_mtime < oldest:
                     file.unlink(missing_ok=True)
         except Exception:

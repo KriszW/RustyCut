@@ -55,6 +55,56 @@ def test_upload_edit_and_export(anna: Person, video: Path, tmp_path: Path):
     assert not folder.exists()
 
 
+def test_clip_tools_add_files_that_can_be_played_at_once(anna: Person, video: Path):
+    project = anna.create_project("horizontal")
+    with anna.live(project) as a:
+        asset = anna.upload(project, video)
+        a.receive("applied")
+        media = {"type": "media", "asset_id": asset["id"], "source_in_ms": 1000}
+        clip = {"id": "c", "start_ms": 0, "duration_ms": 1000, "content": media}
+        a.apply({"op": "add_clip", "track_id": first_track(a.project), "clip": clip})
+        a.receive("applied")
+
+        job = anna.finish_job(project, "clip_tool", tool="reverse", clip_id="c")
+        assert job["status"] == "done", job
+        (added,) = job["result"]["assets"]
+        # The file is there for everybody before the edit is made.
+        assert a.receive("applied")["command"] == {"op": "add_asset", "asset": added}
+        a.apply(job["result"]["command"])
+        assert a.receive("applied")["command"]["patch"]["asset_id"] == added["id"]
+    state = wait_for(
+        lambda: anna.request("GET", f"/projects/{project}")["media"],
+        lambda media: all(m["status"] != "preparing" for m in media),
+    )
+    assert {m["asset_id"]: m["status"] for m in state} == {
+        asset["id"]: "ready",
+        added["id"]: "ready",
+    }
+    waveform = anna.client.get(media_link(anna, project, added["id"], "waveform")).content
+    assert abs(len(waveform) - 50) <= 3
+    assert min(waveform[5:45]) > 10
+
+    job = anna.finish_job(project, "clip_tool", tool="split_scenes", clip_id="nope")
+    assert (job["status"], job["error"]) == ("failed", "clip not found: nope")
+
+
+def test_sound_can_be_exported_alone(anna: Person, video: Path):
+    project = anna.create_project("horizontal")
+    with anna.live(project) as a:
+        asset = anna.upload(project, video)
+        clip = {"start_ms": 0, "duration_ms": 1000}
+        clip["content"] = {"type": "media", "asset_id": asset["id"]}
+        a.apply({"op": "add_clip", "track_id": first_track(a.project), "clip": clip})
+        a.receive("applied")
+    job = anna.finish_job(project, "export", format="mp3")
+    query = anna.request("GET", f"/projects/{project}")["media_query"]
+    answer = anna.client.get(f"/api/projects/{project}/jobs/{job['id']}/file?{query}")
+    assert answer.headers["content-type"] == "audio/mpeg"
+    assert 'filename="Holiday.mp3"' in answer.headers["content-disposition"]
+    job = anna.finish_job(project, "export", format="../x")
+    assert job["error"] == "this export format is not known"
+
+
 def test_media_links_cannot_be_forged_or_reused(anna: Person, video: Path):
     mine, other = anna.create_project(), anna.create_project()
     asset = anna.upload(mine, video)

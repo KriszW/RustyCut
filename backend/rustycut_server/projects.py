@@ -10,6 +10,7 @@ from sqlalchemy import select
 from .actors import Disconnect
 from .deps import AppState, CurrentUser, Db, Editor, Owner, Viewer
 from .engine import Engine, EngineError
+from .jobs import EXPORT_TYPES, export_file
 from .models import Job, MediaFile, Member, Project, User, now
 from .schemas import (
     JobIn,
@@ -93,7 +94,8 @@ async def delete_project(app: AppState, db: Db, access: Owner) -> None:
     await db.delete(access.project)
     await db.commit()
     for job_id in exports:
-        (app.settings.exports_dir / f"{job_id}.mp4").unlink(missing_ok=True)
+        if file := export_file(app.settings, job_id):
+            file.unlink(missing_ok=True)
     folder = app.settings.projects_dir / project_id
     await asyncio.to_thread(shutil.rmtree, folder, ignore_errors=True)
 
@@ -167,7 +169,10 @@ async def _job(db: Db, access: Viewer, job_id: str) -> Job:
 async def list_jobs(db: Db, access: Viewer) -> list[JobOut]:
     jobs = await db.scalars(
         select(Job)
-        .where(Job.project_id == access.project.id, Job.kind != "assistant")
+        .where(
+            Job.project_id == access.project.id,
+            Job.kind.not_in(["assistant", "clip_tool"]),
+        )
         .order_by(Job.created_at.desc())
         .limit(20)
     )
@@ -193,9 +198,13 @@ async def download_export(
     job = await db.get(Job, job_id)
     if job is None or job.project_id != project_id or job.kind != "export" or job.status != "done":
         raise HTTPException(404, "Export not found.")
-    file = app.settings.exports_dir / f"{job.id}.mp4"
-    if not file.is_file():
+    file = export_file(app.settings, job.id)
+    if file is None:
         raise HTTPException(410, "This export was cleaned up. Export the video again.")
     project = await db.get(Project, project_id)
     name = "".join(c for c in (project.name if project else "") if c.isalnum() or c in " -_")
-    return FileResponse(file, media_type="video/mp4", filename=f"{name.strip() or 'video'}.mp4")
+    return FileResponse(
+        file,
+        media_type=EXPORT_TYPES[file.suffix[1:]],
+        filename=f"{name.strip() or 'video'}{file.suffix}",
+    )

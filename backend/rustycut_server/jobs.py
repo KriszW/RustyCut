@@ -19,6 +19,19 @@ log = logging.getLogger(__name__)
 
 LABELS = {"smart_edit": "Smart edit", "reels": "Reels"}
 
+EXPORT_TYPES = {
+    "mp4": "video/mp4",
+    "webm": "video/webm",
+    "gif": "image/gif",
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+}
+
+
+def export_file(settings: Settings, job_id: str) -> Path | None:
+    """The finished export of a job, unless it was cleaned up."""
+    return next(settings.exports_dir.glob(f"{job_id}.*"), None)
+
 
 class JobRunner:
     def __init__(
@@ -94,6 +107,8 @@ class JobRunner:
                     str(cache / f"{asset_id}-thumbnail.jpg"),
                     "--proxy",
                     str(cache / f"{asset_id}-proxy.mp4"),
+                    "--waveform",
+                    str(cache / f"{asset_id}-waveform"),
                 )
             status = "ready"
         except EngineError:
@@ -104,6 +119,25 @@ class JobRunner:
                 update(MediaFile)
                 .where(MediaFile.project_id == project_id, MediaFile.asset_id == asset_id)
                 .values(status=status)
+            )
+
+    async def _add_media(self, project_id: str, assets: list[dict[str, Any]]) -> None:
+        """Makes files that a tool wrote into the project folder part of the project."""
+        folder = self._settings.projects_dir / project_id
+        for asset in assets:
+            async with self._sessions.begin() as db:
+                db.add(
+                    MediaFile(
+                        asset_id=asset["id"],
+                        project_id=project_id,
+                        path=asset["path"],
+                        kind=asset["kind"],
+                    )
+                )
+            command = {"op": "add_asset", "asset": asset}
+            await self._actors.ask(project_id, Apply(command=command, author="Clip tool"))
+            self.prepare_media(
+                project_id, asset["id"], folder / asset["path"], folder / ".rustycut"
             )
 
     async def _run(self, job_id: str, project_id: str, kind: str, options: dict[str, Any]) -> None:
@@ -147,14 +181,19 @@ class JobRunner:
             stdin = None
             match kind:
                 case "export":
-                    output = self._settings.exports_dir / f"{job_id}.mp4"
+                    extension = options.get("format") or "mp4"
+                    if extension not in EXPORT_TYPES:
+                        raise EngineError("this export format is not known")
+                    output = self._settings.exports_dir / f"{job_id}.{extension}"
                     arguments = ["export", *target, "--output", str(output)]
-                    for name in ("sequence", "quality"):
+                    for name in ("sequence", "quality", "format", "size", "fps"):
                         if value := options.get(name):
                             arguments.append(f"--{name}={value}")
                 case "assistant":
                     arguments = ["assistant", *target, "-"]
                     stdin = json.dumps(options)
+                case "clip_tool":
+                    arguments = ["clip-tool", *target, json.dumps(options)]
                 case "smart_edit":
                     arguments = ["smart-edit", *target, "--options", json.dumps(options)]
                 case _:
@@ -173,7 +212,8 @@ class JobRunner:
                 await writer
         if kind == "export":
             return None
-        if kind == "assistant":
+        if kind in ("assistant", "clip_tool"):
+            await self._add_media(project_id, result["assets"])
             # The client applies the edits itself, which makes them part of its undo history.
             return result
         await self._actors.ask(project_id, Apply(command=result["command"], author=LABELS[kind]))

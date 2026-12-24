@@ -207,7 +207,7 @@ async def _finish(app: App, db: Db, access: Access, upload: Upload) -> dict:
 async def serve_media(
     project_id: str,
     asset_id: str,
-    variant: Literal["original", "proxy", "thumbnail"],
+    variant: Literal["original", "proxy", "thumbnail", "waveform"],
     expires: int,
     signature: str,
     app: AppState,
@@ -224,6 +224,8 @@ async def serve_media(
     match variant:
         case "thumbnail":
             file, media_type = cache / f"{asset_id}-thumbnail.jpg", "image/jpeg"
+        case "waveform":
+            file, media_type = cache / f"{asset_id}-waveform", "application/octet-stream"
         case "proxy" if media.kind != "image":
             file, media_type = cache / f"{asset_id}-proxy.mp4", "video/mp4"
         case _:

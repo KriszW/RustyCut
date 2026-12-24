@@ -14,7 +14,7 @@ Email = Annotated[
 ]
 Password = Annotated[str, StringConstraints(min_length=10, max_length=200)]
 Role = Literal["editor", "viewer"]
-JobKind = Literal["export", "smart_edit", "reels", "assistant"]
+JobKind = Literal["export", "smart_edit", "reels", "assistant", "clip_tool"]
 
 
 class Out(BaseModel):
