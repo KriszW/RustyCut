@@ -52,8 +52,13 @@ pub enum Command {
     UpdateAsset { asset: Asset },
     /// Forget a media file. It must not be used by any clip.
     RemoveAsset { asset_id: String },
-    /// Add a sequence (a separate timeline in the same project).
-    AddSequence { sequence: Sequence },
+    /// Add a sequence (a separate timeline in the same project). Without an index it goes to the
+    /// end. The sequence with index 0 is the main video.
+    AddSequence {
+        sequence: Sequence,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
     /// Remove a sequence. The last one cannot be removed.
     RemoveSequence { sequence_id: String },
     /// Change the name, size, frame rate or background of a sequence.
@@ -202,7 +207,7 @@ impl Command {
         match self {
             Command::Batch { commands, .. } => commands.iter_mut().for_each(Command::assign_ids),
             Command::AddAsset { asset } => fill(&mut asset.id, "ast"),
-            Command::AddSequence { sequence } => {
+            Command::AddSequence { sequence, .. } => {
                 fill(&mut sequence.id, "seq");
                 sequence.tracks.iter_mut().for_each(fill_track);
             }
@@ -214,7 +219,62 @@ impl Command {
     }
 }
 
+/// Whether a clip has to fit its source file.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Check,
+    /// Files can be replaced by shorter ones at any time. A clip that has become too long shows its
+    /// last frame, and it must still be possible to open the project and to move the clip.
+    Trust,
+}
+
+/// Cuts a clip in two at a position inside it.
+fn split(clip: &Clip, at_ms: Ms, new_id: &str) -> (Clip, Clip) {
+    let left_len = at_ms - clip.start_ms;
+    let mut right = clip.clone();
+    right.id = new_id.to_string();
+    right.start_ms = at_ms;
+    right.duration_ms = clip.duration_ms - left_len;
+    right.transition = None;
+    right.fade_in_ms = 0;
+    right.audio.fade_in_ms = 0;
+    shift_source(&mut right, left_len);
+    let mut left = clip.clone();
+    left.duration_ms = left_len;
+    left.fade_out_ms = 0;
+    left.audio.fade_out_ms = 0;
+    (left, right)
+}
+
 impl Project {
+    /// Checks a project that was read from a file or sent by somebody else, which can contain
+    /// anything.
+    pub fn checked(self) -> Result<Project> {
+        let mut project = Project {
+            assets: Vec::new(),
+            sequences: Vec::new(),
+            skills: Vec::new(),
+            ..self
+        };
+        check_name(&project.name)?;
+        for skill in self.skills {
+            project.apply(&Command::SaveSkill { skill })?;
+        }
+        for asset in self.assets {
+            project.apply(&Command::AddAsset { asset })?;
+        }
+        for sequence in self.sequences {
+            project.apply(&Command::AddSequence {
+                sequence,
+                index: None,
+            })?;
+        }
+        if project.sequences.is_empty() {
+            return invalid("the project has no sequences");
+        }
+        Ok(project)
+    }
+
     /// Applies a command and returns its inverse. On error the project is unchanged.
     pub fn apply(&mut self, command: &Command) -> Result<Command> {
         if let Command::Batch { label, commands } = command {
@@ -258,6 +318,13 @@ impl Project {
             }
             Command::UpdateAsset { asset } => {
                 check_asset(asset)?;
+                if self
+                    .assets
+                    .iter()
+                    .any(|a| a.id != asset.id && a.path == asset.path)
+                {
+                    return invalid(format!("{} is already in the project", asset.path));
+                }
                 let slot = self
                     .assets
                     .iter_mut()
@@ -290,7 +357,7 @@ impl Project {
                     asset: self.assets.remove(index),
                 })
             }
-            Command::AddSequence { sequence } => {
+            Command::AddSequence { sequence, index } => {
                 check_id(&sequence.id)?;
                 if self.sequence(&sequence.id).is_some() {
                     return invalid("a sequence with this id already exists");
@@ -312,7 +379,8 @@ impl Project {
                 if ids.len() != total {
                     return invalid("ids inside the sequence are not unique");
                 }
-                self.sequences.push(sequence.clone());
+                let index = index.unwrap_or(usize::MAX).min(self.sequences.len());
+                self.sequences.insert(index, sequence.clone());
                 Ok(Command::RemoveSequence {
                     sequence_id: sequence.id.clone(),
                 })
@@ -328,6 +396,7 @@ impl Project {
                     .ok_or_else(|| EditError::NotFound("sequence", sequence_id.clone()))?;
                 Ok(Command::AddSequence {
                     sequence: self.sequences.remove(index),
+                    index: Some(index),
                 })
             }
             Command::UpdateSequence {
@@ -419,7 +488,7 @@ impl Project {
             Command::AddClip { track_id, clip } => {
                 let (s, t) = self.locate_track(track_id)?;
                 self.check_new_clip_id(&clip.id)?;
-                self.check_clip(clip, self.sequences[s].tracks[t].kind)?;
+                self.check_clip(clip, self.sequences[s].tracks[t].kind, Source::Check)?;
                 insert_clip(&mut self.sequences[s].tracks[t], clip.clone())?;
                 Ok(Command::RemoveClip {
                     clip_id: clip.id.clone(),
@@ -471,7 +540,7 @@ impl Project {
                 let mut clip = self.sequences[s].tracks[t].clips[c].clone();
                 let old_start = clip.start_ms;
                 clip.start_ms = *start_ms;
-                self.check_clip(&clip, self.sequences[s].tracks[target].kind)?;
+                self.check_clip(&clip, self.sequences[s].tracks[target].kind, Source::Trust)?;
                 check_space(&self.sequences[s].tracks[target], &clip)?;
                 let old_track = self.sequences[s].tracks[t].id.clone();
                 self.sequences[s].tracks[t].clips.remove(c);
@@ -512,20 +581,9 @@ impl Project {
                         clip.end_ms()
                     ));
                 }
-                let mut right = clip.clone();
-                let left_len = *at_ms - clip.start_ms;
-                right.id = new_clip_id.clone();
-                right.start_ms = *at_ms;
-                right.duration_ms = clip.duration_ms - left_len;
-                right.transition = None;
-                right.fade_in_ms = 0;
-                right.audio.fade_in_ms = 0;
-                shift_source(&mut right, left_len);
+                let (left, right) = split(clip, *at_ms, new_clip_id);
                 let track = &mut self.sequences[s].tracks[t];
-                let left = &mut track.clips[c];
-                left.duration_ms = left_len;
-                left.fade_out_ms = 0;
-                left.audio.fade_out_ms = 0;
+                track.clips[c] = left;
                 track.clips.insert(c + 1, right);
                 Ok(Command::JoinClip {
                     clip_id: clip_id.clone(),
@@ -543,21 +601,22 @@ impl Project {
                     Some(r) if r.id == *next_clip_id => r.clone(),
                     _ => return invalid("the clips are not next to each other"),
                 };
-                if right.start_ms != left.end_ms() || !continues(left, &right) {
-                    return invalid("the second clip does not continue the first one");
+                let mut whole = left.clone();
+                whole.duration_ms += right.duration_ms;
+                whole.fade_out_ms = right.fade_out_ms;
+                whole.audio.fade_out_ms = right.audio.fade_out_ms;
+                // Joining must not throw away what somebody did to one of the halves.
+                if split(&whole, right.start_ms, &right.id) != (left.clone(), right.clone()) {
+                    return invalid("the two parts were changed since the clip was split");
                 }
-                let split = Command::SplitClip {
+                let track = &mut self.sequences[s].tracks[t];
+                track.clips[c] = whole;
+                track.clips.remove(c + 1);
+                Ok(Command::SplitClip {
                     clip_id: clip_id.clone(),
                     at_ms: right.start_ms,
                     new_clip_id: next_clip_id.clone(),
-                };
-                let track = &mut self.sequences[s].tracks[t];
-                track.clips.remove(c + 1);
-                let left = &mut track.clips[c];
-                left.duration_ms += right.duration_ms;
-                left.fade_out_ms = right.fade_out_ms;
-                left.audio.fade_out_ms = right.audio.fade_out_ms;
-                Ok(split)
+                })
             }
             Command::SetTransform { clip_id, patch } => self.edit_clip(clip_id, |clip| {
                 Ok(Command::SetTransform {
@@ -682,7 +741,7 @@ impl Project {
         clip.duration_ms = duration
             .unwrap_or_else(|| (old_duration as f64 * old_speed / speed).round() as Ms)
             .max(1);
-        self.check_clip(&clip, kind)?;
+        self.check_clip(&clip, kind, Source::Check)?;
         let delta = clip.duration_ms - old_duration;
         let track = &mut self.sequences[s].tracks[t];
         track.clips[c] = clip;
@@ -706,7 +765,14 @@ impl Project {
         let mut clip = self.sequences[s].tracks[t].clips[c].clone();
         let inverse = edit(&mut clip)?;
         let track = &self.sequences[s].tracks[t];
-        self.check_clip(&clip, track.kind)?;
+        let old = &track.clips[c];
+        let same_source = clip.media() == old.media() && clip.duration_ms <= old.duration_ms;
+        let source = if same_source {
+            Source::Trust
+        } else {
+            Source::Check
+        };
+        self.check_clip(&clip, track.kind, source)?;
         check_space(track, &clip)?;
         let track = &mut self.sequences[s].tracks[t];
         track.clips[c] = clip;
@@ -751,10 +817,15 @@ impl Project {
         if self.locate_track(&track.id).is_ok() {
             return invalid(format!("track id {} is already used", track.id));
         }
+        let mut ids: Vec<&str> = track.clips.iter().map(|c| c.id.as_str()).collect();
+        ids.sort_unstable();
+        if ids.windows(2).any(|w| w[0] == w[1]) {
+            return invalid("clip ids on the track are not unique");
+        }
         let mut end = 0;
         for clip in &track.clips {
             self.check_new_clip_id(&clip.id)?;
-            self.check_clip(clip, track.kind)?;
+            self.check_clip(clip, track.kind, Source::Trust)?;
             if clip.start_ms < end {
                 return invalid("clips on a track must be sorted and must not overlap");
             }
@@ -763,7 +834,7 @@ impl Project {
         Ok(())
     }
 
-    fn check_clip(&self, clip: &Clip, track: TrackKind) -> Result<()> {
+    fn check_clip(&self, clip: &Clip, track: TrackKind, source: Source) -> Result<()> {
         if clip.start_ms < 0 {
             return invalid("a clip cannot start before 0");
         }
@@ -827,7 +898,7 @@ impl Project {
             }
         }
         match &clip.content {
-            ClipContent::Media(m) => self.check_media(clip, m, track),
+            ClipContent::Media(m) => self.check_media(clip, m, track, source),
             _ if track == TrackKind::Audio => {
                 invalid("text and shapes cannot be placed on an audio track")
             }
@@ -856,19 +927,28 @@ impl Project {
         }
     }
 
-    fn check_media(&self, clip: &Clip, m: &MediaProps, track: TrackKind) -> Result<()> {
+    fn check_media(
+        &self,
+        clip: &Clip,
+        m: &MediaProps,
+        track: TrackKind,
+        source: Source,
+    ) -> Result<()> {
         let asset = self
             .asset(&m.asset_id)
             .ok_or_else(|| EditError::NotFound("asset", m.asset_id.clone()))?;
         range("speed", m.speed, 0.1, 10.0)?;
+        if m.source_in_ms < 0 {
+            return invalid("the clip would start before the beginning of the file");
+        }
+        if source == Source::Trust {
+            return Ok(());
+        }
         if track == TrackKind::Audio && !asset.has_audio {
             return invalid(format!("{} has no sound", asset.name));
         }
         if track == TrackKind::Visual && asset.kind == AssetKind::Audio {
             return invalid(format!("{} belongs on an audio track", asset.name));
-        }
-        if m.source_in_ms < 0 {
-            return invalid("the clip would start before the beginning of the file");
         }
         if asset.kind != AssetKind::Image {
             let end = m.source_in_ms as f64 + clip.duration_ms as f64 * m.speed;
@@ -896,16 +976,6 @@ fn shift_source(clip: &mut Clip, delta: Ms) {
     }
     for k in &mut clip.keyframes {
         k.at_ms -= delta;
-    }
-}
-
-fn continues(left: &Clip, right: &Clip) -> bool {
-    match (&left.content, &right.content) {
-        (ClipContent::Media(a), ClipContent::Media(b)) => {
-            let expected = a.source_in_ms + (left.duration_ms as f64 * a.speed).round() as Ms;
-            a.asset_id == b.asset_id && a.speed == b.speed && (expected - b.source_in_ms).abs() <= 2
-        }
-        (a, b) => a == b,
     }
 }
 
@@ -1068,6 +1138,11 @@ mod tests {
         add(&mut p, &track, "c", 8000, 1000, 0);
         let overlay = p.sequences[0].tracks[1].id.clone();
         let seq = p.sequences[0].id.clone();
+        p.apply(&Command::AddSequence {
+            sequence: Sequence::new("Second", ProjectKind::Vertical),
+            index: None,
+        })
+        .unwrap();
         p.apply(
             &serde_json::from_str(
                 r#"{"op":"save_skill","skill":{"name":"b","description":"d","instructions":"i"}}"#,
@@ -1094,6 +1169,7 @@ mod tests {
             r#"{"op":"set_transition","clip_id":"b","transition":{"kind":"fade","duration_ms":400}}"#.into(),
             r#"{"op":"set_keyframes","clip_id":"a","keyframes":[{"property":"x","at_ms":0,"value":0}]}"#.into(),
             format!(r#"{{"op":"remove_track","track_id":"{track}"}}"#),
+            format!(r#"{{"op":"remove_sequence","sequence_id":"{seq}"}}"#),
             format!(r#"{{"op":"move_track","track_id":"{track}","index":2}}"#),
             format!(r#"{{"op":"update_track","track_id":"{track}","locked":true}}"#),
             format!(r#"{{"op":"update_sequence","sequence_id":"{seq}","width":1080,"fps":60}}"#),
@@ -1190,5 +1266,65 @@ mod tests {
         assert_eq!(t.free_start(2400, 600, None), 3500);
         assert_eq!(t.free_start(100, 900, None), 100);
         assert_eq!(t.free_start(1100, 1000, Some("a")), 1100);
+    }
+
+    #[test]
+    fn a_shorter_source_file_does_not_lock_people_out() {
+        let (mut p, track) = setup();
+        add(&mut p, &track, "a", 0, 8000, 2000);
+        let mut asset = p.assets[0].clone();
+        asset.duration_ms = 5000;
+        asset.has_audio = false;
+        p.apply(&Command::UpdateAsset { asset }).unwrap();
+        let mut p = p.checked().unwrap();
+        for edit in [
+            r#"{"op":"move_clip","clip_id":"a","start_ms":500}"#,
+            r#"{"op":"set_transform","clip_id":"a","patch":{"x":0.1}}"#,
+            r#"{"op":"trim_clip","clip_id":"a","start_ms":500,"duration_ms":7000}"#,
+        ] {
+            p.apply(&serde_json::from_str(edit).unwrap()).unwrap();
+        }
+        let longer = r#"{"op":"trim_clip","clip_id":"a","start_ms":500,"duration_ms":7500}"#;
+        assert!(p.apply(&serde_json::from_str(longer).unwrap()).is_err());
+    }
+
+    #[test]
+    fn undoing_a_split_never_discards_later_changes() {
+        let (mut p, track) = setup();
+        add(&mut p, &track, "a", 0, 4000, 0);
+        let split = r#"{"op":"split_clip","clip_id":"a","at_ms":1500,"new_clip_id":"b"}"#;
+        let undo = p.apply(&serde_json::from_str(split).unwrap()).unwrap();
+        let colour = r#"{"op":"set_effects","clip_id":"b","patch":{"saturation":0}}"#;
+        let undo_colour = p.apply(&serde_json::from_str(colour).unwrap()).unwrap();
+        assert!(p.apply(&undo).is_err());
+        p.apply(&undo_colour).unwrap();
+        p.apply(&undo).unwrap();
+        assert_eq!(p.find_clip("a").unwrap().2.duration_ms, 4000);
+    }
+
+    #[test]
+    fn duplicate_ids_and_paths_are_rejected() {
+        let (mut p, _) = setup();
+        let mut track = Track::new("t", TrackKind::Visual);
+        for start in [0, 1000] {
+            let mut clip = Clip::new(start, 500, ClipContent::Shape(ShapeProps::default()));
+            clip.id = "same".into();
+            track.clips.push(clip);
+        }
+        let sequence_id = p.sequences[0].id.clone();
+        let command = Command::AddTrack {
+            sequence_id,
+            track,
+            index: None,
+        };
+        assert!(p.apply(&command).is_err());
+        let mut other = p.assets[0].clone();
+        (other.id, other.path) = ("other".into(), "b.mp4".into());
+        p.apply(&Command::AddAsset {
+            asset: other.clone(),
+        })
+        .unwrap();
+        other.path = "a.mp4".into();
+        assert!(p.apply(&Command::UpdateAsset { asset: other }).is_err());
     }
 }

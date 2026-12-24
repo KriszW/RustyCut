@@ -832,6 +832,7 @@ mod tests {
         p.assets = assets.iter().map(|a| (*a).clone()).collect();
         p.apply(&Command::AddSequence {
             sequence: seq.clone(),
+            index: None,
         })
         .unwrap();
     }

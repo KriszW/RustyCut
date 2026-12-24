@@ -48,6 +48,7 @@ impl Workspace {
             redo: Vec::new(),
             log: Vec::new(),
         };
+        ws.folder.clean_up();
         ws.rescan()?;
         Ok(ws)
     }
@@ -115,9 +116,14 @@ impl Workspace {
     fn update<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let _lock = self.persistent.then(|| self.folder.lock()).transpose()?;
         self.reload_if_changed()?;
-        let result = change(self)?;
-        self.save()?;
-        Ok(result)
+        let (project, edits) = (self.project.clone(), self.log.len());
+        let result = change(self).and_then(|result| self.save().map(|()| result));
+        if result.is_err() {
+            // Otherwise an edit that was reported as failed would be saved with the next one.
+            self.project = project;
+            self.log.truncate(edits);
+        }
+        result
     }
 
     fn run(&mut self, mut command: Command) -> Result<(Command, Command)> {
@@ -201,13 +207,19 @@ impl Workspace {
             &Cancel::default(),
             progress,
         )?;
-        self.apply(Command::AddSequence { sequence })
+        self.apply(Command::AddSequence {
+            sequence,
+            index: None,
+        })
     }
 
     pub fn reels(&mut self, options: &ReelOptions, progress: impl FnMut(f64)) -> Result<Command> {
         let commands = smart::reels(&self.folder, &self.project, options, progress)?
             .into_iter()
-            .map(|sequence| Command::AddSequence { sequence })
+            .map(|sequence| Command::AddSequence {
+                sequence,
+                index: None,
+            })
             .collect();
         self.apply(Command::batch("Create reels", commands))
     }

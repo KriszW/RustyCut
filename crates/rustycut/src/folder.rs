@@ -7,11 +7,14 @@ use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 pub const PROJECT_FILE: &str = "project.rustycut";
 /// Thumbnails, proxies and analysis results. Safe to delete at any time.
 const CACHE_DIR: &str = ".rustycut";
 pub const EXPORT_DIR: &str = "exports";
+const TEMP_PREFIX: &str = "temp-";
 
 #[derive(Clone, Debug)]
 pub struct Folder {
@@ -90,6 +93,35 @@ impl Folder {
         Ok(dir.join(name))
     }
 
+    /// A folder that is deleted when the result is dropped. The server sets `RUSTYCUT_TEMP_DIR` to
+    /// clean up even after a program was killed.
+    pub fn temp_dir(&self) -> Result<tempfile::TempDir> {
+        let parent = match std::env::var_os("RUSTYCUT_TEMP_DIR").filter(|p| !p.is_empty()) {
+            Some(path) => path.into(),
+            None => self.cache_path("")?,
+        };
+        tempfile::Builder::new()
+            .prefix(TEMP_PREFIX)
+            .tempdir_in(parent)
+            .map_err(io_err("creating a temporary folder"))
+    }
+
+    /// Removes temporary folders that were left behind by a crash.
+    pub fn clean_up(&self) {
+        let entries = self
+            .cache_path("")
+            .and_then(|dir| std::fs::read_dir(&dir).map_err(io_err(dir.display())));
+        for entry in entries.into_iter().flatten().flatten() {
+            let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| {
+                t.elapsed()
+                    .is_ok_and(|age| age > Duration::from_secs(86_400))
+            });
+            if old && entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
     pub fn export_path(&self, file_name: &str) -> Result<PathBuf> {
         if file_name.contains('/') || !is_safe_relative_path(file_name) {
             return other("the export name must be a plain file name");
@@ -111,8 +143,7 @@ impl Folder {
             if known.is_some_and(|a| a.size_bytes == *size && !a.missing) {
                 continue;
             }
-            // A file that is still being copied cannot be read yet; the next scan picks it up.
-            let Ok(mut asset) = media::probe(&self.root.join(path), path) else {
+            let Some(mut asset) = probe_once(&self.root.join(path), path) else {
                 continue;
             };
             commands.push(match known {
@@ -133,9 +164,8 @@ impl Folder {
                 commands.push(Command::UpdateAsset { asset: gone });
             }
         }
-        for c in &commands {
-            project.apply(c)?;
-        }
+        // One odd file must not keep the rest of the project from working.
+        commands.retain(|c| project.apply(c).is_ok());
         Ok(commands)
     }
 
@@ -230,8 +260,8 @@ impl Folder {
             None => Analysis::measure(&source, asset)?,
         };
         if let Some(model) = model.filter(|_| asset.has_audio) {
-            let dir = self.cache_path("")?;
-            analysis.transcript = Some(crate::transcribe::transcribe(&source, model, &dir)?);
+            let temp = self.temp_dir()?;
+            analysis.transcript = Some(crate::transcribe::transcribe(&source, model, temp.path())?);
         }
         let json = serde_json::to_vec(&analysis).expect("analysis serialises");
         std::fs::write(&path, json).map_err(io_err(path.display()))?;
@@ -245,32 +275,25 @@ pub fn parse_project(json: &str) -> Result<Project> {
     if project.schema_version > SCHEMA_VERSION {
         return other("this project was made with a newer version of RustyCut");
     }
-    if project.sequences.is_empty() {
-        return other("the project file is damaged: it has no sequences");
+    Ok(project.checked()?)
+}
+
+/// Reads a file unless that failed before. The app scans every second or so, and a damaged file
+/// should not be examined each time. A file that is still being copied changes, so it is retried.
+fn probe_once(file: &Path, relative: &str) -> Option<Asset> {
+    type Failed = HashSet<(PathBuf, u64, Option<SystemTime>)>;
+    static FAILED: Mutex<Option<Failed>> = Mutex::new(None);
+    let info = std::fs::metadata(file).ok()?;
+    let key = (file.to_path_buf(), info.len(), info.modified().ok());
+    let failed = || FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+    if failed().get_or_insert_default().contains(&key) {
+        return None;
     }
-    // Replaying the parts through the normal checks rejects hand-edited or hostile files.
-    let mut checked = Project {
-        assets: Vec::new(),
-        sequences: Vec::new(),
-        skills: Vec::new(),
-        ..project.clone()
-    };
-    for skill in &project.skills {
-        checked.apply(&Command::SaveSkill {
-            skill: skill.clone(),
-        })?;
+    let asset = media::probe(file, relative).ok();
+    if asset.is_none() {
+        failed().get_or_insert_default().insert(key);
     }
-    for asset in &project.assets {
-        checked.apply(&Command::AddAsset {
-            asset: asset.clone(),
-        })?;
-    }
-    for sequence in &project.sequences {
-        checked.apply(&Command::AddSequence {
-            sequence: sequence.clone(),
-        })?;
-    }
-    Ok(checked)
+    asset
 }
 
 fn collect(root: &Path, prefix: &str, out: &mut Vec<(String, u64)>) -> Result<()> {

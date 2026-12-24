@@ -737,7 +737,7 @@ impl Session {
 fn added_sequences(command: &Command) -> Vec<String> {
     match command {
         Command::Batch { commands, .. } => commands.iter().flat_map(added_sequences).collect(),
-        Command::AddSequence { sequence } => vec![sequence.id.clone()],
+        Command::AddSequence { sequence, .. } => vec![sequence.id.clone()],
         _ => Vec::new(),
     }
 }
