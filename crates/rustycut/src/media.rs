@@ -77,7 +77,7 @@ fn program(name: &str, env: &'static str) -> PathBuf {
         .unwrap_or_else(|| file.into())
 }
 
-fn command(name: &str, env: &'static str) -> Command {
+pub(crate) fn command(name: &str, env: &'static str) -> Command {
     let mut c = Command::new(program(name, env));
     c.stdin(Stdio::null());
     #[cfg(windows)]
