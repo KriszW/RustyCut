@@ -57,6 +57,7 @@ features = [
     "Performance",
     "PointerEvent",
     "ResizeObserver",
+    "Selection",
     "Storage",
     "Url",
     "Window",

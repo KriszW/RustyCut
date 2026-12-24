@@ -50,48 +50,57 @@ pub fn move_group(seq: &Sequence, clip_ids: &[String], delta: Ms, rows: i64) -> 
     Ok(Command::batch("Move clips", commands))
 }
 
+/// A clip together with where it comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub track_id: String,
+    pub kind: TrackKind,
+    pub clip: Clip,
+}
+
 /// Puts copies of clips at `at`, keeping their distances and tracks. A track that has no room gets
 /// a new one above it. Returns the edit and the ids of the copies.
-pub fn paste(seq: &Sequence, clips: &[(String, Clip)], at: Ms) -> (Command, Vec<String>) {
-    let first = clips.iter().map(|(_, c)| c.start_ms).min().unwrap_or(0);
+pub fn paste(seq: &Sequence, clips: &[Placed], at: Ms) -> (Command, Vec<String>) {
+    let first = clips.iter().map(|p| p.clip.start_ms).min().unwrap_or(0);
     let (mut commands, mut ids) = (Vec::new(), Vec::new());
-    let mut tracks: Vec<&String> = Vec::new();
-    for (track, _) in clips {
-        if !tracks.contains(&track) {
-            tracks.push(track);
+    let mut tracks: Vec<(&String, TrackKind)> = Vec::new();
+    for p in clips {
+        if tracks.iter().all(|(id, _)| **id != p.track_id) {
+            tracks.push((&p.track_id, p.kind));
         }
     }
-    for from in tracks {
+    for (from, kind) in tracks {
         let copies: Vec<Clip> = clips
             .iter()
-            .filter(|(t, _)| t == from)
-            .map(|(_, c)| Clip {
+            .filter(|p| p.track_id == *from)
+            .map(|p| Clip {
                 id: new_id("clip"),
-                start_ms: c.start_ms - first + at,
-                ..c.clone()
+                start_ms: p.clip.start_ms - first + at,
+                ..p.clip.clone()
             })
             .collect();
         ids.extend(copies.iter().map(|c| c.id.clone()));
-        let audio = seq.track(from).map_or_else(
-            || copies.iter().all(is_sound),
-            |t| t.kind == TrackKind::Audio,
-        );
-        let kind = if audio {
-            TrackKind::Audio
-        } else {
-            TrackKind::Visual
-        };
         let has_room = |t: &&Track| {
             let free = |c: &Clip| t.free_start(c.start_ms, c.duration_ms, None) == c.start_ms;
             t.kind == kind && !t.locked && copies.iter().all(free)
         };
-        match seq.track(from).filter(has_room) {
+        // In another sequence the original track does not exist, but a similar one may have room.
+        let own = seq.track(from).filter(has_room);
+        match own.or_else(|| {
+            seq.tracks
+                .iter()
+                .find(has_room)
+                .filter(|_| seq.track(from).is_none())
+        }) {
             Some(track) => commands.extend(copies.into_iter().map(|clip| Command::AddClip {
                 track_id: track.id.clone(),
                 clip,
             })),
             None => {
-                let name = if audio { "Audio" } else { "Overlay" };
+                let name = match kind {
+                    TrackKind::Audio => "Audio",
+                    TrackKind::Visual => "Overlay",
+                };
                 let count = seq.tracks.iter().filter(|t| t.kind == kind).count();
                 let mut track = Track::new(format!("{name} {}", count + 1), kind);
                 track.clips = copies;
@@ -105,11 +114,6 @@ pub fn paste(seq: &Sequence, clips: &[(String, Clip)], at: Ms) -> (Command, Vec<
         }
     }
     (Command::batch("Paste", commands), ids)
-}
-
-/// Only a guess, for clips whose track no longer exists.
-fn is_sound(clip: &Clip) -> bool {
-    clip.media().is_some() && clip.transform == Transform::default() && clip.audio.volume != 1.0
 }
 
 /// Moves the sound of a video clip to an audio track, where it can be edited on its own.
@@ -375,8 +379,12 @@ mod tests {
     fn pasting_keeps_distances_and_finds_room() {
         let mut p = project();
         let seq = p.sequences[0].clone();
-        let copied: Vec<(String, Clip)> = [(0, 1), (1, 0), (0, 2)]
-            .map(|(t, c)| (seq.tracks[t].id.clone(), seq.tracks[t].clips[c].clone()))
+        let copied: Vec<Placed> = [(0, 1), (1, 0), (0, 2)]
+            .map(|(t, c)| Placed {
+                track_id: seq.tracks[t].id.clone(),
+                kind: seq.tracks[t].kind,
+                clip: seq.tracks[t].clips[c].clone(),
+            })
             .to_vec();
         let (command, ids) = paste(&seq, &copied, 5000);
         p.apply(&command).unwrap();
@@ -388,6 +396,29 @@ mod tests {
         let (command, _) = paste(&p.sequences[0], &copied, 0);
         p.apply(&command).unwrap();
         assert_eq!(p.sequences[0].tracks.len(), 4, "one track had no room");
+    }
+
+    #[test]
+    fn sound_stays_sound_when_it_is_pasted_into_another_sequence() {
+        let mut p = project();
+        p.apply(&detach_audio(&p, "b").unwrap()).unwrap();
+        let from = &p.sequences[0].tracks;
+        let copied = [(0, 1), (2, 0)].map(|(t, c)| Placed {
+            track_id: from[t].id.clone(),
+            kind: from[t].kind,
+            clip: from[t].clips[c].clone(),
+        });
+        p.sequences
+            .push(Sequence::new("Other", ProjectKind::Vertical));
+        let (command, _) = paste(&p.sequences[1], &copied, 0);
+        p.apply(&command).unwrap();
+        let tracks = &p.sequences[1].tracks;
+        let used: Vec<_> = tracks.iter().filter(|t| !t.clips.is_empty()).collect();
+        assert_eq!(used.len(), 2);
+        assert_eq!(
+            (used[0].kind, used[1].kind),
+            (TrackKind::Visual, TrackKind::Audio)
+        );
     }
 
     #[test]

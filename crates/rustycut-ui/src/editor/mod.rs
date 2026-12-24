@@ -324,7 +324,12 @@ fn handle_keys(session: Session) {
             (true, "y") => session.redo(),
             (true, "d") => session.duplicate(),
             (true, "a") => session.select_all(),
-            (true, "c") => session.copy(),
+            (true, "c") => {
+                let marked = window().get_selection().ok().flatten();
+                if marked.is_some_and(|m| !m.is_collapsed()) || !session.copy() {
+                    return;
+                }
+            }
             (true, "x") => session.cut(),
             (true, "v") if ev.shift_key() => session.paste_look(),
             (true, "v") => session.paste(),
@@ -338,7 +343,7 @@ fn handle_keys(session: Session) {
             (false, "arrowup") => session.jump(false),
             (false, "arrowdown") => session.jump(true),
             (false, "delete" | "backspace") => session.delete(ev.shift_key()),
-            (false, "escape") => session.selected.set(String::new()),
+            (false, "escape") => session.select(""),
             (false, "arrowleft") => session.seek(session.playhead.get_untracked() - step),
             (false, "arrowright") => session.seek(session.playhead.get_untracked() + step),
             (false, "home") => session.seek(0),

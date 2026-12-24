@@ -576,8 +576,7 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
             let in_group =
                 part == Part::Whole && group.len() > 1 && group.contains(&id.get_value());
             if !in_group {
-                session.selected.set(String::new());
-                session.selected.set(id.get_value());
+                session.select(&id.get_value());
             }
             if !session.can_edit.get_untracked() || track.with_untracked(|t| t.locked) {
                 return;
@@ -585,7 +584,6 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
             if in_group {
                 drag_group(session, id.get_value(), group, &ev, zoom);
             } else {
-                session.group.set(Vec::new());
                 drag_clip(session, id.get_value(), part, &ev, zoom);
             }
         }
@@ -604,7 +602,7 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
                 ev.prevent_default();
                 ev.stop_propagation();
                 if !selected() {
-                    session.selected.set(id.get_value());
+                    session.select(&id.get_value());
                 }
                 menus.show(Target::Clips, ev.client_x() as f64, ev.client_y() as f64);
             }
@@ -615,7 +613,7 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
             on:pointerdown=press(Part::Whole)
             on:keydown=move |ev| {
                 if ev.key() == "Enter" {
-                    session.selected.set(id.get_value());
+                    session.select(&id.get_value());
                 }
             }
         >
@@ -703,7 +701,7 @@ fn select_area(session: Session, marquee: Marquee, ev: &PointerEvent) {
     }
     let adding = ev.shift_key() || ev.ctrl_key() || ev.meta_key();
     if !adding {
-        session.selected.set(String::new());
+        session.select("");
     }
     if ev.pointer_type() != "mouse" {
         return;
@@ -933,8 +931,7 @@ fn drag_group(
             None => {
                 session.cancel_preview();
                 if !moving.get_value() {
-                    session.group.set(Vec::new());
-                    session.selected.set(pressed);
+                    session.select(&pressed);
                 }
             }
         },

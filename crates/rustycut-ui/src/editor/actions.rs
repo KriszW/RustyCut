@@ -4,6 +4,7 @@ use crate::session::Session;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use rustycut::arrange::Placed;
 use rustycut::{
     AssetKind, Clip, ClipContent, Command, EffectsPatch, Marker, Ms, TrackKind, arrange, new_id,
 };
@@ -109,6 +110,12 @@ pub const TOOLS: [ClipTool; 11] = [
 ];
 
 impl Session {
+    /// Selects one clip, or nothing with an empty id.
+    pub fn select(self, id: &str) {
+        self.group.set(Vec::new());
+        self.selected.set(id.to_string());
+    }
+
     /// Changes what is selected to exactly these clips.
     pub fn select_many(self, ids: Vec<String>) {
         let first = ids.first().cloned().unwrap_or_default();
@@ -136,14 +143,18 @@ impl Session {
         self.select_many(ids);
     }
 
-    /// The selected clips with the ids of their tracks, in the order of the timeline.
-    pub fn selected_clips(self) -> Vec<(String, Clip)> {
+    /// The selected clips in the order of the timeline.
+    pub fn selected_clips(self) -> Vec<Placed> {
         let ids = self.selection.get_untracked();
         self.sequence.with_untracked(|s| {
-            let mut clips: Vec<(String, Clip)> = Vec::new();
+            let mut clips = Vec::new();
             for track in &s.tracks {
                 let chosen = track.clips.iter().filter(|c| ids.contains(&c.id));
-                clips.extend(chosen.map(|c| (track.id.clone(), c.clone())));
+                clips.extend(chosen.map(|c| Placed {
+                    track_id: track.id.clone(),
+                    kind: track.kind,
+                    clip: c.clone(),
+                }));
             }
             clips
         })
@@ -156,8 +167,8 @@ impl Session {
         let mut commands: Vec<Command> = self
             .selected_clips()
             .iter()
-            .filter(|(_, c)| std::mem::discriminant(&c.content) == kind)
-            .map(|(_, c)| edit(c))
+            .filter(|p| std::mem::discriminant(&p.clip.content) == kind)
+            .map(|p| edit(&p.clip))
             .collect();
         if commands.len() > 1 {
             return Some(Command::batch("Change clips", commands));
@@ -210,7 +221,7 @@ impl Session {
     fn clips_at_playhead(self) -> Vec<Clip> {
         let at = self.playhead.get_untracked();
         let inside = |c: &Clip| c.start_ms < at && c.end_ms() > at;
-        let mut clips: Vec<Clip> = self.selected_clips().into_iter().map(|c| c.1).collect();
+        let mut clips: Vec<Clip> = self.selected_clips().into_iter().map(|p| p.clip).collect();
         clips.retain(inside);
         if clips.is_empty() {
             clips.extend(self.sequence.with_untracked(|s| {
@@ -224,22 +235,22 @@ impl Session {
     pub fn delete(self, ripple: bool) {
         let mut clips = self.selected_clips();
         // From the end, so that closing a gap does not get in the way of the next one.
-        clips.sort_by_key(|(_, c)| -c.start_ms);
+        clips.sort_by_key(|p| -p.clip.start_ms);
         let commands = clips
             .into_iter()
-            .map(|(_, c)| Command::RemoveClip {
-                clip_id: c.id,
+            .map(|p| Command::RemoveClip {
+                clip_id: p.clip.id,
                 ripple,
             })
             .collect();
         if self.apply_all("Delete clips", commands) {
-            self.selected.set(String::new());
+            self.select("");
         }
     }
 
     pub fn duplicate(self) {
         let clips = self.selected_clips();
-        if let [(track_id, clip)] = &clips[..] {
+        if let [Placed { track_id, clip, .. }] = &clips[..] {
             let start = self.sequence.with_untracked(|s| {
                 let track = s.track(track_id)?;
                 Some(track.free_start(clip.end_ms(), clip.duration_ms, None))
@@ -255,19 +266,22 @@ impl Session {
                 track_id,
                 clip: copy,
             }) {
-                self.selected.set(id);
+                self.select(&id);
             }
             return;
         }
-        let end = clips.iter().map(|(_, c)| c.end_ms()).max().unwrap_or(0);
+        let end = clips.iter().map(|p| p.clip.end_ms()).max().unwrap_or(0);
         self.insert_copies(&clips, end);
     }
 
-    pub fn copy(self) {
+    /// Returns whether there was something to copy.
+    pub fn copy(self) -> bool {
         let clips = self.selected_clips();
-        if !clips.is_empty() {
+        let some = !clips.is_empty();
+        if some {
             self.clipboard.set(clips);
         }
+        some
     }
 
     pub fn cut(self) {
@@ -281,7 +295,7 @@ impl Session {
             .with_untracked(|clips| self.insert_copies(clips, at));
     }
 
-    fn insert_copies(self, clips: &[(String, Clip)], at: Ms) {
+    fn insert_copies(self, clips: &[Placed], at: Ms) {
         if clips.is_empty() {
             return;
         }
@@ -294,9 +308,10 @@ impl Session {
 
     /// Gives the selected clips the colours, key and mask of the copied one.
     pub fn paste_look(self) {
-        let Some((_, from)) = self.clipboard.with_untracked(|c| c.first().cloned()) else {
+        let Some(from) = self.clipboard.with_untracked(|c| c.first().cloned()) else {
             return;
         };
+        let from = from.clip;
         let e = from.effects.clone();
         let patch = EffectsPatch {
             brightness: Some(e.brightness),
@@ -316,7 +331,8 @@ impl Session {
         let commands = self
             .selected_clips()
             .into_iter()
-            .flat_map(|(_, c)| {
+            .flat_map(|p| {
+                let c = p.clip;
                 [
                     Command::SetEffects {
                         clip_id: c.id.clone(),
@@ -433,6 +449,20 @@ impl Session {
             return;
         }
         self.working.set(Some(label));
+        let clip_id = options["clip_id"].as_str().unwrap_or_default().to_string();
+        let subject = move || {
+            let clip = self
+                .project
+                .try_with_untracked(|p| Some(p.find_clip(&clip_id)?.2.clone()));
+            let clip = clip.flatten()?;
+            Some((
+                clip.start_ms,
+                clip.duration_ms,
+                clip.content,
+                clip.keyframes,
+            ))
+        };
+        let before = subject();
         if self.account().is_none() {
             // The desktop app only tells its progress when it is asked.
             spawn_local(async move {
@@ -451,12 +481,15 @@ impl Session {
                 return;
             }
             match result {
-                Ok(result) => match self.apply_result(&result).await {
-                    true => self.toasts.info(format!("{label}: done")),
-                    false => self
-                        .toasts
-                        .error(format!("{label}: the project changed meanwhile")),
-                },
+                Ok(_) if subject() != before => {
+                    let text = "the clip was changed in the meantime. Please try again.";
+                    self.toasts.error(format!("{label}: {text}"));
+                }
+                Ok(result) => {
+                    if self.apply_result(&result).await {
+                        self.toasts.info(format!("{label}: done"));
+                    }
+                }
                 Err(e) => self.toasts.error(format!("{label}: {e}")),
             }
         });
@@ -481,6 +514,8 @@ impl Session {
                 None => return false,
             }
         }
+        self.toasts
+            .error("The new file did not arrive. Look in the media list and try again.");
         false
     }
 }

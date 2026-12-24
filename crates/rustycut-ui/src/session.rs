@@ -11,6 +11,7 @@ use gloo_net::websocket::{Message, WebSocketError, futures::WebSocket};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use rustycut::arrange::Placed;
 use rustycut::replica::{ClientMessage, Member, Outgoing, Presence, ServerMessage};
 use rustycut::{
     Asset, AssetKind, Clip, Command, Ms, Project, ProjectKind, Replica, Sequence, Track,
@@ -69,8 +70,8 @@ pub struct Session {
     /// Every selected clip.
     pub selection: Memo<Vec<String>>,
     pub clip: Memo<Option<Clip>>,
-    /// Copied clips with the ids of their tracks.
-    pub clipboard: RwSignal<Vec<(String, Clip)>>,
+    /// Copied clips. They can also be pasted into another sequence.
+    pub clipboard: RwSignal<Vec<Placed>>,
     pub playhead: RwSignal<Ms>,
     pub playing: RwSignal<bool>,
     pub connection: RwSignal<Connection>,
@@ -768,7 +769,7 @@ impl Session {
     pub fn select_sequence(self, id: &str) {
         self.playing.set(false);
         self.playhead.set(0);
-        self.selected.set(String::new());
+        self.select("");
         self.sequence_id.set(id.to_string());
     }
 
@@ -833,7 +834,7 @@ impl Session {
             }
         };
         if self.apply(command) {
-            self.selected.set(clip_id);
+            self.select(&clip_id);
         }
     }
 }

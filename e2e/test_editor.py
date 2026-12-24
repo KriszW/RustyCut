@@ -199,6 +199,13 @@ def test_editing_tools(browser: Browser, speech: Path):
     assert [c[1:] for c in clips(page)] == [(0, 60), (150, 60), (210, 240)]
     page.keyboard.press("Control+z")
 
+    # After Escape, one of them can be selected on its own again.
+    page.keyboard.press("Escape")
+    page.locator(".clip").nth(1).click(button="right")
+    page.keyboard.press("Escape")
+    expect(page.locator(".clip.selected")).to_have_count(1)
+    page.locator(".clip").nth(2).click(modifiers=["Shift"])
+
     # Copy and paste at the end, then delete through the context menu.
     page.keyboard.press("Control+c")
     page.keyboard.press("End")

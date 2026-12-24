@@ -119,7 +119,7 @@ pub fn Stage() -> impl IntoView {
                 node_ref=area
                 on:pointermove=track_pointer
                 on:pointerleave=move |_| session.pointer.set(None)
-                on:pointerdown=move |_| session.selected.set(String::new())
+                on:pointerdown=move |_| session.select("")
             >
                 <div
                     class="canvas"
@@ -262,16 +262,11 @@ fn VisualClip(
             nw * (1.0 - t.crop_left - t.crop_right),
             nh * (1.0 - t.crop_top - t.crop_bottom),
         );
-        let visible = match (l.circle, l.covered) {
-            (Some(circle), _) => {
-                let radius = circle * (cw / 2.0).hypot(ch / 2.0);
-                format!("clip-path: circle({radius}px at center);")
-            }
-            (None, [0.0, 0.0, 0.0, 0.0]) => String::new(),
-            (None, covered) => {
-                let [top, right, bottom, left] = covered.map(|c| c * 100.0);
-                format!("clip-path: inset({top}% {right}% {bottom}% {left}%);")
-            }
+        let visible = if l.covered == [0.0; 4] {
+            String::new()
+        } else {
+            let [top, right, bottom, left] = l.covered.map(|c| c * 100.0);
+            format!("clip-path: inset({top}% {right}% {bottom}% {left}%);")
         };
         let flip = |on: bool| if on { -1.0 } else { 1.0 };
         format!(
@@ -326,6 +321,11 @@ fn VisualClip(
                 )
             })
         })
+    });
+    let circle = Memo::new(move |_| {
+        let (w, h) = cropped.get();
+        let radius = position.with(|p| p.as_ref()?.1.circle)? * (w / 2.0).hypot(h / 2.0);
+        Some(format!("circle({radius}px at center)"))
     });
     let mask = Memo::new(move |_| {
         let (w, h) = cropped.get();
@@ -425,7 +425,7 @@ fn VisualClip(
             return;
         }
         ev.stop_propagation();
-        session.selected.set(id.get_value());
+        session.select(&id.get_value());
         start_drag(session, Grip::Move, &ev, layers, size, zoom, guides);
     };
     view! {
@@ -433,6 +433,7 @@ fn VisualClip(
             <div class="filter-source" aria-hidden="true" inner_html=filter_element></div>
             <div
                 class="masked"
+                style:clip-path=move || circle.get()
                 style:mask-image=move || mask.get()
                 style:-webkit-mask-image=move || mask.get()
             >

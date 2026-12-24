@@ -40,6 +40,13 @@ async fn microphone() -> Result<MediaStream, String> {
     Ok(stream.unchecked_into())
 }
 
+/// Switches the microphone off.
+fn release(stream: &MediaStream) {
+    for track in stream.get_tracks() {
+        track.unchecked_into::<MediaStreamTrack>().stop();
+    }
+}
+
 /// Stores the recording as a file of the project.
 async fn store(session: Session, data: Blob) -> Result<Asset, String> {
     let text = |e: JsValue| format!("{e:?}");
@@ -72,6 +79,8 @@ pub fn Recorder() -> impl IntoView {
     let current = StoredValue::new_local(None::<Recording>);
     let recording = RwSignal::new(false);
     let saving = RwSignal::new(false);
+    // The browser may still be asking for permission.
+    let starting = RwSignal::new(false);
 
     let finish = move |chunks: js_sys::Array, start: Ms| {
         let kind = chunks.get(0).dyn_into::<Blob>().map(|b| b.type_());
@@ -115,15 +124,22 @@ pub fn Recorder() -> impl IntoView {
         current.with_value(|c| {
             if let Some(c) = c {
                 let _ = c.recorder.stop();
-                for track in c.stream.get_tracks() {
-                    track.unchecked_into::<MediaStreamTrack>().stop();
-                }
+                release(&c.stream);
             }
         });
     };
     let start = move || {
+        starting.set(true);
         spawn_local(async move {
-            let stream = match microphone().await {
+            let stream = microphone().await;
+            if starting.try_set(false).is_some() {
+                // The editor was closed.
+                if let Ok(stream) = stream {
+                    release(&stream);
+                }
+                return;
+            }
+            let stream = match stream {
                 Ok(stream) => stream,
                 Err(e) => return toasts.error(e),
             };
@@ -164,9 +180,7 @@ pub fn Recorder() -> impl IntoView {
         current.try_with_value(|c| {
             if let Some(c) = c {
                 c.recorder.set_onstop(None);
-                for track in c.stream.get_tracks() {
-                    track.unchecked_into::<MediaStreamTrack>().stop();
-                }
+                release(&c.stream);
             }
         });
     });
@@ -188,7 +202,7 @@ pub fn Recorder() -> impl IntoView {
             class="button wide"
             class:recording=recording
             title="Records from the playhead on, while the video plays"
-            disabled=move || saving.get() || !session.can_edit.get()
+            disabled=move || saving.get() || starting.get() || !session.can_edit.get()
             on:click=move |_| if recording.get_untracked() { stop() } else { start() }
         >
             <IconView icon />

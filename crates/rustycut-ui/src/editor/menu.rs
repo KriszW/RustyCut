@@ -76,7 +76,9 @@ fn clip_items(session: Session) -> Vec<Vec<Item>> {
     let mut groups = vec![
         vec![
             item("Cut", "Ctrl+X", some, |s| s.cut()),
-            item("Copy", "Ctrl+C", some, |s| s.copy()),
+            item("Copy", "Ctrl+C", some, |s| {
+                s.copy();
+            }),
             item("Paste", "Ctrl+V", copied, |s| s.paste()),
             item("Paste look", "Ctrl+Shift+V", copied && some, |s| {
                 s.paste_look()

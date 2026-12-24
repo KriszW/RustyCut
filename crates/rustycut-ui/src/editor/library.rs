@@ -52,7 +52,7 @@ pub fn add_asset_to_track(session: Session, asset_id: &str, track_id: &str, at: 
     let id = clip.id.clone();
     let track_id = track_id.to_string();
     if session.apply(Command::AddClip { track_id, clip }) {
-        session.selected.set(id);
+        session.select(&id);
     }
 }
 
