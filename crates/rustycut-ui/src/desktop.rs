@@ -68,6 +68,7 @@ pub struct LlmSettings {
 #[derive(Clone, Debug, Deserialize)]
 pub struct LocalMedia {
     pub thumbnail: Option<String>,
+    pub waveform: Option<String>,
     pub playable: String,
     /// Whether `playable` is the small preview copy rather than the original.
     pub ready: bool,

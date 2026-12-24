@@ -112,12 +112,7 @@ pub fn Assistant() -> impl IntoView {
             busy.try_set(None);
             match answer {
                 Ok(answer) => {
-                    let command =
-                        serde_json::from_value::<Option<Command>>(answer["command"].clone());
-                    let changed = match command {
-                        Ok(Some(command)) => session.apply(command),
-                        _ => false,
-                    };
+                    let changed = session.apply_result(&answer).await;
                     let text = answer["reply"].as_str().unwrap_or("Done.").to_string();
                     add(false, text, changed);
                 }

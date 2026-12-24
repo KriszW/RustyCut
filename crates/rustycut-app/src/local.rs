@@ -54,6 +54,19 @@ impl State {
     }
 }
 
+impl State {
+    /// Makes files that a tool wrote part of the open project. The window hears about them with
+    /// the next check for changes.
+    fn add_assets(&self, from: &Workspace, assets: &[Asset]) -> Reply<()> {
+        self.with(|open| {
+            if open.folder.root() == from.folder.root() {
+                open.add_assets(assets)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -262,6 +275,7 @@ pub async fn import_media(app: AppHandle) -> Reply<()> {
 #[derive(Serialize)]
 pub struct Media {
     thumbnail: Option<PathBuf>,
+    waveform: Option<PathBuf>,
     playable: PathBuf,
     ready: bool,
 }
@@ -287,6 +301,10 @@ pub async fn media(app: AppHandle, asset_id: String) -> Reply<Media> {
         if let Some(playable) = ws.folder.existing_proxy(&asset) {
             return Ok(Media {
                 thumbnail,
+                waveform: asset
+                    .has_audio
+                    .then(|| ws.folder.waveform(&asset).ok())
+                    .flatten(),
                 playable,
                 ready: true,
             });
@@ -305,6 +323,7 @@ pub async fn media(app: AppHandle, asset_id: String) -> Reply<Media> {
         }
         Ok(Media {
             thumbnail,
+            waveform: None,
             playable: original,
             ready: failed,
         })
@@ -322,8 +341,17 @@ pub async fn run(app: AppHandle, kind: String, options: Value) -> Reply<Value> {
         let mut ws = state.copy()?;
         match kind.as_str() {
             "assistant" => {
-                let reply = assistant::run(&ws, &Settings::llm(app), &parse(options)?);
-                Ok(json!(reply.map_err(text)?))
+                let reply =
+                    assistant::run(&ws, &Settings::llm(app), &parse(options)?).map_err(text)?;
+                state.add_assets(&ws, &reply.assets)?;
+                Ok(json!(reply))
+            }
+            "clip_tool" => {
+                let report = |p| *lock(&state.progress) = p;
+                let result = ws.clip_tool(&parse(options)?, report);
+                let (assets, command) = result.map_err(text)?;
+                state.add_assets(&ws, &assets)?;
+                Ok(json!({ "assets": assets, "command": command }))
             }
             "smart_edit" => {
                 let command = ws.smart_edit(&parse(options)?, |_| {}).map_err(text)?;

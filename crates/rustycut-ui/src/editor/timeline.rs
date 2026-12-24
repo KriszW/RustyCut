@@ -1,18 +1,28 @@
 //! The timeline: tracks, clips, trimming and the playhead.
 
+use super::menu::{Menus, Target};
 use super::stage::follow_pointer;
 use crate::session::Session;
 use crate::ui::*;
 use leptos::html;
 use leptos::prelude::*;
-use rustycut::{AssetKind, Clip, ClipContent, Command, Ms, Project, Sequence, Track, TrackKind};
+use rustycut::{
+    AssetKind, Clip, ClipContent, Command, Marker, Ms, Project, Sequence, Track, TrackKind, arrange,
+};
 use std::sync::Arc;
-use web_sys::PointerEvent;
+use wasm_bindgen::JsCast;
+use web_sys::{MouseEvent, PointerEvent};
 
 const ROW: f64 = 52.0;
 /// Clips snap to the playhead and to each other within this many pixels.
 const SNAP: f64 = 8.0;
 const MIN_CLIP: Ms = 100;
+/// Milliseconds per value of a waveform.
+const PEAK_MS: f64 = 20.0;
+
+/// The rectangle that is being drawn to select clips, in window coordinates.
+#[derive(Clone, Copy)]
+struct Marquee(RwSignal<Option<[f64; 4]>>);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -34,6 +44,8 @@ pub fn Timeline() -> impl IntoView {
     // Pixels per second.
     let zoom = RwSignal::new(60.0f64);
     let scroller = NodeRef::<html::Div>::new();
+    let marquee = RwSignal::new(None);
+    provide_context(Marquee(marquee));
     let width = move || {
         let length = session.sequence.with(|s| s.duration_ms());
         (length as f64 / 1000.0 + 20.0) * zoom.get()
@@ -142,6 +154,13 @@ pub fn Timeline() -> impl IntoView {
                         <div class="track-head corner"></div>
                         <div class="ruler" on:pointerdown=scrub>
                             {ticks}
+                            <For
+                                each=move || session.sequence.with(|s| s.markers.clone())
+                                key=|m| m.id.clone()
+                                let:marker
+                            >
+                                <MarkerFlag id=marker.id zoom />
+                            </For>
                         </div>
                     </div>
                     <For each=move || tracks.get() key=|t| t.clone() let:id>
@@ -157,12 +176,116 @@ pub fn Timeline() -> impl IntoView {
                     </div>
                 </div>
             </div>
+            {move || {
+                marquee
+                    .get()
+                    .map(|[left, top, width, height]| {
+                        view! {
+                            <div
+                                class="marquee"
+                                style=format!(
+                                    "left: {left}px; top: {top}px; width: {width}px; height: {height}px",
+                                )
+                            ></div>
+                        }
+                    })
+            }}
         </section>
+    }
+}
+
+/// A marker on the ruler. It can be dragged; a click opens its menu.
+#[component]
+fn MarkerFlag(id: String, zoom: RwSignal<f64>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let menus = expect_context::<Menus>();
+    let id = StoredValue::new(id);
+    let marker = Memo::new(move |_| {
+        session.sequence.with(|s| {
+            let mut markers = s.markers.iter();
+            markers.find(|m| id.with_value(|id| m.id == *id)).cloned()
+        })
+    });
+    let get = move |f: fn(&Marker) -> String| {
+        move || marker.with(|m| m.as_ref().map(f).unwrap_or_default())
+    };
+    let left = move || {
+        let at = marker.with(|m| m.as_ref().map_or(0, |m| m.at_ms));
+        format!("{}px", at as f64 / 1000.0 * zoom.get())
+    };
+    let press = move |ev: PointerEvent| {
+        if ev.button() != 0 {
+            return;
+        }
+        ev.prevent_default();
+        ev.stop_propagation();
+        let Some(marker) = marker.get_untracked() else {
+            return;
+        };
+        let from = ev.client_x() as f64;
+        let button = ev.current_target();
+        let latest = StoredValue::new(None::<Command>);
+        let sequence = session.sequence.get_untracked();
+        let points = snap_points(&sequence, session.playhead.get_untracked(), &[]);
+        follow_pointer(
+            ev.pointer_id(),
+            move |ev| {
+                let moved = ev.client_x() as f64 - from;
+                let per_ms = zoom.get_untracked() / 1000.0;
+                if latest.with_value(Option::is_none) && moved.abs() < 4.0
+                    || !session.can_edit.get_untracked()
+                {
+                    return;
+                }
+                let wanted = (marker.at_ms + (moved / per_ms) as Ms).max(0);
+                // Its own old place would hold it back.
+                let near = snap(&points, wanted, (SNAP / per_ms) as Ms);
+                let command = Command::UpdateMarker {
+                    marker_id: marker.id.clone(),
+                    at_ms: Some(near.filter(|p| *p != marker.at_ms).unwrap_or(wanted)),
+                    label: None,
+                    color: None,
+                };
+                session.preview(command.clone());
+                latest.set_value(Some(command));
+            },
+            move |finished| match latest.get_value() {
+                Some(command) if finished => {
+                    session.apply(command);
+                }
+                Some(_) => session.cancel_preview(),
+                None => {
+                    session.seek(marker.at_ms);
+                    menus.show_at(Target::Marker(id.get_value()), button);
+                }
+            },
+        );
+    };
+    view! {
+        <button
+            type="button"
+            class="marker"
+            style:left=left
+            style:color=get(|m| m.color.clone())
+            title=get(|m| m.label.clone())
+            aria-label=move || format!("Marker {}", get(|m| m.label.clone())())
+            on:pointerdown=press
+            on:keydown=move |ev| {
+                if ev.key() == "Enter" || ev.key() == " " {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    menus.show_at(Target::Marker(id.get_value()), ev.current_target());
+                }
+            }
+        >
+            <IconView icon=Icon::Marker />
+        </button>
     }
 }
 
 #[component]
 fn Toolbar() -> impl IntoView {
+    let menus = expect_context::<Menus>();
     let session = expect_context::<Session>();
     let locked = move || !session.can_edit.get();
     let no_clip = Signal::derive(move || locked() || session.clip.with(Option::is_none));
@@ -201,6 +324,18 @@ fn Toolbar() -> impl IntoView {
                 disabled=Signal::derive(locked)
             />
             <IconButton
+                icon=Icon::TrimStart
+                label="Cut off everything before the playhead (Q)"
+                on_press=move |()| session.trim_to_playhead(true)
+                disabled=Signal::derive(locked)
+            />
+            <IconButton
+                icon=Icon::TrimEnd
+                label="Cut off everything after the playhead (W)"
+                on_press=move |()| session.trim_to_playhead(false)
+                disabled=Signal::derive(locked)
+            />
+            <IconButton
                 icon=Icon::Copy
                 label="Duplicate (Ctrl+D)"
                 on_press=move |()| session.duplicate()
@@ -212,6 +347,22 @@ fn Toolbar() -> impl IntoView {
                 on_press=move |()| session.delete(false)
                 disabled=no_clip
             />
+            <IconButton
+                icon=Icon::Marker
+                label="Add a marker at the playhead (M)"
+                on_press=move |()| session.add_marker()
+                disabled=Signal::derive(locked)
+            />
+            <button
+                type="button"
+                class="icon-button"
+                title="More for the selected clips"
+                aria-label="More for the selected clips"
+                aria-haspopup="menu"
+                on:click=move |ev| menus.show_at(Target::Clips, ev.current_target())
+            >
+                <IconView icon=Icon::More />
+            </button>
             <span class="separator"></span>
             <button
                 type="button"
@@ -231,6 +382,17 @@ fn Toolbar() -> impl IntoView {
                 <IconView icon=Icon::Add />
                 "Audio track"
             </button>
+            <Show when=move || session.working.get().is_some()>
+                <span class="working" role="status">
+                    <progress
+                        max="100"
+                        value=move || session.work_progress.get().unwrap_or(0)
+                        aria-label="Progress"
+                    ></progress>
+                    {move || session.working.get().unwrap_or_default()}
+                    "?"
+                </span>
+            </Show>
         </div>
     }
 }
@@ -245,6 +407,8 @@ enum Switch {
 #[component]
 fn TrackRow(id: String, zoom: RwSignal<f64>) -> impl IntoView {
     let session = expect_context::<Session>();
+    let menus = expect_context::<Menus>();
+    let marquee = expect_context::<Marquee>();
     let id = StoredValue::new(id);
     let track = Memo::new(move |_| {
         session
@@ -287,9 +451,17 @@ fn TrackRow(id: String, zoom: RwSignal<f64>) -> impl IntoView {
     view! {
         <div class="track" class:audio=is_audio class:locked=flag(|t| t.locked)>
             <div class="track-head">
-                <span class="track-name" title=name>
+                <button
+                    type="button"
+                    class="track-name"
+                    title=move || format!("{}: rename, move, delete", name.get())
+                    aria-haspopup="menu"
+                    on:click=move |ev| {
+                        menus.show_at(Target::Track(id.get_value()), ev.current_target());
+                    }
+                >
                     {name}
-                </span>
+                </button>
                 <Show when=move || !is_audio.get()>
                     <IconButton
                         icon=icon(|t| t.hidden, Icon::Hidden, Icon::Visible)
@@ -313,7 +485,11 @@ fn TrackRow(id: String, zoom: RwSignal<f64>) -> impl IntoView {
             </div>
             <div
                 class="track-clips"
-                on:pointerdown=move |_| session.selected.set(String::new())
+                on:pointerdown=move |ev| select_area(session, marquee, &ev)
+                on:contextmenu=move |ev: MouseEvent| {
+                    ev.prevent_default();
+                    menus.show(Target::Clips, ev.client_x() as f64, ev.client_y() as f64);
+                }
                 on:dragover=|ev| ev.prevent_default()
                 on:drop=drop
             >
@@ -357,7 +533,12 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
         _ if asset.with(|a| a.as_ref().is_some_and(|a| a.kind == AssetKind::Image)) => Icon::Image,
         _ => Icon::Video,
     });
-    let selected = move || session.selected.with(|s| id.with_value(|id| s == id));
+    let selected = move || {
+        session
+            .selection
+            .with(|s| id.with_value(|id| s.contains(id)))
+    };
+    let menus = expect_context::<Menus>();
     let style = move || {
         let (start, length) =
             clip.with(|c| c.as_ref().map_or((0, 0), |c| (c.start_ms, c.duration_ms)));
@@ -387,8 +568,24 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
                 return;
             }
             ev.stop_propagation();
-            session.selected.set(id.get_value());
-            if session.can_edit.get_untracked() && !track.with_untracked(|t| t.locked) {
+            if ev.shift_key() || ev.ctrl_key() || ev.meta_key() {
+                session.toggle_selected(&id.get_value());
+                return;
+            }
+            let group = session.selection.get_untracked();
+            let in_group =
+                part == Part::Whole && group.len() > 1 && group.contains(&id.get_value());
+            if !in_group {
+                session.selected.set(String::new());
+                session.selected.set(id.get_value());
+            }
+            if !session.can_edit.get_untracked() || track.with_untracked(|t| t.locked) {
+                return;
+            }
+            if in_group {
+                drag_group(session, id.get_value(), group, &ev, zoom);
+            } else {
+                session.group.set(Vec::new());
                 drag_clip(session, id.get_value(), part, &ev, zoom);
             }
         }
@@ -401,7 +598,16 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
             style:box-shadow=editor_color
             role="button"
             tabindex="0"
+            data-clip=id.get_value()
             aria-pressed=move || selected().to_string()
+            on:contextmenu=move |ev: MouseEvent| {
+                ev.prevent_default();
+                ev.stop_propagation();
+                if !selected() {
+                    session.selected.set(id.get_value());
+                }
+                menus.show(Target::Clips, ev.client_x() as f64, ev.client_y() as f64);
+            }
             aria-label=move || {
                 let start = clip.with(|c| c.as_ref().map_or(0, |c| c.start_ms));
                 format!("{} at {}", label.get(), time_text(start))
@@ -413,6 +619,7 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
                 }
             }
         >
+            <Waveform clip asset zoom />
             <span class="clip-label">
                 <IconView icon />
                 {label}
@@ -421,6 +628,127 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
             <span class="trim end" on:pointerdown=press(Part::End)></span>
         </div>
     }
+}
+
+/// The loudness of a clip over time.
+#[component]
+fn Waveform(
+    clip: Memo<Option<Clip>>,
+    asset: Memo<Option<rustycut::Asset>>,
+    zoom: RwSignal<f64>,
+) -> impl IntoView {
+    const HEIGHT: f64 = 40.0;
+    const STEP: f64 = 2.0;
+    /// Browsers limit the size of a canvas. Longer clips are stretched.
+    const WIDEST: f64 = 8000.0;
+    let session = expect_context::<Session>();
+    let node = NodeRef::<html::Canvas>::new();
+    // Only what changes the picture, so that moving a clip does not draw it again.
+    let shape = Memo::new(move |_| {
+        clip.with(|c| {
+            let c = c.as_ref()?;
+            let m = c.media()?;
+            let loud = if c.audio.muted {
+                0.0
+            } else {
+                c.audio.volume.min(1.5)
+            };
+            Some((m.source_in_ms, m.speed, c.duration_ms, loud))
+        })
+    });
+    let peaks = Memo::new(move |_| {
+        let id = asset.with(|a| a.as_ref().filter(|a| a.has_audio).map(|a| a.id.clone()))?;
+        session.waveforms.with(|w| w.get(&id).cloned())
+    });
+    Effect::new(move |_| {
+        let (Some(canvas), Some((from, speed, duration, loud))) = (node.get(), shape.get()) else {
+            return;
+        };
+        let Some(peaks) = peaks.get() else { return };
+        let width = (duration as f64 / 1000.0 * zoom.get()).clamp(1.0, WIDEST);
+        canvas.set_width(width as u32);
+        canvas.set_height(HEIGHT as u32);
+        let context = canvas.get_context("2d").ok().flatten();
+        let Some(context) =
+            context.and_then(|c| c.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
+        else {
+            return;
+        };
+        let per_step = duration as f64 * speed / width * STEP / PEAK_MS;
+        let first = from as f64 / PEAK_MS;
+        context.begin_path();
+        context.move_to(0.0, HEIGHT);
+        for i in 0..=(width / STEP) as usize {
+            let start = (first + i as f64 * per_step) as usize;
+            let end = ((first + (i + 1) as f64 * per_step) as usize).max(start + 1);
+            let part = peaks.get(start..end.min(peaks.len())).unwrap_or_default();
+            let peak = part.iter().copied().max().unwrap_or(0) as f64 / 255.0;
+            context.line_to(i as f64 * STEP, HEIGHT * (1.0 - (peak * loud).min(1.0)));
+        }
+        context.line_to(width, HEIGHT);
+        context.set_fill_style_str("rgb(255 255 255 / 0.55)");
+        context.fill();
+    });
+    view! {
+        <Show when=move || peaks.with(|p| p.as_ref().is_some_and(|p| !p.is_empty()))>
+            <canvas node_ref=node class="waveform" aria-hidden="true"></canvas>
+        </Show>
+    }
+}
+
+/// Selects the clips inside a rectangle that is drawn with the mouse. A finger scrolls instead.
+fn select_area(session: Session, marquee: Marquee, ev: &PointerEvent) {
+    if ev.button() != 0 {
+        return;
+    }
+    let adding = ev.shift_key() || ev.ctrl_key() || ev.meta_key();
+    if !adding {
+        session.selected.set(String::new());
+    }
+    if ev.pointer_type() != "mouse" {
+        return;
+    }
+    let before = if adding {
+        session.selection.get_untracked()
+    } else {
+        Vec::new()
+    };
+    let from = (ev.client_x() as f64, ev.client_y() as f64);
+    follow_pointer(
+        ev.pointer_id(),
+        move |ev| {
+            let to = (ev.client_x() as f64, ev.client_y() as f64);
+            if marquee.0.get_untracked().is_none() && (to.0 - from.0).hypot(to.1 - from.1) < 5.0 {
+                return;
+            }
+            let (left, top) = (from.0.min(to.0), from.1.min(to.1));
+            let (right, bottom) = (from.0.max(to.0), from.1.max(to.1));
+            marquee.0.set(Some([left, top, right - left, bottom - top]));
+            let mut ids = before.clone();
+            let Ok(clips) = document().query_selector_all(".track:not(.locked) [data-clip]") else {
+                return;
+            };
+            for i in 0..clips.length() {
+                let Some(clip) = clips
+                    .get(i)
+                    .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+                else {
+                    continue;
+                };
+                let r = clip.get_bounding_client_rect();
+                let hit =
+                    r.left() < right && r.right() > left && r.top() < bottom && r.bottom() > top;
+                let id = clip.get_attribute("data-clip").unwrap_or_default();
+                if hit && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            if session.selection.get_untracked() != ids {
+                session.select_many(ids);
+            }
+        },
+        move |_| marquee.0.set(None),
+    );
 }
 
 /// How far the edges of a clip can move without hitting its neighbours or the end of the file.
@@ -446,11 +774,12 @@ fn snap(points: &[Ms], at: Ms, reach: Ms) -> Option<Ms> {
     ((nearest - at).abs() <= reach).then_some(nearest)
 }
 
-fn snap_points(sequence: &Sequence, playhead: Ms, except: &str) -> Vec<Ms> {
+fn snap_points(sequence: &Sequence, playhead: Ms, except: &[String]) -> Vec<Ms> {
     let clips = sequence.tracks.iter().flat_map(|t| &t.clips);
     clips
-        .filter(|c| c.id != except)
+        .filter(|c| !except.contains(&c.id))
         .flat_map(|c| [c.start_ms, c.end_ms()])
+        .chain(sequence.markers.iter().map(|m| m.at_ms))
         .chain([0, playhead])
         .collect()
 }
@@ -469,7 +798,8 @@ fn drag_clip(session: Session, id: String, part: Part, ev: &PointerEvent, zoom: 
     let from = (ev.client_x() as f64, ev.client_y() as f64);
     let per_ms = zoom.get_untracked() / 1000.0;
     let reach = (SNAP / per_ms) as Ms;
-    let points = snap_points(&sequence, session.playhead.get_untracked(), &id);
+    let playhead = session.playhead.get_untracked();
+    let points = snap_points(&sequence, playhead, std::slice::from_ref(&id));
     let (first, last) = limits(&project, &sequence.tracks[row], &clip);
     let rows = display_order(&sequence);
     let latest = StoredValue::new(None::<Command>);
@@ -542,6 +872,71 @@ fn drag_clip(session: Session, id: String, part: Part, ev: &PointerEvent, zoom: 
                 session.apply(command);
             }
             None => session.cancel_preview(),
+        },
+    );
+}
+
+/// Moves all selected clips together. Without a movement, only the pressed clip stays selected.
+fn drag_group(
+    session: Session,
+    pressed: String,
+    ids: Vec<String>,
+    ev: &PointerEvent,
+    zoom: RwSignal<f64>,
+) {
+    let project = session.project.get_untracked();
+    let sequence = session.sequence.get_untracked();
+    let clips = sequence.tracks.iter().flat_map(|t| &t.clips);
+    let chosen = clips.filter(|c| ids.contains(&c.id));
+    let edges: Vec<Ms> = chosen.flat_map(|c| [c.start_ms, c.end_ms()]).collect();
+    let from = (ev.client_x() as f64, ev.client_y() as f64);
+    let per_ms = zoom.get_untracked() / 1000.0;
+    let reach = (SNAP / per_ms) as Ms;
+    let points = snap_points(&sequence, session.playhead.get_untracked(), &ids);
+    let latest = StoredValue::new(None::<Command>);
+    let moving = StoredValue::new(false);
+    follow_pointer(
+        ev.pointer_id(),
+        move |ev| {
+            let (dx, dy) = (ev.client_x() as f64 - from.0, ev.client_y() as f64 - from.1);
+            if !moving.get_value() && dx.hypot(dy) < 4.0 {
+                return;
+            }
+            moving.set_value(true);
+            let mut delta = (dx / per_ms) as Ms;
+            if !ev.alt_key() {
+                let near = |e: &Ms| Some(snap(&points, e + delta, reach)? - e);
+                let best = edges
+                    .iter()
+                    .filter_map(near)
+                    .min_by_key(|d| (d - delta).abs());
+                delta = best.unwrap_or(delta);
+            }
+            // Rows are shown from top to bottom, tracks are counted from bottom to top.
+            let rows = -(dy / ROW).round() as i64;
+            for rows in [rows, 0] {
+                let Ok(command) = arrange::move_group(&sequence, &ids, delta, rows) else {
+                    continue;
+                };
+                // Where there is no room, the clips stay at the last place that had some.
+                if (*project).clone().apply(&command).is_ok() {
+                    session.preview(command.clone());
+                    latest.set_value(Some(command));
+                    break;
+                }
+            }
+        },
+        move |finished| match latest.get_value().filter(|_| finished) {
+            Some(command) => {
+                session.apply(command);
+            }
+            None => {
+                session.cancel_preview();
+                if !moving.get_value() {
+                    session.group.set(Vec::new());
+                    session.selected.set(pressed);
+                }
+            }
         },
     );
 }

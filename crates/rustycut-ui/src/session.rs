@@ -42,6 +42,8 @@ pub enum Connection {
 pub struct MediaLinks {
     pub thumbnail: Option<String>,
     pub playable: String,
+    /// Peaks of the sound, see `media::waveform` in the library.
+    pub waveform: Option<String>,
     pub ready: bool,
 }
 
@@ -60,8 +62,15 @@ pub struct Session {
     pub project: Memo<Arc<Project>>,
     pub sequence_id: RwSignal<String>,
     pub sequence: Memo<Arc<Sequence>>,
+    /// The main selected clip. Its settings are shown.
     pub selected: RwSignal<String>,
+    /// All selected clips if there are several. Outdated once another clip is the main one.
+    pub group: RwSignal<Vec<String>>,
+    /// Every selected clip.
+    pub selection: Memo<Vec<String>>,
     pub clip: Memo<Option<Clip>>,
+    /// Copied clips with the ids of their tracks.
+    pub clipboard: RwSignal<Vec<(String, Clip)>>,
     pub playhead: RwSignal<Ms>,
     pub playing: RwSignal<bool>,
     pub connection: RwSignal<Connection>,
@@ -69,9 +78,13 @@ pub struct Session {
     pub members: RwSignal<Vec<Member>>,
     pub pointer: RwSignal<Option<(f64, f64)>>,
     pub media: RwSignal<HashMap<String, MediaLinks>>,
+    pub waveforms: RwSignal<HashMap<String, Arc<Vec<u8>>>>,
+    /// Name of the clip tool that is running, and how far it is.
+    pub working: RwSignal<Option<&'static str>>,
+    pub work_progress: RwSignal<Option<u32>>,
     pub installed: RwSignal<Installed>,
     sender: StoredValue<Option<UnboundedSender<Send>>>,
-    toasts: Toasts,
+    pub toasts: Toasts,
 }
 
 impl Session {
@@ -102,6 +115,20 @@ impl Session {
                 clips.find(|c| c.id == *id).cloned()
             })
         });
+        let group = RwSignal::new(Vec::<String>::new());
+        let selection = Memo::new(move |_| {
+            let sequence = sequence.get();
+            let main = selected.get();
+            let mut ids = group.get();
+            if !ids.contains(&main) {
+                ids = vec![main];
+            }
+            ids.retain(|id| {
+                let mut clips = sequence.tracks.iter().flat_map(|t| &t.clips);
+                clips.any(|c| c.id == *id)
+            });
+            ids
+        });
         let (sender, receiver) = unbounded();
         let session = Session {
             source: StoredValue::new(source.clone()),
@@ -111,7 +138,10 @@ impl Session {
             sequence_id,
             sequence,
             selected,
+            group,
+            selection,
             clip,
+            clipboard: RwSignal::new(Vec::new()),
             playhead: RwSignal::new(0),
             playing: RwSignal::new(false),
             connection: RwSignal::new(Connection::Opening),
@@ -119,6 +149,9 @@ impl Session {
             members: RwSignal::new(Vec::new()),
             pointer: RwSignal::new(None),
             media: RwSignal::new(HashMap::new()),
+            waveforms: RwSignal::new(HashMap::new()),
+            working: RwSignal::new(None),
+            work_progress: RwSignal::new(None),
             installed: RwSignal::new(Installed::default()),
             sender: StoredValue::new(Some(sender)),
             toasts: expect_context(),
@@ -539,6 +572,7 @@ impl Session {
                     }
                     let links = MediaLinks {
                         thumbnail: m.thumbnail.map(|p| desktop::file_url(&p)),
+                        waveform: m.waveform.map(|p| desktop::file_url(&p)),
                         playable: desktop::file_url(&m.playable),
                         ready: m.ready,
                     };
@@ -552,8 +586,37 @@ impl Session {
                     }
                 }
             }
+            self.load_waveforms().await;
+            if !self.is_open() {
+                return;
+            }
             TimeoutFuture::new(2000).await;
             age += 1;
+        }
+    }
+
+    async fn load_waveforms(self) {
+        let wanted: Vec<(String, String)> = self.media.with_untracked(|media| {
+            self.waveforms.with_untracked(|known| {
+                let missing = media.iter().filter(|(id, _)| !known.contains_key(*id));
+                missing
+                    .filter_map(|(id, m)| Some((id.clone(), m.waveform.clone()?)))
+                    .collect()
+            })
+        });
+        for (id, link) in wanted {
+            let peaks = match gloo_net::http::Request::get(&link).send().await {
+                Ok(answer) if answer.ok() => answer.binary().await.unwrap_or_default(),
+                // Files from before there were waveforms have none. Do not ask again.
+                Ok(_) => Vec::new(),
+                Err(_) => continue,
+            };
+            if !self.is_open() {
+                return;
+            }
+            self.waveforms.update(|all| {
+                all.insert(id, Arc::new(peaks));
+            });
         }
     }
 
@@ -584,6 +647,7 @@ impl Session {
                 status.asset_id.clone(),
                 MediaLinks {
                     thumbnail: (done && kind != AssetKind::Audio).then(|| link("thumbnail")),
+                    waveform: (done && kind != AssetKind::Image).then(|| link("waveform")),
                     playable: link(if done && kind != AssetKind::Image {
                         "proxy"
                     } else {
@@ -610,8 +674,8 @@ impl Session {
         });
     }
 
-    /// Runs the assistant, a smart edit or reels. New sequences are part of the project when this
-    /// returns. The edits of the assistant still have to be applied.
+    /// Runs the assistant, a clip tool, a smart edit or reels. New sequences are part of the project when this
+    /// returns. The edits of the assistant and of clip tools still have to be applied.
     pub async fn run_job(
         self,
         kind: &str,
@@ -631,7 +695,7 @@ impl Session {
         }
         progress.set(None);
         let result = result?;
-        if self.account().is_some() || kind == "assistant" {
+        if self.account().is_some() || matches!(kind, "assistant" | "clip_tool") {
             return Ok(result);
         }
         let command: Command =

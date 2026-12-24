@@ -1,10 +1,12 @@
 //! The editor screen.
 
+mod actions;
 mod assistant;
 mod auto;
 mod export;
 mod inspector;
 mod library;
+mod menu;
 pub mod share;
 mod stage;
 mod timeline;
@@ -41,6 +43,7 @@ const PANELS: [(Panel, Icon, &str); 5] = [
 pub fn Editor(source: Source) -> impl IntoView {
     let session = Session::open(source);
     provide_context(session);
+    provide_context(menu::Menus::new());
     run_playback(session);
     handle_keys(session);
     let panel = RwSignal::new(Some(Panel::Media));
@@ -121,6 +124,7 @@ pub fn Editor(source: Source) -> impl IntoView {
                     <inspector::Inspector />
                 </aside>
                 <timeline::Timeline />
+                <menu::ContextMenu />
             </div>
         </Show>
     }
@@ -288,58 +292,6 @@ impl Session {
         }
         self.playing.update(|p| *p = !*p && end > 0);
     }
-
-    pub fn split(self) {
-        let at_ms = self.playhead.get_untracked();
-        let clip = self.clip.get_untracked().or_else(|| {
-            // Without a selection, cut what is visible on the lowest track.
-            self.sequence.with_untracked(|s| {
-                let mut clips = s.tracks.iter().flat_map(|t| &t.clips);
-                clips
-                    .find(|c| c.start_ms < at_ms && c.end_ms() > at_ms)
-                    .cloned()
-            })
-        });
-        if let Some(clip) = clip {
-            self.apply(Command::SplitClip {
-                clip_id: clip.id,
-                at_ms,
-                new_clip_id: String::new(),
-            });
-        }
-    }
-
-    pub fn delete(self, ripple: bool) {
-        if let Some(clip) = self.clip.get_untracked() {
-            self.apply(Command::RemoveClip {
-                clip_id: clip.id,
-                ripple,
-            });
-            self.selected.set(String::new());
-        }
-    }
-
-    pub fn duplicate(self) {
-        let Some(mut clip) = self.clip.get_untracked() else {
-            return;
-        };
-        let place = self.sequence.with_untracked(|s| {
-            let track = s
-                .tracks
-                .iter()
-                .find(|t| t.clips.iter().any(|c| c.id == clip.id))?;
-            let start = track.free_start(clip.end_ms(), clip.duration_ms, None);
-            Some((track.id.clone(), start))
-        });
-        if let Some((track_id, start_ms)) = place {
-            clip.id = rustycut::new_id("clip");
-            clip.start_ms = start_ms;
-            let id = clip.id.clone();
-            if self.apply(Command::AddClip { track_id, clip }) {
-                self.selected.set(id);
-            }
-        }
-    }
 }
 
 fn handle_keys(session: Session) {
@@ -370,10 +322,20 @@ fn handle_keys(session: Session) {
             (true, "z") => session.undo(),
             (true, "y") => session.redo(),
             (true, "d") => session.duplicate(),
+            (true, "a") => session.select_all(),
+            (true, "c") => session.copy(),
+            (true, "x") => session.cut(),
+            (true, "v") if ev.shift_key() => session.paste_look(),
+            (true, "v") => session.paste(),
             // Space presses the focused button.
             (false, " ") if !on_button => session.toggle_play(),
             (false, "k") => session.toggle_play(),
             (false, "s") => session.split(),
+            (false, "q") => session.trim_to_playhead(true),
+            (false, "w") => session.trim_to_playhead(false),
+            (false, "m") => session.add_marker(),
+            (false, "arrowup") => session.jump(false),
+            (false, "arrowdown") => session.jump(true),
             (false, "delete" | "backspace") => session.delete(ev.shift_key()),
             (false, "escape") => session.selected.set(String::new()),
             (false, "arrowleft") => session.seek(session.playhead.get_untracked() - step),
