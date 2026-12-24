@@ -4,6 +4,7 @@
 //! the collaboration client, and compiles to WebAssembly. With it, it also reads media, renders,
 //! analyses footage and talks to AI agents. It has no user interface and works headless.
 
+pub mod arrange;
 pub mod command;
 pub mod evaluate;
 pub mod look;

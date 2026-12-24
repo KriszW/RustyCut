@@ -126,6 +126,9 @@ pub struct Sequence {
     /// Bottom to top: later tracks are drawn over earlier ones.
     #[serde(default)]
     pub tracks: Vec<Track>,
+    /// Notes on the timeline, sorted by time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
     /// Present when the sequence was generated as a reel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reel: Option<ReelInfo>,
@@ -150,6 +153,7 @@ impl Sequence {
                 Track::new("Overlay", TrackKind::Visual),
                 Track::new("Audio", TrackKind::Audio),
             ],
+            markers: Vec::new(),
             reel: None,
         }
     }
@@ -165,6 +169,34 @@ impl Sequence {
 
     pub fn track(&self, id: &str) -> Option<&Track> {
         self.tracks.iter().find(|t| t.id == id)
+    }
+}
+
+/// A named position on the timeline. Clips snap to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Marker {
+    /// Leave empty when adding a marker; an id is assigned.
+    #[serde(default)]
+    pub id: String,
+    pub at_ms: Ms,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "marker_color")]
+    pub color: String,
+}
+
+fn marker_color() -> String {
+    "#38bdf8".into()
+}
+
+impl Marker {
+    pub fn new(at_ms: Ms, label: impl Into<String>) -> Self {
+        Marker {
+            id: new_id("mrk"),
+            at_ms,
+            label: label.into(),
+            color: marker_color(),
+        }
     }
 }
 

@@ -32,6 +32,7 @@ fn invalid<T>(message: impl Into<String>) -> Result<T> {
 
 const MAX_BATCH: usize = 5_000;
 const MAX_TEXT: usize = 2_000;
+const MAX_MARKERS: usize = 2_000;
 const MAX_DURATION: Ms = 24 * 60 * 60 * 1000;
 /// Container durations are rounded, so allow clips to run slightly past the reported end.
 const SOURCE_SLACK_MS: f64 = 60.0;
@@ -78,6 +79,20 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         background: Option<String>,
     },
+    /// Add a marker to the timeline of a sequence.
+    AddMarker { sequence_id: String, marker: Marker },
+    /// Move, rename or recolour a marker.
+    UpdateMarker {
+        marker_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<Ms>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    /// Remove a marker.
+    RemoveMarker { marker_id: String },
     /// Add a track. Without an index it goes on top.
     AddTrack {
         sequence_id: String,
@@ -225,7 +240,11 @@ impl Command {
             Command::AddSequence { sequence, .. } => {
                 fill(&mut sequence.id, "seq");
                 sequence.tracks.iter_mut().for_each(fill_track);
+                for marker in &mut sequence.markers {
+                    fill(&mut marker.id, "mrk");
+                }
             }
+            Command::AddMarker { marker, .. } => fill(&mut marker.id, "mrk"),
             Command::AddTrack { track, .. } => fill_track(track),
             Command::AddClip { clip, .. } => fill(&mut clip.id, "clip"),
             Command::SplitClip { new_clip_id, .. } => fill(new_clip_id, "clip"),
@@ -388,6 +407,7 @@ impl Project {
                     .flat_map(|t| {
                         std::iter::once(t.id.as_str()).chain(t.clips.iter().map(|c| c.id.as_str()))
                     })
+                    .chain(sequence.markers.iter().map(|m| m.id.as_str()))
                     .collect();
                 let total = ids.len();
                 ids.sort_unstable();
@@ -440,6 +460,43 @@ impl Project {
                 check_sequence(&next)?;
                 *seq = next;
                 Ok(inverse)
+            }
+            Command::AddMarker {
+                sequence_id,
+                marker,
+            } => {
+                if self.locate_marker(&marker.id).is_ok() {
+                    return invalid(format!("marker id {} is already used", marker.id));
+                }
+                self.edit_markers(sequence_id, |markers| markers.push(marker.clone()))?;
+                Ok(Command::RemoveMarker {
+                    marker_id: marker.id.clone(),
+                })
+            }
+            Command::UpdateMarker {
+                marker_id,
+                at_ms,
+                label,
+                color,
+            } => {
+                let (s, m) = self.locate_marker(marker_id)?;
+                let mut marker = self.sequences[s].markers[m].clone();
+                let inverse = Command::UpdateMarker {
+                    marker_id: marker_id.clone(),
+                    at_ms: swap(&mut marker.at_ms, at_ms),
+                    label: swap(&mut marker.label, label),
+                    color: swap(&mut marker.color, color),
+                };
+                let sequence = self.sequences[s].id.clone();
+                self.edit_markers(&sequence, |markers| markers[m] = marker)?;
+                Ok(inverse)
+            }
+            Command::RemoveMarker { marker_id } => {
+                let (s, m) = self.locate_marker(marker_id)?;
+                Ok(Command::AddMarker {
+                    sequence_id: self.sequences[s].id.clone(),
+                    marker: self.sequences[s].markers.remove(m),
+                })
             }
             Command::AddTrack {
                 sequence_id,
@@ -815,6 +872,34 @@ impl Project {
         Ok(inverse)
     }
 
+    fn locate_marker(&self, marker_id: &str) -> Result<(usize, usize)> {
+        for (s, seq) in self.sequences.iter().enumerate() {
+            if let Some(m) = seq.markers.iter().position(|m| m.id == marker_id) {
+                return Ok((s, m));
+            }
+        }
+        Err(EditError::NotFound("marker", marker_id.into()))
+    }
+
+    fn edit_markers(
+        &mut self,
+        sequence_id: &str,
+        edit: impl FnOnce(&mut Vec<Marker>),
+    ) -> Result<()> {
+        let seq = self
+            .sequences
+            .iter_mut()
+            .find(|s| s.id == sequence_id)
+            .ok_or_else(|| EditError::NotFound("sequence", sequence_id.into()))?;
+        let mut markers = seq.markers.clone();
+        edit(&mut markers);
+        // Everybody needs the same order, even if several markers are at the same place.
+        markers.sort_by(|a, b| (a.at_ms, &a.id).cmp(&(b.at_ms, &b.id)));
+        check_markers(&markers)?;
+        seq.markers = markers;
+        Ok(())
+    }
+
     fn locate_track(&self, track_id: &str) -> Result<(usize, usize)> {
         for (s, seq) in self.sequences.iter().enumerate() {
             if let Some(t) = seq.tracks.iter().position(|t| t.id == track_id) {
@@ -1126,7 +1211,28 @@ fn check_sequence(seq: &Sequence) -> Result<()> {
     if !(1..=120).contains(&seq.fps) {
         return invalid("fps must be between 1 and 120");
     }
+    check_markers(&seq.markers)?;
     check_color("background", &seq.background, false)
+}
+
+fn check_markers(markers: &[Marker]) -> Result<()> {
+    if markers.len() > MAX_MARKERS {
+        return invalid(format!("a sequence can have at most {MAX_MARKERS} markers"));
+    }
+    for m in markers {
+        check_id(&m.id)?;
+        if !(0..=MAX_DURATION).contains(&m.at_ms) {
+            return invalid("marker time is out of range");
+        }
+        if m.label.chars().count() > 200 {
+            return invalid("a marker can have at most 200 characters");
+        }
+        check_color("color", &m.color, false)?;
+    }
+    if markers.windows(2).any(|w| w[0].at_ms > w[1].at_ms) {
+        return invalid("markers must be sorted by time");
+    }
+    Ok(())
 }
 
 /// Asset paths come from project files and from other users, so they must stay inside the folder.
@@ -1217,8 +1323,17 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        for (id, at) in [("m1", 500), ("m2", 500), ("m3", 900)] {
+            let marker = format!(
+                r#"{{"op":"add_marker","sequence_id":"{seq}","marker":{{"id":"{id}","at_ms":{at}}}}}"#
+            );
+            p.apply(&serde_json::from_str(&marker).unwrap()).unwrap();
+        }
         let edits = [
             r#"{"op":"rename_project","name":"New"}"#.to_string(),
+            format!(r#"{{"op":"add_marker","sequence_id":"{seq}","marker":{{"id":"m0","at_ms":500,"label":"Drop"}}}}"#),
+            r#"{"op":"update_marker","marker_id":"m1","at_ms":2000,"label":"Later"}"#.into(),
+            r#"{"op":"remove_marker","marker_id":"m2"}"#.into(),
             r#"{"op":"save_skill","skill":{"name":"a","description":"d","instructions":"i"}}"#.into(),
             r#"{"op":"save_skill","skill":{"name":"b","description":"new","instructions":"i"}}"#.into(),
             r#"{"op":"remove_skill","name":"b"}"#.into(),

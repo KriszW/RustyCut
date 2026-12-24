@@ -1,0 +1,351 @@
+//! Edits that consist of several commands: moving a group of clips, taking the sound off a video
+//! and similar. They only calculate, so the interface can use them directly.
+
+use crate::command::{Command, EditError, Result};
+use crate::model::*;
+
+fn find<'a>(project: &'a Project, clip_id: &str) -> Result<(&'a Sequence, &'a Track, &'a Clip)> {
+    project
+        .find_clip(clip_id)
+        .ok_or_else(|| EditError::NotFound("clip", clip_id.into()))
+}
+
+/// Moves several clips by the same time and the same number of tracks. Clips of other people or
+/// tracks in between never get in the way of the group itself.
+pub fn move_group(seq: &Sequence, clip_ids: &[String], delta: Ms, rows: i64) -> Result<Command> {
+    let mut chosen: Vec<(usize, &Clip)> = Vec::new();
+    for (t, track) in seq.tracks.iter().enumerate() {
+        let clips = track.clips.iter().filter(|c| clip_ids.contains(&c.id));
+        chosen.extend(clips.map(|c| (t, c)));
+    }
+    let first = chosen.iter().map(|(_, c)| c.start_ms).min().unwrap_or(0);
+    let delta = delta.max(-first);
+    let target = |t: usize| -> Option<&Track> {
+        let to = usize::try_from(t as i64 + rows).ok()?;
+        let track = seq.tracks.get(to)?;
+        (track.kind == seq.tracks[t].kind && !track.locked).then_some(track)
+    };
+    // Either the whole group changes tracks or none of it.
+    let change_tracks = rows != 0 && chosen.iter().all(|(t, _)| target(*t).is_some());
+    // The clip in front goes first, so the others can follow into its place.
+    chosen.sort_by_key(|(t, c)| {
+        let row = if rows > 0 { -(*t as i64) } else { *t as i64 };
+        let time = if delta > 0 { -c.start_ms } else { c.start_ms };
+        if change_tracks {
+            (row, time)
+        } else {
+            (0, time)
+        }
+    });
+    let commands = chosen
+        .iter()
+        .map(|(t, c)| Command::MoveClip {
+            clip_id: c.id.clone(),
+            start_ms: c.start_ms + delta,
+            track_id: target(*t).filter(|_| change_tracks).map(|t| t.id.clone()),
+        })
+        .collect();
+    Ok(Command::batch("Move clips", commands))
+}
+
+/// Puts copies of clips at `at`, keeping their distances and tracks. A track that has no room gets
+/// a new one above it. Returns the edit and the ids of the copies.
+pub fn paste(seq: &Sequence, clips: &[(String, Clip)], at: Ms) -> (Command, Vec<String>) {
+    let first = clips.iter().map(|(_, c)| c.start_ms).min().unwrap_or(0);
+    let (mut commands, mut ids) = (Vec::new(), Vec::new());
+    let mut tracks: Vec<&String> = Vec::new();
+    for (track, _) in clips {
+        if !tracks.contains(&track) {
+            tracks.push(track);
+        }
+    }
+    for from in tracks {
+        let copies: Vec<Clip> = clips
+            .iter()
+            .filter(|(t, _)| t == from)
+            .map(|(_, c)| Clip {
+                id: new_id("clip"),
+                start_ms: c.start_ms - first + at,
+                ..c.clone()
+            })
+            .collect();
+        ids.extend(copies.iter().map(|c| c.id.clone()));
+        let audio = seq.track(from).map_or_else(
+            || copies.iter().all(is_sound),
+            |t| t.kind == TrackKind::Audio,
+        );
+        let kind = if audio {
+            TrackKind::Audio
+        } else {
+            TrackKind::Visual
+        };
+        let has_room = |t: &&Track| {
+            let free = |c: &Clip| t.free_start(c.start_ms, c.duration_ms, None) == c.start_ms;
+            t.kind == kind && !t.locked && copies.iter().all(free)
+        };
+        match seq.track(from).filter(has_room) {
+            Some(track) => commands.extend(copies.into_iter().map(|clip| Command::AddClip {
+                track_id: track.id.clone(),
+                clip,
+            })),
+            None => {
+                let name = if audio { "Audio" } else { "Overlay" };
+                let count = seq.tracks.iter().filter(|t| t.kind == kind).count();
+                let mut track = Track::new(format!("{name} {}", count + 1), kind);
+                track.clips = copies;
+                track.clips.sort_by_key(|c| c.start_ms);
+                commands.push(Command::AddTrack {
+                    sequence_id: seq.id.clone(),
+                    track,
+                    index: None,
+                });
+            }
+        }
+    }
+    (Command::batch("Paste", commands), ids)
+}
+
+/// Only a guess, for clips whose track no longer exists.
+fn is_sound(clip: &Clip) -> bool {
+    clip.media().is_some() && clip.transform == Transform::default() && clip.audio.volume != 1.0
+}
+
+/// Moves the sound of a video clip to an audio track, where it can be edited on its own.
+pub fn detach_audio(project: &Project, clip_id: &str) -> Result<Command> {
+    let (seq, track, clip) = find(project, clip_id)?;
+    let has_sound = clip
+        .media()
+        .and_then(|m| project.asset(&m.asset_id))
+        .is_some_and(|a| a.kind == AssetKind::Video && a.has_audio);
+    if track.kind == TrackKind::Audio || !has_sound || clip.audio.muted {
+        return Err(EditError::Invalid(
+            "this clip has no sound to detach".into(),
+        ));
+    }
+    let is_volume = |k: &&Keyframe| k.property == KeyframeProperty::Volume;
+    let mut sound = Clip::new(clip.start_ms, clip.duration_ms, clip.content.clone());
+    sound.audio = clip.audio.clone();
+    sound.keyframes = clip.keyframes.iter().filter(is_volume).cloned().collect();
+    let free = seq.tracks.iter().find(|t| {
+        t.kind == TrackKind::Audio
+            && !t.locked
+            && t.free_start(clip.start_ms, clip.duration_ms, None) == clip.start_ms
+    });
+    let add = match free {
+        Some(track) => Command::AddClip {
+            track_id: track.id.clone(),
+            clip: sound,
+        },
+        None => {
+            let mut track = Track::new("Sound", TrackKind::Audio);
+            track.clips.push(sound);
+            Command::AddTrack {
+                sequence_id: seq.id.clone(),
+                track,
+                index: None,
+            }
+        }
+    };
+    let mute = Command::SetAudio {
+        clip_id: clip_id.into(),
+        patch: AudioPatch {
+            muted: Some(true),
+            ..Default::default()
+        },
+    };
+    Ok(Command::batch("Detach audio", vec![add, mute]))
+}
+
+/// Shows the whole picture in front of a blurred copy that fills the canvas.
+pub fn blurred_background(project: &Project, clip_id: &str) -> Result<Command> {
+    let (seq, track, clip) = find(project, clip_id)?;
+    let (Some(media), TrackKind::Visual) = (clip.media(), track.kind) else {
+        return Err(EditError::Invalid(
+            "only a video or an image can have a blurred background".into(),
+        ));
+    };
+    let mut copy = Clip::new(
+        clip.start_ms,
+        clip.duration_ms,
+        ClipContent::Media(MediaProps {
+            fit: Fit::Cover,
+            ..media.clone()
+        }),
+    );
+    copy.effects = Effects {
+        blur: seq.width.min(seq.height) as f64 / 36.0,
+        brightness: 0.75,
+        ..clip.effects.clone()
+    };
+    // Blurred edges would let the background through.
+    copy.transform.scale = 1.1;
+    copy.audio.muted = true;
+    copy.fade_in_ms = clip.fade_in_ms;
+    copy.fade_out_ms = clip.fade_out_ms;
+    let row = seq
+        .tracks
+        .iter()
+        .position(|t| t.id == track.id)
+        .unwrap_or(0);
+    let below = seq.tracks[..row].iter().rev().find(|t| {
+        t.kind == TrackKind::Visual
+            && !t.locked
+            && t.name == BACKGROUND
+            && t.free_start(clip.start_ms, clip.duration_ms, None) == clip.start_ms
+    });
+    let add = match below {
+        Some(track) => Command::AddClip {
+            track_id: track.id.clone(),
+            clip: copy,
+        },
+        None => {
+            let mut track = Track::new(BACKGROUND, TrackKind::Visual);
+            track.clips.push(copy);
+            Command::AddTrack {
+                sequence_id: seq.id.clone(),
+                track,
+                index: Some(row),
+            }
+        }
+    };
+    let fit = Command::SetMedia {
+        clip_id: clip_id.into(),
+        patch: MediaPatch {
+            fit: Some(Fit::Contain),
+            ..Default::default()
+        },
+    };
+    Ok(Command::batch("Blurred background", vec![add, fit]))
+}
+
+const BACKGROUND: &str = "Background";
+
+/// Moves clips to the left until there are no gaps on the track.
+pub fn close_gaps(track: &Track) -> Command {
+    let mut end = 0;
+    let mut commands = Vec::new();
+    for clip in &track.clips {
+        if clip.start_ms != end {
+            commands.push(Command::MoveClip {
+                clip_id: clip.id.clone(),
+                start_ms: end,
+                track_id: None,
+            });
+        }
+        end += clip.duration_ms;
+    }
+    Command::batch("Close gaps", commands)
+}
+
+/// A copy of a sequence with new ids.
+pub fn duplicate_sequence(seq: &Sequence, name: impl Into<String>) -> Sequence {
+    let mut copy = seq.clone();
+    copy.id = new_id("seq");
+    copy.name = name.into();
+    for track in &mut copy.tracks {
+        track.id = new_id("trk");
+        for clip in &mut track.clips {
+            clip.id = new_id("clip");
+        }
+    }
+    for marker in &mut copy.markers {
+        marker.id = new_id("mrk");
+    }
+    copy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project() -> Project {
+        let mut p = Project::new("p", ProjectKind::Vertical);
+        p.assets.push(Asset {
+            id: "vid".into(),
+            name: "a.mp4".into(),
+            path: "a.mp4".into(),
+            kind: AssetKind::Video,
+            duration_ms: 10_000,
+            width: 1920,
+            height: 1080,
+            has_audio: true,
+            size_bytes: 1,
+            color_space: String::new(),
+            missing: false,
+        });
+        for (track, id, start) in [(0, "a", 0), (0, "b", 1000), (0, "c", 2000), (1, "d", 1500)] {
+            let content = ClipContent::Media(MediaProps {
+                asset_id: "vid".into(),
+                source_in_ms: 500,
+                ..Default::default()
+            });
+            let mut clip = Clip::new(start, 1000, content);
+            clip.id = id.into();
+            p.sequences[0].tracks[track].clips.push(clip);
+        }
+        p
+    }
+
+    fn starts(p: &Project, track: usize) -> Vec<(String, Ms)> {
+        let clips = p.sequences[0].tracks[track].clips.iter();
+        clips.map(|c| (c.id.clone(), c.start_ms)).collect()
+    }
+
+    #[test]
+    fn a_group_can_move_into_its_own_place() {
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut p = project();
+        let before = p.clone();
+        let right = move_group(&p.sequences[0], &ids(&["b", "c", "d"]), 400, 0).unwrap();
+        let undo = p.apply(&right).unwrap();
+        assert_eq!(starts(&p, 0)[1..], [("b".into(), 1400), ("c".into(), 2400)]);
+        assert_eq!(starts(&p, 1), [("d".into(), 1900)]);
+        p.apply(&undo).unwrap();
+        assert_eq!(p, before);
+        // Moving too far to the left stops at the beginning.
+        let left = move_group(&p.sequences[0], &ids(&["a", "b", "c", "d"]), -900, 0).unwrap();
+        p.apply(&left).unwrap();
+        assert_eq!(p, before);
+        // The track above is an audio track, so the group stays on its tracks.
+        let up = move_group(&p.sequences[0], &ids(&["c", "d"]), 2000, 1).unwrap();
+        p.apply(&up).unwrap();
+        assert_eq!(starts(&p, 1), [("d".into(), 3500)]);
+    }
+
+    #[test]
+    fn pasting_keeps_distances_and_finds_room() {
+        let mut p = project();
+        let seq = p.sequences[0].clone();
+        let copied: Vec<(String, Clip)> = [(0, 1), (1, 0), (0, 2)]
+            .map(|(t, c)| (seq.tracks[t].id.clone(), seq.tracks[t].clips[c].clone()))
+            .to_vec();
+        let (command, ids) = paste(&seq, &copied, 5000);
+        p.apply(&command).unwrap();
+        assert_eq!(
+            starts(&p, 0)[3..],
+            [(ids[0].clone(), 5000), (ids[1].clone(), 6000)]
+        );
+        assert_eq!(starts(&p, 1)[1], (ids[2].clone(), 5500));
+        let (command, _) = paste(&p.sequences[0], &copied, 0);
+        p.apply(&command).unwrap();
+        assert_eq!(p.sequences[0].tracks.len(), 4, "one track had no room");
+    }
+
+    #[test]
+    fn sound_and_background_are_separate_clips() {
+        let mut p = project();
+        p.apply(&detach_audio(&p, "b").unwrap()).unwrap();
+        let sound = &p.sequences[0].tracks[2].clips[0];
+        assert_eq!((sound.start_ms, sound.duration_ms), (1000, 1000));
+        assert_eq!(sound.media().unwrap().source_in_ms, 500);
+        assert!(p.find_clip("b").unwrap().2.audio.muted);
+        assert!(detach_audio(&p, "b").is_err(), "already detached");
+
+        for id in ["a", "b"] {
+            p.apply(&blurred_background(&p, id).unwrap()).unwrap();
+        }
+        let below = &p.sequences[0].tracks[0];
+        assert_eq!((below.name.as_str(), below.clips.len()), ("Background", 2));
+        assert!(below.clips[0].audio.muted && below.clips[0].effects.blur > 0.0);
+    }
+}
