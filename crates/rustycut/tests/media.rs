@@ -140,6 +140,32 @@ fn every_frame_of_a_long_edit_shows_the_right_clip() {
 }
 
 #[test]
+fn an_export_that_fails_or_is_cancelled_stops_as_a_whole() {
+    let (_dir, folder, mut p) = project();
+    ramp(&folder);
+    folder.rescan(&mut p).unwrap();
+    let asset = p.assets[0].clone();
+    for i in 0..20 {
+        add(&mut p, 0, media_clip(&asset.id, i * 1000, 1000, 0, 1.0));
+    }
+    let run = |cancel: &Cancel, progress: &mut dyn FnMut(f64)| {
+        let (seq, options) = (&p.sequences[0], ExportOptions::default());
+        let out = folder.export_path("out.mp4").unwrap();
+        let result = render::export(&folder, &p, seq, &options, &out, cancel, progress);
+        assert!(!out.exists());
+        result.unwrap_err()
+    };
+    let cancel = Cancel::default();
+    let error = run(&cancel, &mut |_| cancel.cancel());
+    assert!(matches!(error, media::Error::Cancelled), "{error}");
+
+    // The reason is reported, not that the other pieces were stopped because of it.
+    std::fs::write(folder.root().join(&asset.path), "not a video").unwrap();
+    let error = run(&Cancel::default(), &mut |_| {});
+    assert!(matches!(error, media::Error::Ffmpeg(_)), "{error}");
+}
+
+#[test]
 fn source_position_speed_and_sound_are_exact() {
     let (_dir, folder, mut p) = project();
     ramp(&folder);

@@ -14,13 +14,18 @@ use crate::svg;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::ScopedJoinHandle;
+use std::time::Duration;
 
-/// More clips than this in one piece means too many open decoders.
-const MAX_CLIPS_PER_PIECE: usize = 16;
+/// Every open video needs about 150 MB.
+const MAX_CLIPS_PER_PIECE: usize = 4;
 const AUDIO_RATE: u32 = 48_000;
-/// Every open video keeps some pictures per thread in memory, and 16 can be open.
+/// Every thread keeps some pictures in memory.
 const DECODER_THREADS: &str = "4";
 /// Turns transparency into a grey picture.
 const ALPHA: &str = "format=rgba,alphaextract,format=gray";
@@ -186,6 +191,7 @@ impl Layer<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Builder<'a> {
     folder: &'a Folder,
     project: &'a Project,
@@ -1209,6 +1215,130 @@ pub fn frame(
     media::run(&mut c, &Cancel::default())
 }
 
+/// One FFmpeg can only keep about five cores busy.
+fn pieces_at_once() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 5).clamp(1, 4))
+}
+
+/// The sound and the picture of a piece.
+type PieceFiles = (PathBuf, Option<PathBuf>);
+
+/// Renders all pieces, several at once on a large computer. `progress` receives the number of
+/// finished frames.
+fn render_pieces(
+    builder: &Builder,
+    options: &ExportOptions,
+    pieces: &[Frames],
+    cancel: &Cancel,
+    mut progress: impl FnMut(f64),
+) -> Result<Vec<PieceFiles>> {
+    let next = AtomicUsize::new(0);
+    // Also stops the others when one fails.
+    let stop = Cancel::default();
+    let (sender, reports) = mpsc::channel();
+    let work = |sender: mpsc::Sender<(usize, f64)>| -> Result<Vec<(usize, PieceFiles)>> {
+        let mut finished = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(piece) = pieces.get(i) else {
+                return Ok(finished);
+            };
+            let report = |frames| {
+                let _ = sender.send((i, frames));
+            };
+            match render_piece(builder, options, i, *piece, &stop, report) {
+                Ok(files) => finished.push((i, files)),
+                Err(e) => {
+                    stop.cancel();
+                    return Err(e);
+                }
+            }
+        }
+    };
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..pieces_at_once().min(pieces.len()))
+            .map(|_| {
+                let sender = sender.clone();
+                scope.spawn(|| work(sender))
+            })
+            .collect();
+        drop(sender);
+        let mut done = vec![0.0; pieces.len()];
+        loop {
+            match reports.recv_timeout(Duration::from_millis(200)) {
+                Ok((i, frames)) => {
+                    done[i] = f64::max(done[i], frames);
+                    progress(done.iter().sum());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if cancel.is_cancelled() {
+                stop.cancel();
+            }
+        }
+        let join = |w: ScopedJoinHandle<_>| w.join().unwrap_or_else(|e| resume_unwind(e));
+        workers.into_iter().map(join).collect()
+    });
+    cancel.check()?;
+    let mut files = Vec::new();
+    let mut stopped = None;
+    for result in results {
+        match result {
+            Ok(finished) => files.extend(finished),
+            Err(Error::Cancelled) => stopped = Some(Error::Cancelled),
+            Err(reason) => return Err(reason),
+        }
+    }
+    if let Some(e) = stopped {
+        return Err(e);
+    }
+    files.sort_by_key(|(i, _)| *i);
+    Ok(files.into_iter().map(|(_, files)| files).collect())
+}
+
+fn render_piece(
+    builder: &Builder,
+    options: &ExportOptions,
+    number: usize,
+    piece: Frames,
+    cancel: &Cancel,
+    mut progress: impl FnMut(f64),
+) -> Result<PieceFiles> {
+    cancel.check()?;
+    // Pieces can contain the same clip, so each one draws its pictures into its own folder.
+    let temp = builder.temp.join(number.to_string());
+    std::fs::create_dir(&temp).map_err(io_err(temp.display()))?;
+    let builder = Builder {
+        temp: &temp,
+        ..*builder
+    };
+    let sound = temp.with_extension("wav");
+    let graph = builder.audio(piece)?;
+    let mut c = ffmpeg_with_graph(&graph, &temp.join("audio.txt"))?;
+    c.args(["-map", "[audio]", "-c:a", "pcm_f32le"]).arg(&sound);
+    media::run(&mut c, cancel)?;
+    let frames = (piece.to - piece.from) as f64;
+    if !options.format.has_video() {
+        progress(frames);
+        return Ok((sound, None));
+    }
+
+    let webm = options.format == Format::Webm;
+    let video = temp.with_extension(if webm { "webm" } else { "mp4" });
+    let graph = builder.video(piece)?;
+    let mut c = ffmpeg_with_graph(&graph, &temp.join("video.txt"))?;
+    c.args(["-map", "[video]"]);
+    encoder_args(&mut c, options, builder.seq.fps);
+    c.arg(&video);
+    media::run_with_progress(&mut c, cancel, |seconds| {
+        progress((seconds * builder.seq.fps as f64).clamp(0.0, frames));
+    })?;
+    // The drawn pictures are no longer needed, and there can be many.
+    let _ = std::fs::remove_dir_all(&temp);
+    Ok((sound, Some(video)))
+}
+
 /// Renders a sequence to a file. `progress` receives values from 0 to 1.
 pub fn export(
     folder: &Folder,
@@ -1234,36 +1364,11 @@ pub fn export(
         scale,
     };
     let pieces = builder.pieces(total);
-    let (mut videos, mut sounds) = (Vec::new(), Vec::new());
-    for (i, piece) in pieces.iter().enumerate() {
-        cancel.check()?;
-        let sound = temp.path().join(format!("{i}.wav"));
-        let graph = builder.audio(*piece)?;
-        let mut c = ffmpeg_with_graph(&graph, &temp.path().join(format!("{i}-audio.txt")))?;
-        c.args(["-map", "[audio]", "-c:a", "pcm_f32le"]).arg(&sound);
-        media::run(&mut c, cancel)?;
-        sounds.push(sound);
-        if !options.format.has_video() {
-            progress((i + 1) as f64 / pieces.len() as f64 * 0.97);
-            continue;
-        }
-
-        let webm = options.format == Format::Webm;
-        let video = temp
-            .path()
-            .join(format!("{i}.{}", if webm { "webm" } else { "mp4" }));
-        let graph = builder.video(*piece)?;
-        let mut c = ffmpeg_with_graph(&graph, &temp.path().join(format!("{i}-video.txt")))?;
-        c.args(["-map", "[video]"]);
-        encoder_args(&mut c, options, seq.fps);
-        c.arg(&video);
-        let done = piece.from as f64;
-        media::run_with_progress(&mut c, cancel, |seconds| {
-            let frames = done + seconds * seq.fps as f64;
-            progress((frames / total as f64 * 0.97).clamp(0.0, 0.97));
-        })?;
-        videos.push(video);
-    }
+    let files = render_pieces(&builder, options, &pieces, cancel, |frames| {
+        progress((frames / total as f64 * 0.97).clamp(0.0, 0.97));
+    })?;
+    let sounds: Vec<PathBuf> = files.iter().map(|f| f.0.clone()).collect();
+    let videos: Vec<PathBuf> = files.into_iter().filter_map(|f| f.1).collect();
 
     let partial = temp
         .path()
