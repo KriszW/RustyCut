@@ -447,7 +447,16 @@ fn MediaElement(
             style=style
             src=source
             on:seeked=move |_| seeked.update(|n| *n += 1)
-            on:loadeddata=move |_| seeked.update(|n| *n += 1)
+            on:loadeddata=move |_| {
+                // The web view of Android draws nothing before the first seek or playback.
+                if let Some(element) = node.get_untracked()
+                    && element.paused()
+                    && !element.seeking()
+                {
+                    element.set_current_time(element.current_time());
+                }
+                seeked.update(|n| *n += 1);
+            }
             on:error=move |_| failed.set(true)
         ></video>
         <Show when=move || failed.get() && active.get().is_some()>
@@ -678,7 +687,7 @@ fn start_drag(
                     (patch.x, patch.y) = (Some(x), Some(y));
                 }
                 Grip::Scale => {
-                    let ratio = b.0.hypot(b.1) / a.0.hypot(a.1).max(1.0);
+                    let ratio = b.0.hypot(b.1) / a.0.hypot(a.1).max(12.0);
                     patch.scale = Some((drag.scale * ratio).clamp(0.01, 20.0));
                 }
                 Grip::Rotate => {

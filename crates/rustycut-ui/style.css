@@ -463,12 +463,19 @@ progress {
 .toasts {
   position: fixed;
   z-index: var(--layer-toast);
-  left: 50%;
-  bottom: calc(16px + env(safe-area-inset-bottom));
+  inset: auto auto calc(16px + env(safe-area-inset-bottom)) 50%;
   transform: translateX(-50%);
-  display: grid;
-  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  overflow: visible;
   width: min(440px, calc(100vw - 24px));
+}
+
+.toast + .toast {
+  margin-top: 8px;
 }
 
 .toast {
@@ -1245,17 +1252,21 @@ progress {
   touch-action: none;
 }
 
-/* The area that reacts is larger than what is visible. */
-.handle::after {
-  content: "";
-  position: absolute;
-  inset: -10px;
+/* The area that reacts is larger than what is visible. It only grows away from the object, because
+   on a small object the handles would otherwise cover everything and it could not be moved. */
+.handle {
+  --reach: -16px;
 }
 
 @media (pointer: coarse) {
-  .handle::after {
-    inset: -17px;
+  .handle {
+    --reach: -34px;
   }
+}
+
+.handle::after {
+  content: "";
+  position: absolute;
 }
 
 .handle.nw {
@@ -1264,10 +1275,18 @@ progress {
   cursor: nwse-resize;
 }
 
+.handle.nw::after {
+  inset: var(--reach) 0 0 var(--reach);
+}
+
 .handle.ne {
   top: -8px;
   right: -8px;
   cursor: nesw-resize;
+}
+
+.handle.ne::after {
+  inset: var(--reach) var(--reach) 0 0;
 }
 
 .handle.sw {
@@ -1276,10 +1295,18 @@ progress {
   cursor: nesw-resize;
 }
 
+.handle.sw::after {
+  inset: 0 0 var(--reach) var(--reach);
+}
+
 .handle.se {
   right: -8px;
   bottom: -8px;
   cursor: nwse-resize;
+}
+
+.handle.se::after {
+  inset: 0 var(--reach) var(--reach) 0;
 }
 
 .handle.rotate {
@@ -1287,6 +1314,10 @@ progress {
   left: calc(50% - 7px);
   background: var(--color-primary);
   cursor: grab;
+}
+
+.handle.rotate::after {
+  inset: var(--reach) -12px -4px;
 }
 
 .their-pointer {
@@ -1786,6 +1817,12 @@ progress {
 
   .timeline-zoom input {
     display: none;
+  }
+
+  /* Fades out where there is more to scroll to. */
+  .toolbar {
+    padding-right: 24px;
+    mask-image: linear-gradient(to left, transparent, #000 28px);
   }
 }
 

@@ -35,8 +35,9 @@ def video(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return file
 
 
-def open_page(browser: Browser, width: int = 1400, height: int = 900) -> tuple[Page, list[str]]:
-    page = browser.new_context(viewport={"width": width, "height": height}).new_page()
+def open_page(browser: Browser, phone: bool = False) -> tuple[Page, list[str]]:
+    size = {"width": 390, "height": 780} if phone else {"width": 1400, "height": 900}
+    page = browser.new_context(viewport=size, is_mobile=phone, has_touch=phone).new_page()
     errors: list[str] = []
     page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -90,7 +91,7 @@ def test_two_people_edit_one_video(browser: Browser, video: Path):
     anna.get_by_role("button", name="Create a link").click()
     link = anna.get_by_label("Invitation link").input_value()
     anna.keyboard.press("Escape")
-    ben, ben_errors = open_page(browser, width=390, height=780)
+    ben, ben_errors = open_page(browser, phone=True)
     ben.goto(link)
     ben.get_by_label("Your name").fill("Ben")
     ben.get_by_label("Email").fill("ben@example.com")
@@ -102,6 +103,12 @@ def test_two_people_edit_one_video(browser: Browser, video: Path):
     ben.get_by_role("button", name="Rectangle").click()
     expect(anna.locator(".clip.shape")).to_have_count(1)
     expect(anna.locator(".their-selection")).to_have_count(1)
+    # The areas for fingers around the handles must not cover a small object.
+    ben.get_by_role("button", name="Title", exact=True).click()
+    ben.get_by_role("button", name="Text", exact=True).click()
+    hit = """box => { const r = box.getBoundingClientRect();
+        return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2).className }"""
+    assert "handle" not in ben.locator(".handles").evaluate(hit)
     export = ben.get_by_role("button", name="Export").first.bounding_box()
     assert export and export["x"] + export["width"] <= 390
 
