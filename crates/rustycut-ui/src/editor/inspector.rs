@@ -971,7 +971,7 @@ fn Presets() -> impl IntoView {
                                                     contrast: Some(v[1]),
                                                     saturation: Some(v[2]),
                                                     hue: Some(v[3]),
-                                                    blur: None,
+                                                    ..Default::default()
                                                 },
                                             ),
                                         );

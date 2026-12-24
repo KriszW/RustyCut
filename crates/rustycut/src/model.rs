@@ -287,7 +287,8 @@ patchable! {
 }
 
 patchable! {
-    /// Colour and blur effects. They match the CSS filters of the same name.
+    /// Colour, blur and blending. Brightness, contrast, saturation, hue and blur match the CSS
+    /// filters of the same name.
     Effects, EffectsPatch {
         /// 0 to 2, 1 is unchanged.
         brightness: f64 = 1.0,
@@ -299,6 +300,22 @@ patchable! {
         hue: f64 = 0.0,
         /// Blur radius in canvas pixels, 0 to 100.
         blur: f64 = 0.0,
+        /// -1 (cold, blue) to 1 (warm, orange).
+        temperature: f64 = 0.0,
+        /// -1 (green) to 1 (magenta).
+        tint: f64 = 0.0,
+        /// -1 to 1. Darkens or brightens the dark parts only.
+        shadows: f64 = 0.0,
+        /// -1 to 1. Darkens or brightens the bright parts only.
+        highlights: f64 = 0.0,
+        /// 0 to 1. Turns black into grey for a faded, matte look.
+        fade: f64 = 0.0,
+        /// 0 to 1.
+        sharpen: f64 = 0.0,
+        /// 0 to 1. Darkens the corners.
+        vignette: f64 = 0.0,
+        /// How the clip mixes with what is underneath it.
+        blend: BlendMode = BlendMode::Normal,
     }
 }
 
@@ -378,6 +395,120 @@ pub enum Align {
 pub enum ShapeKind {
     Rectangle,
     Ellipse,
+    Triangle,
+    Diamond,
+    Hexagon,
+    Star,
+    Heart,
+    /// Points to the right.
+    Arrow,
+    SpeechBubble,
+}
+
+impl ShapeKind {
+    pub const ALL: [ShapeKind; 9] = [
+        ShapeKind::Rectangle,
+        ShapeKind::Ellipse,
+        ShapeKind::Triangle,
+        ShapeKind::Diamond,
+        ShapeKind::Hexagon,
+        ShapeKind::Star,
+        ShapeKind::Heart,
+        ShapeKind::Arrow,
+        ShapeKind::SpeechBubble,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShapeKind::Rectangle => "Rectangle",
+            ShapeKind::Ellipse => "Ellipse",
+            ShapeKind::Triangle => "Triangle",
+            ShapeKind::Diamond => "Diamond",
+            ShapeKind::Hexagon => "Hexagon",
+            ShapeKind::Star => "Star",
+            ShapeKind::Heart => "Heart",
+            ShapeKind::Arrow => "Arrow",
+            ShapeKind::SpeechBubble => "Speech bubble",
+        }
+    }
+}
+
+/// The names have the same meaning as in CSS and in photo editors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    HardLight,
+    Darken,
+    Lighten,
+    /// Adds the light of both. Good for fire, sparks and light leaks on black.
+    Add,
+    Difference,
+}
+
+/// Makes one colour of a video or image transparent, for footage in front of a green screen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ChromaKey {
+    /// `#rrggbb`. It has to be a real colour, not grey.
+    pub color: String,
+    /// 0 to 1. Higher values remove more shades of the colour.
+    pub tolerance: f64,
+    /// 0 to 1. Width of the soft edge.
+    pub softness: f64,
+    /// 0 to 1. Removes light of the key colour that falls on the subject.
+    pub spill: f64,
+}
+
+impl Default for ChromaKey {
+    fn default() -> Self {
+        ChromaKey {
+            color: "#00b140".into(),
+            tolerance: 0.5,
+            softness: 0.2,
+            spill: 0.8,
+        }
+    }
+}
+
+/// Shows only the part of a clip that lies inside a shape.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Mask {
+    pub shape: ShapeKind,
+    /// Centre of the shape as an offset from the centre of the clip. 0.5 is its right edge.
+    pub x: f64,
+    pub y: f64,
+    /// Size as a fraction of the clip, 0.01 to 3.
+    pub width: f64,
+    pub height: f64,
+    /// Clockwise degrees.
+    pub rotation: f64,
+    /// 0 to 1. Only for rectangles; 1 gives fully round ends.
+    pub corner_radius: f64,
+    /// 0 to 1. Softness of the edge.
+    pub feather: f64,
+    /// Hide the inside instead of the outside.
+    pub invert: bool,
+}
+
+impl Default for Mask {
+    fn default() -> Self {
+        Mask {
+            shape: ShapeKind::Rectangle,
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            rotation: 0.0,
+            corner_radius: 0.0,
+            feather: 0.0,
+            invert: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -406,10 +537,20 @@ pub enum TransitionKind {
     SlideUp,
     SlideDown,
     Zoom,
+    /// The edge of the picture moves to the left and uncovers it.
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    /// A growing circle uncovers the picture.
+    Circle,
+    Spin,
+    /// Grows a little too large and settles. Good for text, stickers and shapes.
+    Pop,
 }
 
-/// How a clip enters. If another clip ends exactly where this one starts, its last frame is held
-/// underneath for the length of the transition.
+/// How a clip enters or leaves. If a clip enters where another one ends exactly, the last frame of that
+/// one is held underneath for the length of the transition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Transition {
     pub kind: TransitionKind,
@@ -423,6 +564,10 @@ pub enum KeyframeProperty {
     Y,
     Scale,
     Rotation,
+    /// 0 to 1.
+    Opacity,
+    /// 0 to 2. Loudness of a clip with sound.
+    Volume,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -431,11 +576,17 @@ pub enum Easing {
     Linear,
     #[default]
     EaseInOut,
+    /// Starts slowly.
+    EaseIn,
+    /// Ends slowly.
+    EaseOut,
+    /// Goes a little too far and comes back.
+    Back,
     /// Jump to the next value without moving in between.
     Hold,
 }
 
-/// Animates one property. Keyframes replace the static transform value of that property.
+/// Animates one property. Keyframes replace the static value of that property.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Keyframe {
     pub property: KeyframeProperty,
@@ -459,6 +610,10 @@ pub struct Clip {
     pub transform: Transform,
     #[serde(default)]
     pub effects: Effects,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<ChromaKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Mask>,
     #[serde(default)]
     pub audio: AudioProps,
     #[serde(default)]
@@ -467,6 +622,9 @@ pub struct Clip {
     pub fade_out_ms: Ms,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    /// How the clip leaves. The transition above is how it enters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Transition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyframes: Vec<Keyframe>,
 }
@@ -480,10 +638,13 @@ impl Clip {
             content,
             transform: Transform::default(),
             effects: Effects::default(),
+            key: None,
+            mask: None,
             audio: AudioProps::default(),
             fade_in_ms: 0,
             fade_out_ms: 0,
             transition: None,
+            exit: None,
             keyframes: Vec::new(),
         }
     }
@@ -506,10 +667,7 @@ impl Clip {
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| "Missing media".into()),
             ClipContent::Text(t) => t.text.lines().next().unwrap_or("Text").to_string(),
-            ClipContent::Shape(s) => match s.shape {
-                ShapeKind::Rectangle => "Rectangle".into(),
-                ShapeKind::Ellipse => "Ellipse".into(),
-            },
+            ClipContent::Shape(s) => s.shape.label().into(),
         }
     }
 }

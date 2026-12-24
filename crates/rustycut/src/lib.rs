@@ -6,6 +6,7 @@
 
 pub mod command;
 pub mod evaluate;
+pub mod look;
 pub mod model;
 pub mod replica;
 pub mod skills;

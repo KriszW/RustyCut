@@ -3,8 +3,9 @@
 //! Any time range can be rendered on its own. Long edits are rendered in pieces so that only a
 //! few source files are open at once, and the pieces are joined without re-encoding.
 
-use crate::evaluate::{effective_transition, natural_size, tail_ms};
+use crate::evaluate::{effective_exit, effective_transition, movement, natural_size, tail_ms};
 use crate::folder::Folder;
+use crate::look::{self, KeyPlan};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::svg;
@@ -17,6 +18,8 @@ use std::sync::OnceLock;
 /// More clips than this in one piece means too many open decoders.
 const MAX_CLIPS_PER_PIECE: usize = 16;
 const AUDIO_RATE: u32 = 48_000;
+/// Turns transparency into a grey picture.
+const ALPHA: &str = "format=rgba,alphaextract,format=gray";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +64,63 @@ struct Graph {
     filter: String,
 }
 
+/// The filters of one layer. Simple ones are collected in a chain; the others need several streams
+/// and are written directly.
+struct Layer<'a> {
+    graph: &'a mut Graph,
+    index: usize,
+    /// Label of the stream that the chain starts from.
+    from: String,
+    chain: Vec<String>,
+    labels: usize,
+}
+
+impl Layer<'_> {
+    fn push(&mut self, filter: impl Into<String>) {
+        self.chain.push(filter.into());
+    }
+
+    fn label(&mut self) -> String {
+        self.labels += 1;
+        format!("[l{}n{}]", self.index, self.labels)
+    }
+
+    /// Ends the chain and returns the label of its result.
+    fn end(&mut self) -> String {
+        if !self.chain.is_empty() {
+            let to = self.label();
+            let chain = std::mem::take(&mut self.chain).join(",");
+            let _ = writeln!(self.graph.filter, "{}{chain}{to};", self.from);
+            self.from = to;
+        }
+        self.from.clone()
+    }
+
+    fn split<const N: usize>(&mut self) -> [String; N] {
+        self.push(format!("split={N}"));
+        let chain = std::mem::take(&mut self.chain).join(",");
+        let to: [String; N] = std::array::from_fn(|_| self.label());
+        let _ = writeln!(self.graph.filter, "{}{chain}{};", self.from, to.concat());
+        to
+    }
+
+    /// Writes one step with any number of inputs. Its result becomes the current stream.
+    fn step(&mut self, inputs: &[&str], filter: &str) -> String {
+        let to = self.label();
+        let _ = writeln!(self.graph.filter, "{}{filter}{to};", inputs.concat());
+        self.from = to.clone();
+        to
+    }
+
+    /// Makes the layer more transparent where a grey stream of the same size is dark.
+    fn multiply_alpha(&mut self, mask: &str) {
+        let [picture, copy] = self.split();
+        let alpha = self.step(&[&copy], ALPHA);
+        let alpha = self.step(&[&alpha, mask], "blend=all_mode=multiply:shortest=1");
+        self.step(&[&picture, &alpha], "alphamerge");
+    }
+}
+
 struct Builder<'a> {
     folder: &'a Folder,
     project: &'a Project,
@@ -85,9 +145,17 @@ fn hex(color: &str) -> String {
     format!("0x{}", color.trim_start_matches('#'))
 }
 
-/// `smoothstep` as an FFmpeg expression.
-fn smooth_expr(p: &str) -> String {
-    format!("(st(0,clip({p},0,1))*ld(0)*(3-2*ld(0)))")
+/// [`Easing::at`] as an FFmpeg expression.
+fn ease_expr(easing: Easing, p: &str) -> String {
+    let p = format!("st(0,clip({p},0,1))");
+    match easing {
+        Easing::Linear => format!("({p})"),
+        Easing::EaseInOut => format!("({p}*ld(0)*(3-2*ld(0)))"),
+        Easing::EaseIn => format!("({p}*ld(0))"),
+        Easing::EaseOut => format!("({p}*(2-ld(0)))"),
+        Easing::Back => format!("({p}*0+1+2.7*pow(ld(0)-1,3)+1.7*pow(ld(0)-1,2))"),
+        Easing::Hold => "0".into(),
+    }
 }
 
 /// The value of a property as an expression of `t`, the seconds since the clip started.
@@ -102,6 +170,9 @@ fn property_expr(clip: &Clip, property: KeyframeProperty, t: &str) -> (String, b
         return (num(v), false);
     };
     let mut expr = num(last.value);
+    if keys.len() == 1 {
+        return (expr, false);
+    }
     for pair in keys.windows(2).rev() {
         let (a, b) = (pair[0], pair[1]);
         let (ta, tb) = (a.at_ms as f64 / 1000.0, b.at_ms as f64 / 1000.0);
@@ -109,11 +180,7 @@ fn property_expr(clip: &Clip, property: KeyframeProperty, t: &str) -> (String, b
             continue;
         }
         let p = format!("({t}-{})/{}", num(ta), num(tb - ta));
-        let p = match a.easing {
-            Easing::Linear => p,
-            Easing::EaseInOut => smooth_expr(&p),
-            Easing::Hold => "0".into(),
-        };
+        let p = ease_expr(a.easing, &p);
         expr = format!(
             "if(lt({t},{}),{}+{}*{p},{expr})",
             num(tb),
@@ -128,7 +195,7 @@ fn property_expr(clip: &Clip, property: KeyframeProperty, t: &str) -> (String, b
             num(first.at_ms as f64 / 1000.0),
             num(first.value)
         ),
-        keys.len() > 1,
+        true,
     )
 }
 
@@ -188,7 +255,6 @@ impl Builder<'_> {
         let first = frame_at(clip.start_ms, self.seq.fps);
         let count = shown.to - shown.from;
         let local_start = (shown.from - first) as f64 / fps;
-        let input = g.inputs.len();
         let (nw, nh) = natural_size(self.project, self.seq, clip);
         let t = &clip.transform;
 
@@ -201,7 +267,13 @@ impl Builder<'_> {
             .unwrap_or(t.scale);
         let k = self.scale * max_scale;
 
-        let mut chain: Vec<String> = Vec::new();
+        let mut l = Layer {
+            from: format!("[{}:v:0]", g.inputs.len()),
+            graph: g,
+            index,
+            chain: Vec::new(),
+            labels: 0,
+        };
         match &clip.content {
             ClipContent::Media(m) => {
                 let asset = self
@@ -214,14 +286,14 @@ impl Builder<'_> {
                     .to_string_lossy()
                     .into_owned();
                 if asset.kind == AssetKind::Image {
-                    g.inputs.push(still_input(path, fps));
+                    l.graph.inputs.push(still_input(path, fps));
                 } else {
                     let clip_end = clip.duration_ms as f64 / 1000.0;
                     // Under a transition only the last frame is needed.
                     let from = local_start.min(clip_end - 1.0 / fps).max(0.0);
                     let source = m.source_in_ms as f64 / 1000.0 + from * m.speed;
                     let length = (clip_end - from + 1.0 / fps) * m.speed;
-                    g.inputs.push(vec![
+                    l.graph.inputs.push(vec![
                         "-ss".into(),
                         num(source),
                         "-t".into(),
@@ -231,10 +303,10 @@ impl Builder<'_> {
                         "-i".into(),
                         path,
                     ]);
-                    chain.push(format!("setpts=(PTS-STARTPTS)/{}", num(m.speed)));
+                    l.push(format!("setpts=(PTS-STARTPTS)/{}", num(m.speed)));
                     // Untagged HD video is BT.709 in practice, but FFmpeg would assume BT.601.
                     if matches!(asset.color_space.as_str(), "" | "unknown") && asset.height >= 720 {
-                        chain.push("setparams=colorspace=bt709".into());
+                        l.push("setparams=colorspace=bt709");
                     }
                 }
             }
@@ -248,24 +320,25 @@ impl Builder<'_> {
                 if !path.exists() {
                     rasterise(&drawing, k, &path)?;
                 }
-                g.inputs
+                l.graph
+                    .inputs
                     .push(still_input(path.to_string_lossy().into_owned(), fps));
             }
         }
-        chain.push(format!("fps={fps}"));
+        l.push(format!("fps={fps}"));
         // Hold the last frame so rounding or a transition never leaves a hole.
-        chain.push("tpad=stop=-1:stop_mode=clone".into());
-        chain.push(format!("trim=end_frame={count}"));
+        l.push("tpad=stop=-1:stop_mode=clone");
+        l.push(format!("trim=end_frame={count}"));
         // From here on `t` is the time since the clip started.
-        chain.push(format!("setpts=N+{}", shown.from - first));
-        chain.push("format=rgba".into());
+        l.push(format!("setpts=N+{}", shown.from - first));
+        l.push("format=rgba");
 
         let (cw, ch) = (
             1.0 - t.crop_left - t.crop_right,
             1.0 - t.crop_top - t.crop_bottom,
         );
         if cw < 1.0 || ch < 1.0 {
-            chain.push(format!(
+            l.push(format!(
                 "crop=w='max(1,iw*{})':h='max(1,ih*{})':x='iw*{}':y='ih*{}'",
                 num(cw),
                 num(ch),
@@ -274,28 +347,142 @@ impl Builder<'_> {
             ));
         }
         let size = |v: f64| (v * k).round().clamp(1.0, 16_000.0);
-        chain.push(format!(
-            "scale={}:{}:flags=bicubic,setsar=1",
-            size(nw * cw),
-            size(nh * ch)
-        ));
+        let (width, height) = (size(nw * cw), size(nh * ch));
+        l.push(format!("scale={width}:{height}:flags=bicubic,setsar=1"));
+        if let Some(plan) = clip.key.as_ref().and_then(KeyPlan::new) {
+            chroma_key(&mut l, &plan);
+        }
+        self.effects(clip, max_scale, &mut l);
+        // Pictures that belong to this layer repeat like every other still.
+        let clock = format!("trim=end_frame={count},setpts=N+{}", shown.from - first);
+        let still = |l: &mut Layer, name: &str, markup: String| -> Result<String> {
+            let path = self.temp.join(format!("{}-{name}.png", clip.id));
+            if !path.exists() {
+                let drawing = svg::Drawing {
+                    markup,
+                    width: nw * cw,
+                    height: nh * ch,
+                };
+                rasterise(&drawing, k, &path)?;
+            }
+            let input = format!("[{}:v:0]", l.graph.inputs.len());
+            let path = path.to_string_lossy().into_owned();
+            l.graph.inputs.push(still_input(path, fps));
+            Ok(input)
+        };
+        let hold = format!(
+            "format=rgba,scale={width}:{height},fps={fps},tpad=stop=-1:stop_mode=clone,{clock}"
+        );
+        if clip.effects.vignette > 0.0 {
+            let picture = l.end();
+            let markup = svg::vignette(clip.effects.vignette, nw * cw, nh * ch);
+            let input = still(&mut l, "vignette", markup)?;
+            let dark = l.step(&[&input], &hold);
+            l.step(&[&picture, &dark], "overlay=format=rgb,format=rgba");
+        }
+        if let Some(mask) = &clip.mask {
+            let picture = l.end();
+            let input = still(&mut l, "mask", svg::mask(mask, nw * cw, nh * ch))?;
+            let mask = l.step(&[&input], &format!("{hold},{ALPHA}"));
+            l.from = picture;
+            l.multiply_alpha(&mask);
+        }
         if t.flip_h {
-            chain.push("hflip".into());
+            l.push("hflip");
         }
         if t.flip_v {
-            chain.push("vflip".into());
+            l.push("vflip");
         }
-        self.effects(clip, max_scale, &mut chain);
 
-        let transition = effective_transition(clip);
-        if t.opacity < 1.0 {
-            chain.push(format!("colorchannelmixer=aa={}", num(t.opacity)));
+        // Movements, each with its progress as an expression of the time since the clip started.
+        let entering = effective_transition(clip).map(|(kind, d)| (kind, d, false));
+        let leaving = effective_exit(clip).map(|(kind, d)| (kind, d, true));
+        let moves: Vec<_> = entering
+            .into_iter()
+            .chain(leaving)
+            .map(|(kind, d, leaving)| {
+                let seconds = num(d as f64 / 1000.0);
+                let end = num(clip.duration_ms as f64 / 1000.0);
+                let progress = move |t: &str| {
+                    if leaving {
+                        format!("({end}-{t})/{seconds}")
+                    } else {
+                        format!("{t}/{seconds}")
+                    }
+                };
+                (movement(kind, leaving), d, leaving, progress)
+            })
+            .collect();
+
+        for (m, d, leaving, progress) in &moves {
+            if m.fade {
+                l.push(if *leaving {
+                    fade("out", clip.duration_ms - d, *d)
+                } else {
+                    fade("in", 0, *d)
+                });
+            }
+            let done = ease_expr(Easing::EaseInOut, &progress("T"));
+            // One row or column is enough for a straight edge.
+            let (w, h, visible) = match m.cover {
+                Some(side) => {
+                    let (w, h) = if side % 2 == 1 {
+                        (width, 2.0)
+                    } else {
+                        (2.0, height)
+                    };
+                    let (at, size) = if side % 2 == 1 {
+                        ("X", width)
+                    } else {
+                        ("Y", height)
+                    };
+                    let visible = if side == 0 || side == 3 {
+                        format!("gte({at}+0.5,{size}*(1-{done}))")
+                    } else {
+                        format!("lt({at}+0.5,{size}*{done})")
+                    };
+                    (w, h, visible)
+                }
+                None if m.circle => {
+                    let (x, y) = (width / 2.0, height / 2.0);
+                    let radius = num(x.hypot(y));
+                    let visible = format!("lte(hypot(X+0.5-{x},Y+0.5-{y}),{radius}*{done})");
+                    (width, height, visible)
+                }
+                None => continue,
+            };
+            let picture = l.end();
+            let when = if *leaving {
+                format!("gte(t,{})", num((clip.duration_ms - d) as f64 / 1000.0))
+            } else {
+                format!("lt(t,{})", num(*d as f64 / 1000.0))
+            };
+            let mask = l.step(
+                &[],
+                &format!(
+                    "color=s={w}x{h}:r={fps},format=gray,{clock},lut=y=255,geq=lum='255*{visible}':enable='{when}',scale={width}:{height}:flags=neighbor"
+                ),
+            );
+            l.from = picture;
+            l.multiply_alpha(&mask);
         }
-        if let Some((TransitionKind::Fade | TransitionKind::Zoom, d)) = transition {
-            chain.push(fade("in", 0, d));
+
+        let (opacity, blinking) = property_expr(clip, KeyframeProperty::Opacity, "T");
+        if blinking {
+            let picture = l.end();
+            let mask = l.step(
+                &[],
+                &format!(
+                    "color=s=2x2:r={fps},format=gray,{clock},geq=lum='255*clip({opacity},0,1)',scale={width}:{height}:flags=neighbor"
+                ),
+            );
+            l.from = picture;
+            l.multiply_alpha(&mask);
+        } else if opacity != "1" {
+            l.push(format!("colorchannelmixer=aa='{opacity}'"));
         }
         if clip.fade_in_ms > 0 {
-            chain.push(fade("in", 0, clip.fade_in_ms));
+            l.push(fade("in", 0, clip.fade_in_ms));
         }
         if clip.fade_out_ms > 0 {
             let start = clip.duration_ms - clip.fade_out_ms;
@@ -303,74 +490,123 @@ impl Builder<'_> {
                 // The fade is longer than the clip, so it is already partly transparent at the
                 // beginning. FFmpeg cannot start in the middle of a fade.
                 let first = clip.duration_ms as f64 / clip.fade_out_ms as f64;
-                chain.push(format!("colorchannelmixer=aa={}", num(first)));
+                l.push(format!("colorchannelmixer=aa={}", num(first)));
             }
-            chain.push(fade(
+            l.push(fade(
                 "out",
                 start.max(0),
                 clip.fade_out_ms.min(clip.duration_ms),
             ));
         }
 
-        let (rotation, spinning) = property_expr(clip, KeyframeProperty::Rotation, "t");
+        let left = |progress: &str| format!("(1-{})", ease_expr(Easing::EaseInOut, progress));
+        let (mut rotation, mut spinning) = property_expr(clip, KeyframeProperty::Rotation, "t");
+        for (m, _, _, progress) in moves.iter().filter(|(m, ..)| m.rotation != 0.0) {
+            spinning = true;
+            rotation = format!("({rotation})+{}*{}", num(m.rotation), left(&progress("t")));
+        }
         if spinning {
-            chain.push(format!(
+            l.push(format!(
                 "rotate=a='({rotation})*PI/180':ow='hypot(iw,ih)':oh=ow:c=none"
             ));
         } else if rotation != "0" {
             let a = format!("({rotation})*PI/180");
-            chain.push(format!(
+            l.push(format!(
                 "rotate=a='{a}':ow='rotw({a})':oh='roth({a})':c=none"
             ));
         }
 
         // A changing size has to come last because later filters expect a fixed size.
-        let (scale, zooming) = property_expr(clip, KeyframeProperty::Scale, "t");
-        let entering = match transition {
-            Some((TransitionKind::Zoom, d)) => {
-                let p = format!("t/{}", num(d as f64 / 1000.0));
-                Some(format!("(0.6+0.4*{})", smooth_expr(&p)))
-            }
-            _ => None,
-        };
-        if zooming || entering.is_some() {
-            let factor = format!(
-                "({scale})/{}*{}",
-                num(max_scale),
-                entering.unwrap_or_else(|| "1".into())
-            );
-            chain.push(format!(
+        let (scale, mut zooming) = property_expr(clip, KeyframeProperty::Scale, "t");
+        let mut factor = format!("({scale})/{}", num(max_scale));
+        for (m, _, _, progress) in moves.iter().filter(|(m, ..)| m.scale != 1.0) {
+            zooming = true;
+            let easing = if m.overshoot {
+                Easing::Back
+            } else {
+                Easing::EaseInOut
+            };
+            let grown = ease_expr(easing, &progress("t"));
+            let _ = write!(factor, "*({}+{}*{grown})", num(m.scale), num(1.0 - m.scale));
+        }
+        if zooming {
+            l.push(format!(
                 "scale=w='max(1,round(iw*{factor}))':h='max(1,round(ih*{factor}))':eval=frame:flags=bilinear"
             ));
         }
-        chain.push(format!("setpts=PTS+{}", first - range.from));
+        l.push(format!("setpts=PTS+{}", first - range.from));
 
-        let clock = format!("(t-{})", num((first - range.from) as f64 / fps));
-        let (mut x, _) = property_expr(clip, KeyframeProperty::X, &clock);
-        let (mut y, _) = property_expr(clip, KeyframeProperty::Y, &clock);
-        if let Some((kind, d)) = transition {
-            let p = format!("{clock}/{}", num(d as f64 / 1000.0));
-            let left = format!("(1-{})", smooth_expr(&p));
-            match kind {
-                TransitionKind::SlideLeft => x = format!("({x})+{left}"),
-                TransitionKind::SlideRight => x = format!("({x})-{left}"),
-                TransitionKind::SlideUp => y = format!("({y})+{left}"),
-                TransitionKind::SlideDown => y = format!("({y})-{left}"),
-                TransitionKind::Fade | TransitionKind::Zoom => {}
+        let now = format!("(t-{})", num((first - range.from) as f64 / fps));
+        let (mut x, _) = property_expr(clip, KeyframeProperty::X, &now);
+        let (mut y, _) = property_expr(clip, KeyframeProperty::Y, &now);
+        for (m, _, _, progress) in &moves {
+            for (value, distance) in [(&mut x, m.x), (&mut y, m.y)] {
+                if distance != 0.0 {
+                    *value = format!("({value})+{}*{}", num(distance), left(&progress(&now)));
+                }
             }
         }
-        let _ = write!(
-            g.filter,
-            "[{input}:v:0]{}[layer{index}];\n[base{index}][layer{index}]overlay=x='W*(0.5+({x}))-w/2':y='H*(0.5+({y}))-h/2':eof_action=pass:format=rgb[base{}];\n",
-            chain.join(","),
-            index + 1
+        let layer = l.end();
+        let place = format!(
+            "overlay=x='W*(0.5+({x}))-w/2':y='H*(0.5+({y}))-h/2':eof_action=pass:format=rgb"
         );
+        let (base, next) = (format!("[base{index}]"), format!("[base{}]", index + 1));
+        let Some(mode) = blend_mode(clip.effects.blend) else {
+            let _ = writeln!(g.filter, "{base}{layer}{place}{next};");
+            return Ok(());
+        };
+        // The colours are mixed on the whole canvas first. Then the result covers the picture
+        // underneath where the layer is visible.
+        let (w, h) = self.output_size();
+        let empty = l.step(
+            &[],
+            &format!(
+                "color=c=black@0:s={w}x{h}:r={fps},format=rgba,trim=end_frame={},setpts=N",
+                range.to - range.from
+            ),
+        );
+        l.step(&[&empty, &layer], &place);
+        let [colors, shape] = l.split();
+        let alpha = l.step(&[&shape], ALPHA);
+        l.from = base;
+        let [under, below] = l.split();
+        let mixed = l.step(
+            &[&below, &colors],
+            &format!("blend=all_mode={mode},format=rgba"),
+        );
+        let mixed = l.step(&[&mixed, &alpha], "alphamerge");
+        let _ = writeln!(g.filter, "{under}{mixed}overlay=format=rgb{next};");
         Ok(())
     }
 
     /// The same arithmetic as the CSS filter functions.
-    fn effects(&self, clip: &Clip, max_scale: f64, chain: &mut Vec<String>) {
+    fn effects(&self, clip: &Clip, max_scale: f64, chain: &mut Layer) {
         let e = &clip.effects;
+        if let Some(curves) = look::curves(e) {
+            let channel = |c: &look::Curve| {
+                format!(
+                    "'maxval*({f}+(1-{f})*(st(0,clip(val/maxval*{g},0,1))+{s}*ld(0)*pow(1-ld(0),2)+{h}*pow(ld(0),2)*(1-ld(0))))'",
+                    f = num(c.floor),
+                    g = num(c.gain),
+                    s = num(c.shadows),
+                    h = num(c.highlights)
+                )
+            };
+            let [r, g, b] = [0, 1, 2].map(|i| channel(&curves[i]));
+            chain.push(format!("lutrgb=r={r}:g={g}:b={b}"));
+        }
+        if e.sharpen > 0.0 {
+            // The matrix only takes whole numbers.
+            let (middle, side) = look::sharpen_kernel(e.sharpen);
+            let (m, n) = ((middle * 1000.0).round(), (side * 1000.0).round());
+            let planes =
+                |name: &str, value: &str| [0, 1, 2].map(|p| format!("{p}{name}={value}")).join(":");
+            chain.push(format!(
+                "format=gbrap,convolution={}:{},format=rgba",
+                planes("m", &format!("'0 {n} 0 {n} {m} {n} 0 {n} 0'")),
+                planes("rdiv", "0.001")
+            ));
+        }
         if e.brightness != 1.0 || e.contrast != 1.0 {
             let f = format!(
                 "'clip((clip(val*{},0,255)-127.5)*{}+127.5,0,255)'",
@@ -426,7 +662,11 @@ impl Builder<'_> {
         for track in self.seq.tracks.iter().filter(|t| !t.muted) {
             for clip in &track.clips {
                 let Some(m) = clip.media() else { continue };
-                if clip.audio.muted || clip.audio.volume <= 0.0 {
+                let animated = clip
+                    .keyframes
+                    .iter()
+                    .any(|k| k.property == KeyframeProperty::Volume);
+                if clip.audio.muted || clip.audio.volume <= 0.0 && !animated {
                     continue;
                 }
                 let Some(asset) = self.project.asset(&m.asset_id).filter(|a| a.has_audio) else {
@@ -465,6 +705,8 @@ impl Builder<'_> {
                     chain.push(format!("atempo={}", num(speed)));
                 }
                 chain.push(format!("atrim=end={}", num(b - a)));
+                // The volume changes once per block, so blocks have to be short.
+                chain.push("asetnsamples=n=240".into());
                 chain.push(volume(clip, local));
                 chain.push(format!(
                     "adelay=delays={}S:all=1",
@@ -519,6 +761,47 @@ impl Builder<'_> {
     }
 }
 
+/// The name of a blend mode in FFmpeg, which takes the lower picture first.
+fn blend_mode(mode: BlendMode) -> Option<&'static str> {
+    Some(match mode {
+        BlendMode::Normal => return None,
+        BlendMode::Multiply => "multiply",
+        BlendMode::Screen => "screen",
+        BlendMode::Overlay => "overlay",
+        BlendMode::HardLight => "hardlight",
+        BlendMode::Darken => "darken",
+        BlendMode::Lighten => "lighten",
+        BlendMode::Add => "addition",
+        BlendMode::Difference => "difference",
+    })
+}
+
+/// See [`KeyPlan`]. 16 bits per channel keep the edge smooth, because it covers a small range.
+fn chroma_key(l: &mut Layer, plan: &KeyPlan) {
+    const HALF: f64 = 0.25;
+    let [picture, copy, original] = l.split();
+    let mut limit =
+        [("rr", "ra"), ("gg", "ga"), ("bb", "ba")].map(|(own, all)| format!("{own}=0:{all}=1"));
+    let mix = plan.limit().map(num);
+    let row = ["r", "g", "b"][plan.dominant];
+    limit[plan.dominant] = format!("{row}r={}:{row}g={}:{row}b={}", mix[0], mix[1], mix[2]);
+    let limit = l.step(&[&copy], &format!("colorchannelmixer={}", limit.join(":")));
+    let clean = l.step(&[&picture, &limit], "blend=all_mode=darken,format=rgba");
+    let w = plan.weights.map(|w| num(-w * HALF));
+    let alpha = l.step(
+        &[&original],
+        &format!(
+            "format=rgba64le,colorchannelmixer=ar={}:ag={}:ab={}:aa=0.5,lutrgb=a='maxval*clip(({}-(0.5-val/maxval)/{HALF})/{},0,1)',alphaextract,format=gray",
+            w[0],
+            w[1],
+            w[2],
+            num(plan.clear),
+            num(plan.soft)
+        ),
+    );
+    l.step(&[&clean, &alpha], "alphamerge");
+}
+
 fn still_input(path: String, fps: f64) -> Vec<String> {
     // One decoded picture is enough; `tpad` repeats it.
     vec![
@@ -541,7 +824,8 @@ fn fade(direction: &str, start: Ms, duration: Ms) -> String {
 
 fn volume(clip: &Clip, local: f64) -> String {
     let a = &clip.audio;
-    let mut expr = num(a.volume);
+    let now = format!("(t+{})", num(local));
+    let (mut expr, _) = property_expr(clip, KeyframeProperty::Volume, &now);
     if a.fade_in_ms > 0 {
         let _ = write!(
             expr,

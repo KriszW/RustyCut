@@ -165,28 +165,169 @@ pub fn shape(s: &ShapeProps) -> Drawing {
         String::new()
     };
     let mut svg = open(width, height);
-    let _ = match s.shape {
-        ShapeKind::Rectangle => write!(
-            svg,
-            r#"<rect x="{0:.2}" y="{0:.2}" width="{1:.2}" height="{2:.2}" rx="{3:.2}" fill="{fill}"{line}/>"#,
-            stroke / 2.0,
-            s.width,
-            s.height,
-            s.corner_radius
-        ),
-        ShapeKind::Ellipse => write!(
-            svg,
-            r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{:.2}" ry="{:.2}" fill="{fill}"{line}/>"#,
-            width / 2.0,
-            height / 2.0,
-            s.width / 2.0,
-            s.height / 2.0
-        ),
-    };
+    let at = stroke / 2.0;
+    let form = outline(s.shape, at, at, s.width, s.height, s.corner_radius);
+    let _ = write!(
+        svg,
+        r#"{form} fill="{fill}"{line} stroke-linejoin="round"/>"#
+    );
     svg.push_str("</svg>");
     Drawing {
         markup: svg,
         width,
         height,
     }
+}
+
+/// The start of an SVG element with the given shape. Attributes and the end have to be added.
+fn outline(kind: ShapeKind, x: f64, y: f64, w: f64, h: f64, radius: f64) -> String {
+    // Corners as fractions of the size.
+    let points: Vec<(f64, f64)> = match kind {
+        ShapeKind::Rectangle => {
+            return format!(
+                r#"<rect x="{x:.2}" y="{y:.2}" width="{w:.2}" height="{h:.2}" rx="{radius:.2}""#
+            );
+        }
+        ShapeKind::Ellipse => {
+            let (rx, ry) = (w / 2.0, h / 2.0);
+            return format!(
+                r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{rx:.2}" ry="{ry:.2}""#,
+                x + rx,
+                y + ry
+            );
+        }
+        ShapeKind::Heart => {
+            let p = |a: f64, b: f64| format!("{:.2} {:.2}", x + a * w, y + b * h);
+            return format!(
+                r#"<path d="M{} C{} {} {} C{} {} {} C{} {} {} C{} {} {} C{} {} {} C{} {} {}Z""#,
+                p(0.5, 1.0),
+                p(0.5, 1.0),
+                p(0.0, 0.65),
+                p(0.0, 0.3),
+                p(0.0, 0.1),
+                p(0.14, 0.0),
+                p(0.27, 0.0),
+                p(0.37, 0.0),
+                p(0.46, 0.06),
+                p(0.5, 0.16),
+                p(0.54, 0.06),
+                p(0.63, 0.0),
+                p(0.73, 0.0),
+                p(0.86, 0.0),
+                p(1.0, 0.1),
+                p(1.0, 0.3),
+                p(1.0, 0.65),
+                p(0.5, 1.0),
+                p(0.5, 1.0)
+            );
+        }
+        ShapeKind::SpeechBubble => {
+            let body = h * 0.8;
+            let r = w.min(body) * 0.2;
+            return format!(
+                r#"<path d="M{:.2} {y:.2}h{:.2}a{r:.2} {r:.2} 0 0 1 {r:.2} {r:.2}v{:.2}a{r:.2} {r:.2} 0 0 1 -{r:.2} {r:.2}H{:.2}L{:.2} {:.2}V{:.2}H{:.2}a{r:.2} {r:.2} 0 0 1 -{r:.2} -{r:.2}v-{:.2}a{r:.2} {r:.2} 0 0 1 {r:.2} -{r:.2}Z""#,
+                x + r,
+                w - 2.0 * r,
+                body - 2.0 * r,
+                x + w * 0.42,
+                x + w * 0.24,
+                y + h,
+                y + body,
+                x + r,
+                body - 2.0 * r,
+            );
+        }
+        ShapeKind::Triangle => vec![(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        ShapeKind::Diamond => vec![(0.5, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 0.5)],
+        ShapeKind::Hexagon => vec![
+            (0.25, 0.0),
+            (0.75, 0.0),
+            (1.0, 0.5),
+            (0.75, 1.0),
+            (0.25, 1.0),
+            (0.0, 0.5),
+        ],
+        ShapeKind::Arrow => vec![
+            (0.0, 0.3),
+            (0.6, 0.3),
+            (0.6, 0.0),
+            (1.0, 0.5),
+            (0.6, 1.0),
+            (0.6, 0.7),
+            (0.0, 0.7),
+        ],
+        ShapeKind::Star => (0..10)
+            .map(|i| {
+                let (sin, cos) = (i as f64 * 36.0 - 90.0).to_radians().sin_cos();
+                let r = if i % 2 == 0 { 1.0 } else { 0.42 };
+                // A star is a little narrower and lower than the circle around it.
+                let (half, top) = (18f64.to_radians().cos(), 54f64.to_radians().sin());
+                (0.5 + r * cos / half / 2.0, (r * sin + 1.0) / (1.0 + top))
+            })
+            .collect(),
+    };
+    let list: Vec<String> = points
+        .iter()
+        .map(|(a, b)| format!("{:.2},{:.2}", x + a * w, y + b * h))
+        .collect();
+    format!(r#"<polygon points="{}""#, list.join(" "))
+}
+
+/// A mask for a picture of the given size: white where the picture is visible, transparent
+/// elsewhere.
+pub fn mask(m: &Mask, width: f64, height: f64) -> String {
+    let (w, h) = (m.width * width, m.height * height);
+    let (cx, cy) = (width * (0.5 + m.x), height * (0.5 + m.y));
+    let radius = m.corner_radius * w.min(h) / 2.0;
+    let form = outline(m.shape, cx - w / 2.0, cy - h / 2.0, w, h, radius);
+    let color = if m.invert { "#000" } else { "#fff" };
+    let mut inside = format!(
+        r#"{form} transform="rotate({:.3} {cx:.2} {cy:.2})" fill="{color}"/>"#,
+        m.rotation
+    );
+    let mut svg = open(width, height);
+    if m.feather > 0.0 {
+        let _ = write!(
+            svg,
+            r#"<filter id="f" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="{:.2}"/></filter>"#,
+            m.feather * w.min(h) / 4.0
+        );
+        inside = format!(r#"<g filter="url(#f)">{inside}</g>"#);
+    }
+    if m.invert {
+        let all = r##"<rect width="100%" height="100%" fill="#fff""##;
+        let _ = write!(
+            svg,
+            r#"<mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="{width:.2}" height="{height:.2}">{all}/>{inside}</mask>{all} mask="url(#m)"/>"#
+        );
+    } else {
+        svg.push_str(&inside);
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+/// Darkens the corners of a picture of the given size.
+pub fn vignette(strength: f64, width: f64, height: f64) -> String {
+    format!(
+        r##"{}<radialGradient id="g" r="0.75"><stop offset="0.4" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity="{:.3}"/></radialGradient><rect width="{width:.2}" height="{height:.2}" fill="url(#g)"/></svg>"##,
+        open(width, height),
+        strength * 0.9
+    )
+}
+
+/// Markup as an address that can be used in CSS.
+pub fn data_url(markup: &str) -> String {
+    let mut out = String::from("data:image/svg+xml,");
+    for c in markup.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '"' => out.push('\''),
+            _ => out.push(c),
+        }
+    }
+    out
 }

@@ -18,6 +18,91 @@ pub struct Layer {
     pub opacity: f64,
     /// Position in the source file for media clips.
     pub source_ms: Ms,
+    /// Fractions of the clip that are covered from the top, right, bottom and left during a wipe.
+    pub covered: [f64; 4],
+    /// Radius of the visible circle, as a fraction of the distance from centre to corner.
+    pub circle: Option<f64>,
+}
+
+/// What a transition does to a clip. The amounts are those at the start of the transition, or at
+/// the end of the clip if it leaves.
+#[derive(Clone, Copy, Debug)]
+pub struct Movement {
+    pub x: f64,
+    pub y: f64,
+    /// Degrees.
+    pub rotation: f64,
+    pub scale: f64,
+    pub overshoot: bool,
+    pub fade: bool,
+    /// Side from which the clip is covered: top, right, bottom or left.
+    pub cover: Option<usize>,
+    pub circle: bool,
+}
+
+pub fn movement(kind: TransitionKind, leaving: bool) -> Movement {
+    let none = Movement {
+        x: 0.0,
+        y: 0.0,
+        rotation: 0.0,
+        scale: 1.0,
+        overshoot: false,
+        fade: false,
+        cover: None,
+        circle: false,
+    };
+    // Something that enters to the left comes from the right, and leaves on the left.
+    let side = if leaving { -1.0 } else { 1.0 };
+    let cover = |entering: usize| {
+        Some(if leaving {
+            (entering + 2) % 4
+        } else {
+            entering
+        })
+    };
+    match kind {
+        TransitionKind::Fade => Movement { fade: true, ..none },
+        TransitionKind::SlideLeft => Movement { x: side, ..none },
+        TransitionKind::SlideRight => Movement { x: -side, ..none },
+        TransitionKind::SlideUp => Movement { y: side, ..none },
+        TransitionKind::SlideDown => Movement { y: -side, ..none },
+        TransitionKind::Zoom => Movement {
+            scale: 0.6,
+            fade: true,
+            ..none
+        },
+        TransitionKind::WipeLeft => Movement {
+            cover: cover(3),
+            ..none
+        },
+        TransitionKind::WipeRight => Movement {
+            cover: cover(1),
+            ..none
+        },
+        TransitionKind::WipeUp => Movement {
+            cover: cover(0),
+            ..none
+        },
+        TransitionKind::WipeDown => Movement {
+            cover: cover(2),
+            ..none
+        },
+        TransitionKind::Circle => Movement {
+            circle: true,
+            ..none
+        },
+        TransitionKind::Spin => Movement {
+            rotation: -180.0 * side,
+            scale: 0.3,
+            fade: true,
+            ..none
+        },
+        TransitionKind::Pop => Movement {
+            scale: 0.0,
+            overshoot: true,
+            ..none
+        },
+    }
 }
 
 /// How long the last frame of clip `index` stays visible under the next clip's transition.
@@ -39,9 +124,26 @@ pub fn effective_transition(clip: &Clip) -> Option<(TransitionKind, Ms)> {
         .map(|t| (t.kind, t.duration_ms.min(clip.duration_ms)))
 }
 
-pub fn smoothstep(p: f64) -> f64 {
-    let p = p.clamp(0.0, 1.0);
-    p * p * (3.0 - 2.0 * p)
+/// The exit of a clip, never longer than the clip itself.
+pub fn effective_exit(clip: &Clip) -> Option<(TransitionKind, Ms)> {
+    clip.exit
+        .as_ref()
+        .map(|t| (t.kind, t.duration_ms.min(clip.duration_ms)))
+}
+
+impl Easing {
+    /// Progress after easing. Both go from 0 to 1.
+    pub fn at(self, p: f64) -> f64 {
+        let p = p.clamp(0.0, 1.0);
+        match self {
+            Easing::Linear => p,
+            Easing::EaseInOut => p * p * (3.0 - 2.0 * p),
+            Easing::EaseIn => p * p,
+            Easing::EaseOut => p * (2.0 - p),
+            Easing::Back => 1.0 + 2.7 * (p - 1.0).powi(3) + 1.7 * (p - 1.0).powi(2),
+            Easing::Hold => 0.0,
+        }
+    }
 }
 
 pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
@@ -50,6 +152,8 @@ pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
         KeyframeProperty::Y => clip.transform.y,
         KeyframeProperty::Scale => clip.transform.scale,
         KeyframeProperty::Rotation => clip.transform.rotation,
+        KeyframeProperty::Opacity => clip.transform.opacity,
+        KeyframeProperty::Volume => clip.audio.volume,
     };
     let mut previous: Option<&Keyframe> = None;
     for key in clip.keyframes.iter().filter(|k| k.property == property) {
@@ -58,12 +162,7 @@ pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
                 return key.value;
             };
             let p = (local_ms - from.at_ms as f64) / (key.at_ms - from.at_ms) as f64;
-            let p = match from.easing {
-                Easing::Linear => p,
-                Easing::EaseInOut => smoothstep(p),
-                Easing::Hold => 0.0,
-            };
-            return from.value + (key.value - from.value) * p;
+            return from.value + (key.value - from.value) * from.easing.at(p);
         }
         previous = Some(key);
     }
@@ -80,6 +179,7 @@ pub fn place(clip: &Clip, local_ms: Ms, patch: &TransformPatch) -> Command {
         (KeyframeProperty::Y, &mut rest.y),
         (KeyframeProperty::Scale, &mut rest.scale),
         (KeyframeProperty::Rotation, &mut rest.rotation),
+        (KeyframeProperty::Opacity, &mut rest.opacity),
     ] {
         if clip.keyframes.iter().any(|k| k.property == property)
             && let Some(value) = value.take()
@@ -145,22 +245,37 @@ fn layer(track: &Track, clip: &Clip, local: Ms) -> Layer {
         y: animated(clip, KeyframeProperty::Y, t),
         scale: animated(clip, KeyframeProperty::Scale, t),
         rotation: animated(clip, KeyframeProperty::Rotation, t),
-        opacity: clip.transform.opacity,
+        opacity: animated(clip, KeyframeProperty::Opacity, t),
         source_ms: 0,
+        covered: [0.0; 4],
+        circle: None,
     };
-    if let Some((kind, duration)) = effective_transition(clip) {
-        let p = (t / duration as f64).min(1.0);
-        let left = 1.0 - smoothstep(p);
-        match kind {
-            TransitionKind::Fade => out.opacity *= p,
-            TransitionKind::SlideLeft => out.x += left,
-            TransitionKind::SlideRight => out.x -= left,
-            TransitionKind::SlideUp => out.y += left,
-            TransitionKind::SlideDown => out.y -= left,
-            TransitionKind::Zoom => {
-                out.scale *= 1.0 - 0.4 * left;
-                out.opacity *= p;
-            }
+    let entering = effective_transition(clip).map(|(kind, d)| (movement(kind, false), t, d));
+    let leaving = effective_exit(clip)
+        .map(|(kind, d)| (movement(kind, true), (clip.duration_ms - local) as f64, d));
+    for (m, time, duration) in entering.into_iter().chain(leaving) {
+        let p = (time / duration as f64).clamp(0.0, 1.0);
+        let left = 1.0 - Easing::EaseInOut.at(p);
+        out.x += m.x * left;
+        out.y += m.y * left;
+        out.rotation += m.rotation * left;
+        let grown = if m.overshoot {
+            Easing::Back.at(p)
+        } else {
+            1.0 - left
+        };
+        out.scale *= m.scale + (1.0 - m.scale) * grown;
+        if m.fade {
+            out.opacity *= p;
+        }
+        if let Some(side) = m.cover {
+            // The picture is mirrored after it is covered.
+            let mirrored = [clip.transform.flip_v, clip.transform.flip_h][side % 2];
+            let side = if mirrored { (side + 2) % 4 } else { side };
+            out.covered[side] = out.covered[side].max(left);
+        }
+        if m.circle {
+            out.circle = Some(out.circle.unwrap_or(1.0).min(1.0 - left));
         }
     }
     if clip.fade_in_ms > 0 {
@@ -182,7 +297,7 @@ pub fn volume_at(clip: &Clip, local_ms: Ms) -> f64 {
     if clip.audio.muted {
         return 0.0;
     }
-    let mut v = clip.audio.volume;
+    let mut v = animated(clip, KeyframeProperty::Volume, local_ms as f64);
     if clip.audio.fade_in_ms > 0 {
         v *= (local_ms as f64 / clip.audio.fade_in_ms as f64).clamp(0.0, 1.0);
     }

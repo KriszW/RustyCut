@@ -1,6 +1,7 @@
 //! Every edit is a [`Command`]. Applying one is deterministic and returns the command that undoes
 //! it, which is what makes undo, collaboration and AI editing share a single code path.
 
+use crate::look::KeyPlan;
 use crate::model::*;
 use crate::skills::{self, Skill};
 use schemars::JsonSchema;
@@ -37,6 +38,8 @@ const SOURCE_SLACK_MS: f64 = 60.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
+// Commands are short-lived, so their size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Apply several commands as one undoable step. Either all of them succeed or none do.
     Batch {
@@ -138,11 +141,18 @@ pub enum Command {
         clip_id: String,
         patch: TransformPatch,
     },
-    /// Change brightness, contrast, saturation, hue or blur.
+    /// Change colours, blur, sharpness, vignette or the blend mode.
     SetEffects {
         clip_id: String,
         patch: EffectsPatch,
     },
+    /// Make one colour of a video or image transparent (green screen), or stop doing so with null.
+    SetKey {
+        clip_id: String,
+        key: Option<ChromaKey>,
+    },
+    /// Show only the part of a clip inside a shape, or everything again with null.
+    SetMask { clip_id: String, mask: Option<Mask> },
     /// Change volume, mute or audio fades.
     SetAudio { clip_id: String, patch: AudioPatch },
     /// Change the wording or style of a text clip.
@@ -170,6 +180,11 @@ pub enum Command {
     SetTransition {
         clip_id: String,
         transition: Option<Transition>,
+    },
+    /// Set how a clip leaves, or remove the animation with null.
+    SetExit {
+        clip_id: String,
+        exit: Option<Transition>,
     },
     /// Replace all keyframes of a clip.
     SetKeyframes {
@@ -241,6 +256,7 @@ fn split(clip: &Clip, at_ms: Ms, new_id: &str) -> (Clip, Clip) {
     shift_source(&mut right, left_len);
     let mut left = clip.clone();
     left.duration_ms = left_len;
+    left.exit = None;
     left.fade_out_ms = 0;
     left.audio.fade_out_ms = 0;
     (left, right)
@@ -603,6 +619,7 @@ impl Project {
                 };
                 let mut whole = left.clone();
                 whole.duration_ms += right.duration_ms;
+                whole.exit = right.exit.clone();
                 whole.fade_out_ms = right.fade_out_ms;
                 whole.audio.fade_out_ms = right.audio.fade_out_ms;
                 // Joining must not throw away what somebody did to one of the halves.
@@ -628,6 +645,18 @@ impl Project {
                 Ok(Command::SetEffects {
                     clip_id: clip_id.clone(),
                     patch: patch.apply(&mut clip.effects),
+                })
+            }),
+            Command::SetKey { clip_id, key } => self.edit_clip(clip_id, |clip| {
+                Ok(Command::SetKey {
+                    clip_id: clip_id.clone(),
+                    key: std::mem::replace(&mut clip.key, key.clone()),
+                })
+            }),
+            Command::SetMask { clip_id, mask } => self.edit_clip(clip_id, |clip| {
+                Ok(Command::SetMask {
+                    clip_id: clip_id.clone(),
+                    mask: std::mem::replace(&mut clip.mask, mask.clone()),
                 })
             }),
             Command::SetAudio { clip_id, patch } => self.edit_clip(clip_id, |clip| {
@@ -686,6 +715,12 @@ impl Project {
                 Ok(Command::SetTransition {
                     clip_id: clip_id.clone(),
                     transition: std::mem::replace(&mut clip.transition, transition.clone()),
+                })
+            }),
+            Command::SetExit { clip_id, exit } => self.edit_clip(clip_id, |clip| {
+                Ok(Command::SetExit {
+                    clip_id: clip_id.clone(),
+                    exit: std::mem::replace(&mut clip.exit, exit.clone()),
                 })
             }),
             Command::SetKeyframes { clip_id, keyframes } => self.edit_clip(clip_id, |clip| {
@@ -864,6 +899,31 @@ impl Project {
         range("saturation", e.saturation, 0.0, 2.0)?;
         range("hue", e.hue, -180.0, 180.0)?;
         range("blur", e.blur, 0.0, 100.0)?;
+        range("temperature", e.temperature, -1.0, 1.0)?;
+        range("tint", e.tint, -1.0, 1.0)?;
+        range("shadows", e.shadows, -1.0, 1.0)?;
+        range("highlights", e.highlights, -1.0, 1.0)?;
+        range("fade", e.fade, 0.0, 1.0)?;
+        range("sharpen", e.sharpen, 0.0, 1.0)?;
+        range("vignette", e.vignette, 0.0, 1.0)?;
+        if let Some(key) = &clip.key {
+            check_color("key colour", &key.color, false)?;
+            range("tolerance", key.tolerance, 0.0, 1.0)?;
+            range("softness", key.softness, 0.0, 1.0)?;
+            range("spill", key.spill, 0.0, 1.0)?;
+            if KeyPlan::new(key).is_none() {
+                return invalid("grey, black and white cannot be keyed; choose a colour");
+            }
+        }
+        if let Some(mask) = &clip.mask {
+            range("mask position", mask.x, -5.0, 5.0)?;
+            range("mask position", mask.y, -5.0, 5.0)?;
+            range("mask width", mask.width, 0.01, 3.0)?;
+            range("mask height", mask.height, 0.01, 3.0)?;
+            range("mask rotation", mask.rotation, -36_000.0, 36_000.0)?;
+            range("corner_radius", mask.corner_radius, 0.0, 1.0)?;
+            range("feather", mask.feather, 0.0, 1.0)?;
+        }
         range("volume", clip.audio.volume, 0.0, 2.0)?;
         for v in [
             clip.fade_in_ms,
@@ -875,10 +935,10 @@ impl Project {
                 return invalid("fade length is out of range");
             }
         }
-        if let Some(tr) = &clip.transition
-            && !(1..=10_000).contains(&tr.duration_ms)
-        {
-            return invalid("transition length must be between 1 and 10000 ms");
+        for tr in [&clip.transition, &clip.exit].into_iter().flatten() {
+            if !(1..=10_000).contains(&tr.duration_ms) {
+                return invalid("transition length must be between 1 and 10000 ms");
+            }
         }
         if clip.keyframes.len() > 500 {
             return invalid("a clip can have at most 500 keyframes");
@@ -895,6 +955,8 @@ impl Project {
                 KeyframeProperty::Rotation => {
                     range("keyframe rotation", k.value, -36_000.0, 36_000.0)?
                 }
+                KeyframeProperty::Opacity => range("keyframe opacity", k.value, 0.0, 1.0)?,
+                KeyframeProperty::Volume => range("keyframe volume", k.value, 0.0, 2.0)?,
             }
         }
         match &clip.content {
@@ -1163,10 +1225,13 @@ mod tests {
             r#"{"op":"set_speed","clip_id":"a","speed":0.7}"#.into(),
             r#"{"op":"set_transform","clip_id":"a","patch":{"x":0.2,"rotation":45}}"#.into(),
             r#"{"op":"set_effects","clip_id":"a","patch":{"saturation":0}}"#.into(),
+            r##"{"op":"set_key","clip_id":"a","key":{"color":"#00ff00"}}"##.into(),
+            r#"{"op":"set_mask","clip_id":"a","mask":{"shape":"heart","feather":0.2}}"#.into(),
             r#"{"op":"set_audio","clip_id":"a","patch":{"volume":0.5}}"#.into(),
             r#"{"op":"set_media","clip_id":"a","patch":{"fit":"cover"}}"#.into(),
             r#"{"op":"set_fades","clip_id":"a","fade_in_ms":300,"fade_out_ms":0}"#.into(),
             r#"{"op":"set_transition","clip_id":"b","transition":{"kind":"fade","duration_ms":400}}"#.into(),
+            r#"{"op":"set_exit","clip_id":"a","exit":{"kind":"wipe_up","duration_ms":400}}"#.into(),
             r#"{"op":"set_keyframes","clip_id":"a","keyframes":[{"property":"x","at_ms":0,"value":0}]}"#.into(),
             format!(r#"{{"op":"remove_track","track_id":"{track}"}}"#),
             format!(r#"{{"op":"remove_sequence","sequence_id":"{seq}"}}"#),
