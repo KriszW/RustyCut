@@ -11,7 +11,9 @@ description: Adds large, high-contrast captions in the style of popular short vi
    - Vertical video: `words_per_caption` 3, `y` 0.22 and in `style` a `size` of 88.
    - Horizontal video: `words_per_caption` 7, `y` 0.38 and in `style` a `size` of 60.
    - In `style`, also set `stroke_width` to about size / 12, `shadow` true, `color` "#ffffff".
-3. For a louder look use the font `anton`, a larger size and the color "#ffe000".
+3. For a louder look use the font `archivo_black` or `anton` with `uppercase` true, and set
+   `highlight_color` to "#ffe000". Each word then lights up while it is spoken.
+   For very fast videos use `words_per_caption` 1 with a `size` of 150.
 4. Vertical video: keep `y` between -0.25 and 0.27. Apps cover the bottom and the top with buttons.
 5. Check that captions do not cover other text. Move the other text if they do.
 

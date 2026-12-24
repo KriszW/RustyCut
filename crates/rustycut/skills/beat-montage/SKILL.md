@@ -12,5 +12,7 @@ description: Builds a fast montage that is cut to the beat of music. Use for tra
 3. In the new sequence, vary the pace. If several clips in a row are longer than 2000 ms, shorten
    them with `trim_clip`, and move the following clips so that no gap is left. Only shorten by whole
    beats: compare the start times of neighbouring clips to see how long a beat is.
-4. Mute the original sound with `set_audio` unless people are speaking.
-5. Use a `zoom` transition of 200 ms on at most every fourth cut. More looks restless.
+4. To place titles or effects on the beat, call `mark_beats` on the music clip and use the times of
+   the markers in `get_sequence`.
+5. Mute the original sound with `set_audio` unless people are speaking.
+6. Use a `zoom` transition of 200 ms on at most every fourth cut. More looks restless.

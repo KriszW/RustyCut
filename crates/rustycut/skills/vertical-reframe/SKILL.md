@@ -17,5 +17,5 @@ edit that already exists.
    if you cannot tell; 0 keeps the centre.
 4. Text: keep it within 85 % of the width by adding line breaks or reducing the size, and keep `y`
    between -0.25 and 0.27, because apps cover the rest with buttons.
-5. If everything in the picture matters, for example a screen recording, use `fit` `contain` and put
-   a second copy on a lower track with `fit` `cover`, `blur` 40 and `brightness` 0.6 as background.
+5. If everything in the picture matters, for example a screen recording, call `blur_background` on
+   the clip. It shows the whole picture in front of a blurred copy.

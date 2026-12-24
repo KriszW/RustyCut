@@ -18,6 +18,8 @@ const BUILT_IN: &[&str] = &[
     include_str!("../skills/beat-montage/SKILL.md"),
     include_str!("../skills/bold-captions/SKILL.md"),
     include_str!("../skills/color-grade/SKILL.md"),
+    include_str!("../skills/green-screen/SKILL.md"),
+    include_str!("../skills/kinetic-text/SKILL.md"),
     include_str!("../skills/lower-third/SKILL.md"),
     include_str!("../skills/talking-head/SKILL.md"),
     include_str!("../skills/vertical-reframe/SKILL.md"),

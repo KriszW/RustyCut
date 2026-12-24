@@ -13,4 +13,5 @@ description: Adds a name tag or a title bar near the bottom of the picture. Use 
    - Role or place: about 60 % of that size, `background` "#0f172a", `color` "#ffffff", placed
      directly below. They need separate tracks because clips on one track cannot overlap.
 4. Place both on the left, with `x` around -0.25. Longer text needs a value closer to 0.
-5. Set `transition` to `slide_right` with 350 ms on both, and `set_fades` with `fade_out_ms` 250.
+5. Give both a `transition` of `wipe_right` with 400 ms, and use `set_exit` with `wipe_left` and
+   300 ms, so that they leave the way they came.

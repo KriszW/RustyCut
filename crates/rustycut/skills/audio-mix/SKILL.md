@@ -12,5 +12,8 @@ Use `set_audio` in one `batch`. `volume` 1 is unchanged and 2 is the maximum.
 - Sound effects: 0.4 to 0.7.
 - Music: `fade_in_ms` 800, `fade_out_ms` 2000 at the end of the video.
 - Cuts in continuous speech: 20 ms fades on both sides, which removes clicks.
-- If music plays under speech in one part only, split the music clip there with `split_clip`, give
-  the parts different volumes, and add fades of 300 ms at the split.
+- If music plays under speech in some parts only, call `duck_music` on the music clip. It lowers the
+  music with keyframes wherever something else makes sound.
+- Wind, hum or a fan: `remove_noise`. A voice that sounds dull or uneven: `enhance_voice`. Clips from
+  different cameras: `normalize_sound` on each. Use only one of them per clip, because each one
+  starts from the current sound.
