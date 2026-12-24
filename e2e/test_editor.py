@@ -1,0 +1,128 @@
+"""Drives a running server in a real browser, with two people at once.
+
+    docker compose up -d
+    pip install playwright pytest && playwright install chromium
+    RUSTYCUT_E2E_URL=http://localhost:8000 pytest e2e
+
+Use a server without accounts, for example a fresh one. FFmpeg creates the test video.
+"""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import Browser, Page, expect, sync_playwright
+
+URL = os.environ.get("RUSTYCUT_E2E_URL", "http://localhost:8000")
+PASSWORD = "correct horse battery"
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel=os.environ.get("RUSTYCUT_E2E_BROWSER"))
+        yield browser
+        browser.close()
+
+
+@pytest.fixture(scope="module")
+def video(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    file = tmp_path_factory.mktemp("media") / "clip.webm"
+    command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=6"]
+    command += ["-f", "lavfi", "-i", "sine=440:d=6", "-c:v", "libvpx", "-b:v", "1M"]
+    subprocess.run([*command, "-c:a", "libopus", str(file)], check=True)
+    return file
+
+
+def open_page(browser: Browser, width: int = 1400, height: int = 900) -> tuple[Page, list[str]]:
+    page = browser.new_context(viewport={"width": width, "height": height}).new_page()
+    errors: list[str] = []
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    return page, errors
+
+
+def number(page: Page, label: str) -> float:
+    return float(page.locator(f".inspector input[aria-label^='{label} in']").first.input_value())
+
+
+def drag(page: Page, x: float, y: float, dx: float, dy: float) -> None:
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + dx / 2, y + dy / 2, steps=3)
+    page.mouse.move(x + dx, y + dy, steps=3)
+    page.mouse.up()
+
+
+def test_two_people_edit_one_video(browser: Browser, video: Path):
+    anna, anna_errors = open_page(browser)
+    anna.goto(URL)
+    anna.get_by_label("Your name").fill("Anna")
+    anna.get_by_label("Email").fill("anna@example.com")
+    anna.get_by_label("Password").fill(PASSWORD)
+    anna.locator("form button[type=submit]").click()
+
+    anna.get_by_role("button", name="New project").click()
+    anna.get_by_label("Name").fill("Holiday")
+    anna.get_by_text("16:9 for YouTube").click()
+    anna.get_by_role("button", name="Create").click()
+    with anna.expect_file_chooser() as chooser:
+        anna.get_by_role("button", name="Add files").click()
+    chooser.value.set_files(video)
+    anna.get_by_role("button", name="clip.webm").click()
+    expect(anna.locator(".clip")).to_have_count(1)
+
+    # Move a title by dragging it on the picture. One undo takes the whole movement back.
+    anna.get_by_role("button", name="Text", exact=True).click()
+    anna.get_by_role("button", name="Title", exact=True).click()
+    box = anna.locator(".handles").bounding_box()
+    canvas = anna.locator(".overlay").bounding_box()
+    assert box and canvas
+    drag(anna, box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, 120, 60)
+    expect(anna.get_by_role("button", name="Undo")).to_be_enabled()
+    assert number(anna, "X") == pytest.approx(120 / canvas["width"] * 100, abs=0.6)
+    anna.keyboard.press("Control+z")
+    assert number(anna, "X") == 0
+
+    # Somebody else joins through a link and both see what the other does.
+    anna.get_by_role("button", name="Share").click()
+    anna.get_by_role("button", name="Create a link").click()
+    link = anna.get_by_label("Invitation link").input_value()
+    anna.keyboard.press("Escape")
+    ben, ben_errors = open_page(browser, width=390, height=780)
+    ben.goto(link)
+    ben.get_by_label("Your name").fill("Ben")
+    ben.get_by_label("Email").fill("ben@example.com")
+    ben.get_by_label("Password").fill(PASSWORD)
+    ben.locator("form button[type=submit]").click()
+    ben.get_by_text("Holiday").click()
+    expect(anna.locator(".avatars li")).to_have_count(1)
+    ben.get_by_role("button", name="Text", exact=True).click()
+    ben.get_by_role("button", name="Rectangle").click()
+    expect(anna.locator(".clip.shape")).to_have_count(1)
+    expect(anna.locator(".their-selection")).to_have_count(1)
+    export = ben.get_by_role("button", name="Export").first.bounding_box()
+    assert export and export["x"] + export["width"] <= 390
+
+    # Skills are offered while typing and can be added to the project.
+    anna.get_by_role("button", name="Assistant", exact=True).click()
+    anna.get_by_role("button", name="Skills").click()
+    anna.get_by_role("button", name="New skill").click()
+    dialog = anna.locator("dialog[open]")
+    dialog.get_by_label("Name").fill("Brand Titles")
+    dialog.get_by_label("When to use it").fill("Titles in our style")
+    dialog.get_by_label("Instructions").fill("Use yellow.")
+    dialog.get_by_role("button", name="Save in this project").click()
+    expect(dialog.get_by_text("/brand-titles")).to_be_visible()
+    anna.keyboard.press("Escape")
+
+    anna.get_by_role("button", name="Export").first.click()
+    dialog.get_by_label("Quality").select_option("draft")
+    dialog.get_by_role("button", name="Export").click()
+    with anna.expect_download(timeout=120_000) as download:
+        dialog.get_by_role("link", name="Download").click(timeout=120_000)
+    assert download.value.suggested_filename == "Holiday.mp4"
+    assert download.value.path().stat().st_size > 10_000
+
+    assert anna_errors + ben_errors == []
