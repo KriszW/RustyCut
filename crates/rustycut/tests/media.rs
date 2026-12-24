@@ -422,6 +422,57 @@ fn clips_can_be_reversed_frozen_and_cut_at_silences() {
 }
 
 #[test]
+fn exports_come_in_other_formats_and_sizes() {
+    use rustycut::render::Format;
+    let (_dir, folder, mut p) = project();
+    ramp(&folder);
+    folder.rescan(&mut p).unwrap();
+    let clip = media_clip(&p.assets[0].id, 0, 1500, 0, 1.0);
+    add(&mut p, 0, clip);
+    for (format, size, fps, want) in [
+        (Format::Mp4, Some(360), Some(60), (640, 360, 90)),
+        (Format::Webm, None, None, (320, 180, 45)),
+        (Format::Gif, Some(90), None, (160, 90, 23)),
+        (Format::Mp3, None, None, (0, 0, 0)),
+        (Format::Wav, None, None, (0, 0, 0)),
+    ] {
+        let out = folder
+            .export_path(&format!("out.{}", format.extension()))
+            .unwrap();
+        let options = ExportOptions {
+            format,
+            size,
+            fps,
+            ..Default::default()
+        };
+        let none = Cancel::default();
+        render::export(&folder, &p, &p.sequences[0], &options, &out, &none, |_| {}).unwrap();
+        if format == Format::Gif {
+            assert!(std::fs::read(&out).unwrap().starts_with(b"GIF89a"));
+            assert_eq!(frame_colors(&out).len(), want.2);
+            continue;
+        }
+        let info = media::probe(&out, "out").unwrap();
+        assert_eq!((info.width, info.height), (want.0, want.1), "{format:?}");
+        assert!(
+            (info.duration_ms - 1500).abs() < 60,
+            "{format:?}: {}",
+            info.duration_ms
+        );
+        assert!(info.has_audio);
+        if want.2 > 0 {
+            assert_eq!(frame_colors(&out).len(), want.2, "{format:?}");
+        }
+    }
+    let peaks = std::fs::read(folder.waveform(&p.assets[0]).unwrap()).unwrap();
+    assert_eq!(peaks.len(), 150);
+    assert!(
+        peaks[25] < 3 && peaks[60] > 60 && peaks[100] < 3,
+        "{peaks:?}"
+    );
+}
+
+#[test]
 fn music_gets_quiet_while_somebody_speaks() {
     let dir = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();

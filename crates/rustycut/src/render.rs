@@ -41,11 +41,72 @@ pub enum Encoder {
     Nvenc,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    /// H.264 video. Plays everywhere.
+    #[default]
+    Mp4,
+    /// VP9 video. Smaller, but takes much longer.
+    Webm,
+    /// A picture that moves, without sound. Only for a few seconds.
+    Gif,
+    /// Only the sound.
+    Mp3,
+    /// Only the sound, without any loss.
+    Wav,
+}
+
+impl Format {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Mp4 => "mp4",
+            Format::Webm => "webm",
+            Format::Gif => "gif",
+            Format::Mp3 => "mp3",
+            Format::Wav => "wav",
+        }
+    }
+
+    fn has_video(self) -> bool {
+        !matches!(self, Format::Mp3 | Format::Wav)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ExportOptions {
     pub quality: Quality,
     pub encoder: Encoder,
+    pub format: Format,
+    /// Length of the shorter side in pixels, for example 720. Leave out to keep the size of the
+    /// sequence.
+    pub size: Option<u32>,
+    /// Frames per second. Leave out to keep those of the sequence.
+    pub fps: Option<u32>,
+}
+
+impl ExportOptions {
+    /// The sequence with the wanted frame rate, and output pixels per canvas pixel.
+    fn prepare(&self, seq: &Sequence) -> Result<(Sequence, f64)> {
+        let gif = self.format == Format::Gif;
+        let size = self.size.or(gif.then_some(480));
+        let fps = self.fps.or(gif.then_some(15));
+        if size.is_some_and(|s| !(64..=4320).contains(&s)) {
+            return other("the size must be between 64 and 4320");
+        }
+        if fps.is_some_and(|f| !(1..=120).contains(&f)) {
+            return other("fps must be between 1 and 120");
+        }
+        let mut seq = seq.clone();
+        seq.fps = fps.unwrap_or(seq.fps);
+        let scale = match size {
+            Some(size) => size as f64 / seq.width.min(seq.height) as f64,
+            None if self.quality == Quality::Draft => 0.5,
+            None => 1.0,
+        };
+        Ok((seq, scale))
+    }
 }
 
 /// A half-open range of output frames.
@@ -994,7 +1055,7 @@ pub fn frame(
     media::run(&mut c, &Cancel::default())
 }
 
-/// Renders a sequence to an MP4 file. `progress` receives values from 0 to 1.
+/// Renders a sequence to a file. `progress` receives values from 0 to 1.
 pub fn export(
     folder: &Folder,
     project: &Project,
@@ -1004,6 +1065,8 @@ pub fn export(
     cancel: &Cancel,
     mut progress: impl FnMut(f64),
 ) -> Result<()> {
+    let (seq, scale) = options.prepare(seq)?;
+    let seq = &seq;
     let total = frame_at(seq.duration_ms(), seq.fps);
     if total == 0 {
         return other("the sequence is empty");
@@ -1014,11 +1077,7 @@ pub fn export(
         project,
         seq,
         temp: temp.path(),
-        scale: if options.quality == Quality::Draft {
-            0.5
-        } else {
-            1.0
-        },
+        scale,
     };
     let pieces = builder.pieces(total);
     let (mut videos, mut sounds) = (Vec::new(), Vec::new());
@@ -1030,8 +1089,15 @@ pub fn export(
         c.args(["-map", "[audio]", "-c:a", "pcm_f32le"]).arg(&sound);
         media::run(&mut c, cancel)?;
         sounds.push(sound);
+        if !options.format.has_video() {
+            progress((i + 1) as f64 / pieces.len() as f64 * 0.97);
+            continue;
+        }
 
-        let video = temp.path().join(format!("{i}.mp4"));
+        let webm = options.format == Format::Webm;
+        let video = temp
+            .path()
+            .join(format!("{i}.{}", if webm { "webm" } else { "mp4" }));
         let graph = builder.video(*piece)?;
         let mut c = ffmpeg_with_graph(&graph, &temp.path().join(format!("{i}-video.txt")))?;
         c.args(["-map", "[video]"]);
@@ -1045,17 +1111,36 @@ pub fn export(
         videos.push(video);
     }
 
-    let partial = temp.path().join("final.mp4");
+    let partial = temp
+        .path()
+        .join(format!("final.{}", options.format.extension()));
     let mut c = media::ffmpeg();
-    for (name, files) in [("videos.txt", &videos), ("sounds.txt", &sounds)] {
-        let list = temp.path().join(name);
-        write_concat_list(&list, files)?;
-        c.args(["-f", "concat", "-safe", "0", "-i"]).arg(list);
+    for (name, files) in [("sounds.txt", &sounds), ("videos.txt", &videos)] {
+        if !files.is_empty() {
+            let list = temp.path().join(name);
+            write_concat_list(&list, files)?;
+            c.args(["-f", "concat", "-safe", "0", "-i"]).arg(list);
+        }
     }
-    c.args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
-        .args(["-af", "alimiter=limit=0.97:level=false:latency=true"])
-        .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
-        .arg(&partial);
+    if options.format == Format::Gif {
+        c.args(["-an", "-filter_complex"]).arg(
+            "[1:v]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
+        );
+    } else {
+        c.args(["-map", "0:a"])
+            .args(["-af", "alimiter=limit=0.97:level=false:latency=true"]);
+        if options.format.has_video() {
+            c.args(["-map", "1:v", "-c:v", "copy"]);
+        }
+    }
+    match options.format {
+        Format::Mp4 => c.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]),
+        Format::Webm => c.args(["-c:a", "libopus", "-b:a", "160k"]),
+        Format::Mp3 => c.args(["-c:a", "libmp3lame", "-q:a", "2"]),
+        Format::Wav => c.args(["-c:a", "pcm_s16le"]),
+        Format::Gif => &mut c,
+    };
+    c.arg(&partial);
     media::run(&mut c, cancel)?;
     if std::fs::rename(&partial, target).is_err() {
         // The target may be on another disk.
@@ -1071,6 +1156,19 @@ fn encoder_args(c: &mut std::process::Command, options: &ExportOptions, fps: u32
         Quality::Standard => ("medium", "20"),
         Quality::High => ("slow", "16"),
     };
+    if options.format == Format::Webm {
+        let (speed, quality) = match options.quality {
+            Quality::Draft => ("8", "40"),
+            Quality::Standard => ("4", "31"),
+            Quality::High => ("2", "22"),
+        };
+        c.args(["-c:v", "libvpx-vp9", "-crf", quality, "-b:v", "0"])
+            .args(["-deadline", "good", "-cpu-used", speed, "-row-mt", "1"])
+            .args(["-g", &(fps * 4).to_string(), "-pix_fmt", "yuv420p"])
+            .args(["-colorspace", "bt709", "-color_primaries", "bt709"])
+            .args(["-color_trc", "bt709"]);
+        return;
+    }
     match options.encoder {
         Encoder::X264 => c.args(["-c:v", "libx264", "-preset", preset, "-crf", quality]),
         Encoder::Nvenc => c.args([

@@ -7,7 +7,7 @@ use rustycut::assistant::{self, AssistantRequest, LlmConfig};
 use rustycut::clip_tools::ClipTool;
 use rustycut::folder::{Folder, parse_project};
 use rustycut::media::{Cancel, Error, Result};
-use rustycut::render::{self, Encoder, ExportOptions, Quality};
+use rustycut::render::{self, Encoder, ExportOptions, Format, Quality};
 use rustycut::smart::{ReelOptions, SmartEditOptions};
 use rustycut::workspace::Workspace;
 use rustycut::{Asset, Command as Edit, Ms, ProjectKind, mcp, media, transcribe};
@@ -91,7 +91,7 @@ enum Cmd {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Render a sequence to an MP4 file
+    /// Render a sequence to a file
     Export {
         #[command(flatten)]
         target: Target,
@@ -103,6 +103,14 @@ enum Cmd {
         /// x264 or nvenc
         #[arg(long, default_value = "x264", value_parser = from_json::<Encoder>)]
         encoder: Encoder,
+        /// mp4, webm, gif, mp3 or wav
+        #[arg(long, default_value = "mp4", value_parser = from_json::<Format>)]
+        format: Format,
+        /// Length of the shorter side in pixels, for example 720
+        #[arg(long)]
+        size: Option<u32>,
+        #[arg(long)]
+        fps: Option<u32>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -145,13 +153,15 @@ enum Cmd {
         #[arg(long)]
         relative: Option<String>,
     },
-    /// Create the thumbnail and preview copy of a media file
+    /// Create the thumbnail, preview copy and waveform of a media file
     Prepare {
         file: PathBuf,
         #[arg(long)]
         thumbnail: PathBuf,
         #[arg(long)]
         proxy: PathBuf,
+        #[arg(long)]
+        waveform: PathBuf,
     },
     /// Download the speech model used for captions (148 MB)
     DownloadModel,
@@ -233,6 +243,9 @@ fn run(command: Cmd) -> Result<()> {
             sequence,
             quality,
             encoder,
+            format,
+            size,
+            fps,
             output,
         } => {
             let ws = target.open()?;
@@ -240,7 +253,13 @@ fn run(command: Cmd) -> Result<()> {
                 &ws.folder,
                 ws.project(),
                 ws.sequence(&sequence)?,
-                &ExportOptions { quality, encoder },
+                &ExportOptions {
+                    quality,
+                    encoder,
+                    format,
+                    size,
+                    fps,
+                },
                 &output,
                 &Cancel::default(),
                 progress(),
@@ -292,6 +311,7 @@ fn run(command: Cmd) -> Result<()> {
             file,
             thumbnail,
             proxy,
+            waveform,
         } => {
             let asset: Asset = media::probe(&file, "file")?;
             if asset.kind != rustycut::AssetKind::Audio {
@@ -300,6 +320,9 @@ fn run(command: Cmd) -> Result<()> {
             }
             if asset.kind != rustycut::AssetKind::Image {
                 media::proxy(&file, &asset, &proxy, &Cancel::default())?;
+            }
+            if asset.has_audio {
+                media::waveform(&file, &waveform)?;
             }
         }
         Cmd::DownloadModel => print(json!({"file": transcribe::download_model()?})),

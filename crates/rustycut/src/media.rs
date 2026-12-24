@@ -384,6 +384,31 @@ pub fn rms_windows(source: &Path, window_ms: u32, filter: Option<&str>) -> Resul
     Ok(out)
 }
 
+/// Steps of the pictures of sound that the timeline shows.
+pub const WAVEFORM_STEP_MS: u32 = 20;
+
+/// Writes the peaks of the sound, one byte for every [`WAVEFORM_STEP_MS`].
+pub fn waveform(source: &Path, target: &Path) -> Result<()> {
+    const PER_STEP: usize = 8 * WAVEFORM_STEP_MS as usize;
+    let mut c = ffmpeg();
+    c.args(input(source))
+        .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s8", "pipe:1"]);
+    let mut peaks = Vec::new();
+    let (mut peak, mut count) = (0u8, 0);
+    stream(&mut c, &Cancel::default(), |bytes| {
+        for &b in bytes {
+            peak = peak.max((b as i8).unsigned_abs().saturating_mul(2));
+            count += 1;
+            if count == PER_STEP {
+                peaks.push(peak);
+                (peak, count) = (0, 0);
+            }
+        }
+        Ok(())
+    })?;
+    std::fs::write(target, peaks).map_err(io_err(target.display()))
+}
+
 /// Times where the picture changes abruptly.
 pub fn scene_cuts(source: &Path) -> Result<Vec<Ms>> {
     let mut c = ffmpeg();

@@ -256,6 +256,15 @@ impl Folder {
         Ok(path)
     }
 
+    /// Path of the peaks of the sound, created on first use. See [`media::waveform`].
+    pub fn waveform(&self, asset: &Asset) -> Result<PathBuf> {
+        let path = self.cache_path(&format!("{}.peaks", Self::cache_key(asset)))?;
+        if !path.exists() {
+            media::waveform(&self.asset_path(asset)?, &path)?;
+        }
+        Ok(path)
+    }
+
     fn proxy_path(&self, asset: &Asset) -> Result<PathBuf> {
         self.cache_path(&format!("{}-proxy.mp4", Self::cache_key(asset)))
     }

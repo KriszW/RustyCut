@@ -325,7 +325,8 @@ struct FrameArgs {
 struct ExportArgs {
     /// Empty for the main sequence.
     sequence_id: String,
-    /// Plain file name ending in .mp4. It is written to the "exports" folder of the project.
+    /// Plain file name whose ending fits the format, such as .mp4. It is written to the "exports"
+    /// folder of the project.
     file_name: String,
     #[serde(flatten)]
     options: ExportOptions,
@@ -448,7 +449,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         tool(
             "export_video",
-            "Render a sequence to an MP4 file in the exports folder. This can take minutes.",
+            "Render a sequence to a video, GIF or sound file in the exports folder. This can take minutes.",
             schema_of::<ExportArgs>(),
         ),
     ];
@@ -569,13 +570,14 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             ws.reload_if_changed()?;
             let args: ExportArgs = parse(args)?;
             let seq = ws.sequence(&args.sequence_id)?;
+            let ending = format!(".{}", args.options.format.extension());
             let name = if args.file_name.is_empty() {
-                format!("{}.mp4", seq.id)
+                format!("{}{ending}", seq.id)
             } else {
                 args.file_name
             };
-            if !name.to_ascii_lowercase().ends_with(".mp4") {
-                return other("the file name must end in .mp4");
+            if !name.to_ascii_lowercase().ends_with(&ending) {
+                return other(format!("the file name must end in {ending}"));
             }
             let target = ws.folder.export_path(&name)?;
             render::export(
