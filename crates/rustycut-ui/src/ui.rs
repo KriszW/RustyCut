@@ -3,6 +3,7 @@
 use leptos::html;
 use leptos::prelude::*;
 use std::time::Duration;
+use wasm_bindgen::JsCast;
 
 macro_rules! icons {
     ($($name:ident = $file:literal),* $(,)?) => {
@@ -20,6 +21,12 @@ macro_rules! icons {
 icons! {
     Add = "plus",
     Ai = "sparkle",
+    AlignBottom = "align-bottom",
+    AlignCenterH = "align-center-horizontal",
+    AlignCenterV = "align-center-vertical",
+    AlignLeft = "align-left",
+    AlignRight = "align-right",
+    AlignTop = "align-top",
     Audio = "music-notes",
     Back = "caret-left",
     Check = "check",
@@ -36,15 +43,21 @@ icons! {
     FlipH = "flip-horizontal",
     FlipV = "flip-vertical",
     Folder = "folder-open",
+    FullScreen = "corners-out",
+    Grid = "grid-four",
     Hidden = "eye-slash",
     Horizontal = "monitor",
     Image = "image",
     Link = "link",
     Lock = "lock-simple",
+    Marker = "flag",
+    Microphone = "microphone",
+    More = "dots-three",
     Magic = "magic-wand",
     Muted = "speaker-slash",
     Pause = "pause",
     People = "users",
+    Picker = "eyedropper",
     Play = "play",
     Properties = "sliders-horizontal",
     Rectangle = "rectangle",
@@ -56,7 +69,10 @@ icons! {
     Sound = "speaker-high",
     Split = "scissors",
     Start = "skip-back",
+    Stop = "stop",
     Text = "text-t",
+    TrimEnd = "arrow-line-left",
+    TrimStart = "arrow-line-right",
     Undo = "arrow-counter-clockwise",
     Unlocked = "lock-simple-open",
     Up = "arrow-up",
@@ -276,4 +292,25 @@ pub fn ToastList() -> impl IntoView {
 pub fn time_text(ms: i64) -> String {
     let tenths = ms.max(0) / 100;
     format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+}
+
+fn eye_dropper() -> Option<js_sys::Function> {
+    let class = js_sys::Reflect::get(&window(), &"EyeDropper".into()).ok()?;
+    class.dyn_into().ok()
+}
+
+/// Whether the browser can take a colour from anywhere on the screen.
+pub fn can_pick_color() -> bool {
+    eye_dropper().is_some()
+}
+
+/// Lets the user take a colour from the screen. Returns nothing if they change their mind.
+pub async fn pick_color() -> Option<String> {
+    let get =
+        |object: &wasm_bindgen::JsValue, key: &str| js_sys::Reflect::get(object, &key.into()).ok();
+    let dropper = js_sys::Reflect::construct(&eye_dropper()?, &js_sys::Array::new()).ok()?;
+    let open: js_sys::Function = get(&dropper, "open")?.dyn_into().ok()?;
+    let promise: js_sys::Promise = open.call0(&dropper).ok()?.dyn_into().ok()?;
+    let result = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
+    get(&result, "sRGBHex")?.as_string()
 }

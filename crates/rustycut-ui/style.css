@@ -1174,12 +1174,38 @@ progress {
 
 .layer {
   position: absolute;
-  overflow: hidden;
   cursor: move;
   user-select: none;
 }
 
-.layer > * {
+.masked,
+.picture,
+.vignette {
+  position: absolute;
+  inset: 0;
+}
+
+.masked {
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+}
+
+.picture {
+  overflow: hidden;
+}
+
+.vignette {
+  background-size: 100% 100%;
+  pointer-events: none;
+}
+
+.filter-source {
+  position: absolute;
+  width: 0;
+  height: 0;
+}
+
+.picture > * {
   position: absolute;
   display: block;
   max-width: none;
@@ -1842,4 +1868,196 @@ progress {
     animation-iteration-count: 1 !important;
     transition-duration: 1ms !important;
   }
+}
+
+/* Context menus */
+
+.menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  min-width: 220px;
+  max-height: calc(100vh - 16px);
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--color-control);
+  border-radius: var(--radius);
+  background: #26324d;
+  color: inherit;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
+}
+
+.menu [role="group"] + [role="group"] {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--color-border);
+}
+
+.menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  width: 100%;
+  min-height: var(--control);
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  text-align: left;
+}
+
+.menu button:hover:not(:disabled),
+.menu button:focus-visible {
+  background: rgb(255 255 255 / 0.12);
+}
+
+.menu button:disabled {
+  color: #94a3b8;
+}
+
+.menu kbd {
+  color: #cbd5e1;
+  font: inherit;
+  font-size: 12px;
+}
+
+@media (pointer: coarse) {
+  .menu kbd {
+    display: none;
+  }
+}
+
+/* Timeline details */
+
+button.track-name {
+  min-height: 28px;
+  padding: 0 4px 0 0;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+
+button.track-name:hover {
+  text-decoration: underline;
+}
+
+.waveform {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 70%;
+  pointer-events: none;
+}
+
+.clip.video .waveform {
+  height: 45%;
+  background: linear-gradient(transparent, rgb(9 14 27 / 0.65));
+}
+
+.marker {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 0 4px 4px 0;
+  background: currentColor;
+  cursor: grab;
+  touch-action: none;
+}
+
+.marker .icon {
+  color: #0f172a;
+}
+
+.marker .icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.marquee {
+  position: fixed;
+  z-index: var(--layer-toast);
+  border: 1px solid #fff;
+  background: rgb(255 255 255 / 0.14);
+  pointer-events: none;
+}
+
+.working {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.working progress {
+  width: 90px;
+}
+
+/* Inspector details */
+
+.inspector-note {
+  padding: 0 12px 10px;
+}
+
+.field-title {
+  margin-top: 6px;
+  font-weight: 600;
+}
+
+.tools {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.tool {
+  min-height: var(--control);
+  padding: 6px 8px;
+  border: 1px solid var(--color-control);
+  border-radius: var(--radius);
+  background: none;
+  font-size: 13px;
+  line-height: 1.25;
+  transition: border-color var(--quick);
+}
+
+.tool:hover:not(:disabled) {
+  border-color: var(--color-primary);
+}
+
+.button.recording {
+  background: #b91c1c;
+  color: #fff;
+}
+
+/* Lines for composing the picture: thirds, and the area that apps leave free on upright videos. */
+
+.grid-lines {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: linear-gradient(to right, transparent calc(100% / 3 - 1px), rgb(255 255 255 / 0.5) 0 calc(100% / 3), transparent 0 calc(200% / 3), rgb(255 255 255 / 0.5) 0 calc(200% / 3 + 1px), transparent 0),
+    linear-gradient(to bottom, transparent calc(100% / 3 - 1px), rgb(255 255 255 / 0.5) 0 calc(100% / 3), transparent 0 calc(200% / 3), rgb(255 255 255 / 0.5) 0 calc(200% / 3 + 1px), transparent 0);
+}
+
+.grid-lines.upright::after {
+  content: "";
+  position: absolute;
+  inset: 11% 14% 20% 6%;
+  border: 1px dashed #fde047;
+  border-radius: 6px;
+}
+
+.stage:fullscreen .handles {
+  display: none;
 }

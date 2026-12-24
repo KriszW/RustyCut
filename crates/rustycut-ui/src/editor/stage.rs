@@ -7,7 +7,8 @@ use leptos::html;
 use leptos::prelude::*;
 use rustycut::evaluate::{Layer, layers_at, natural_size, place, volume_at};
 use rustycut::{
-    AssetKind, Clip, ClipContent, Command, Ms, TextPatch, TrackKind, TransformPatch, svg,
+    AssetKind, BlendMode, Clip, ClipContent, Command, Effects, Ms, TextPatch, TrackKind,
+    TransformPatch, look, svg,
 };
 use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
@@ -73,6 +74,8 @@ pub fn Stage() -> impl IntoView {
         ((aw - 24.0) / w).min((ah - 24.0) / h).max(0.01)
     });
     let guides = RwSignal::new((false, false));
+    let lines = RwSignal::new(false);
+    let upright = Memo::new(move |_| size.with(|(w, h)| h > w));
     let mounted = Memo::new(move |_| {
         let at = session.playhead.get();
         session.sequence.with(|s| {
@@ -150,18 +153,31 @@ pub fn Stage() -> impl IntoView {
                     <Show when=empty>
                         <p class="stage-hint">"Add a video from the Media panel to start"</p>
                     </Show>
+                    <Show when=move || lines.get()>
+                        <div class="grid-lines" class:upright=upright></div>
+                    </Show>
                     <Handles layers size zoom guides />
                     <OtherPeople layers size zoom />
                 </div>
             </div>
-            <Transport />
+            <Transport lines />
         </main>
     }
 }
 
 #[component]
-fn Transport() -> impl IntoView {
+fn Transport(
+    /// Whether lines for composing the picture are shown.
+    lines: RwSignal<bool>,
+) -> impl IntoView {
     let session = expect_context::<Session>();
+    let full_screen = |()| {
+        if document().fullscreen_element().is_some() {
+            document().exit_fullscreen();
+        } else if let Ok(Some(stage)) = document().query_selector(".stage") {
+            let _ = stage.request_fullscreen();
+        }
+    };
     let icon = Signal::derive(move || {
         if session.playing.get() {
             Icon::Pause
@@ -188,6 +204,13 @@ fn Transport() -> impl IntoView {
                 {move || time_text(session.playhead.get())} " / "
                 {move || time_text(session.sequence.with(|s| s.duration_ms()))}
             </span>
+            <IconButton
+                icon=Icon::Grid
+                label="Show thirds and the area that apps do not cover"
+                pressed=Signal::from(lines)
+                on_press=move |()| lines.update(|l| *l = !*l)
+            />
+            <IconButton icon=Icon::FullScreen label="Full screen" on_press=full_screen />
         </div>
     }
 }
@@ -235,34 +258,91 @@ fn VisualClip(
         };
         let ((w, h), (nw, nh)) = (size.get(), natural.get());
         let t = &clip.transform;
-        let e = &clip.effects;
-        let mut filter = String::new();
-        for (name, value, neutral, unit) in [
-            ("brightness", e.brightness, 1.0, ""),
-            ("contrast", e.contrast, 1.0, ""),
-            ("saturate", e.saturation, 1.0, ""),
-            ("hue-rotate", e.hue, 0.0, "deg"),
-            ("blur", e.blur, 0.0, "px"),
-        ] {
-            if value != neutral {
-                filter += &format!("{name}({value}{unit}) ");
+        let (cw, ch) = (
+            nw * (1.0 - t.crop_left - t.crop_right),
+            nh * (1.0 - t.crop_top - t.crop_bottom),
+        );
+        let visible = match (l.circle, l.covered) {
+            (Some(circle), _) => {
+                let radius = circle * (cw / 2.0).hypot(ch / 2.0);
+                format!("clip-path: circle({radius}px at center);")
             }
-        }
+            (None, [0.0, 0.0, 0.0, 0.0]) => String::new(),
+            (None, covered) => {
+                let [top, right, bottom, left] = covered.map(|c| c * 100.0);
+                format!("clip-path: inset({top}% {right}% {bottom}% {left}%);")
+            }
+        };
         let flip = |on: bool| if on { -1.0 } else { 1.0 };
         format!(
             "z-index: {order}; left: {}px; top: {}px; width: {}px; height: {}px; opacity: {}; \
-             transform: translate(-50%, -50%) rotate({}deg) scale({}, {}); filter: {};",
+             transform: translate(-50%, -50%) rotate({}deg) scale({}, {}); mix-blend-mode: {}; {visible}",
             w * (0.5 + l.x),
             h * (0.5 + l.y),
-            nw * (1.0 - t.crop_left - t.crop_right),
-            nh * (1.0 - t.crop_top - t.crop_bottom),
+            cw,
+            ch,
             l.opacity,
             l.rotation,
             l.scale * flip(t.flip_h),
             l.scale * flip(t.flip_v),
-            if filter.is_empty() { "none" } else { &filter },
+            css_blend(clip.effects.blend),
         )
     };
+    // These only change with the clip and not with the playhead.
+    let look = Memo::new(move |_| {
+        clip.with(|c| {
+            let c = c.as_ref()?;
+            let filter = look::svg_filter(&c.effects, c.key.as_ref());
+            Some((filter, css_filters(&c.effects)))
+        })
+    });
+    let filter_id = id.with_value(|id| format!("look-{id}"));
+    let filter_element = {
+        let filter_id = filter_id.clone();
+        move || {
+            let content = look.get().map(|l| l.0).unwrap_or_default();
+            // The browser would otherwise calculate with linear colours.
+            format!(
+                r#"<svg width="0" height="0"><filter id="{filter_id}" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">{content}</filter></svg>"#
+            )
+        }
+    };
+    let filters = move || {
+        let (custom, css) = look.get().unwrap_or_default();
+        match (custom.is_empty(), css.is_empty()) {
+            (true, true) => "none".to_string(),
+            (true, false) => css,
+            (false, _) => format!("url(#{filter_id}) {css}"),
+        }
+    };
+    let cropped = Memo::new(move |_| {
+        let (nw, nh) = natural.get();
+        clip.with(|c| {
+            c.as_ref().map_or((nw, nh), |c| {
+                let t = &c.transform;
+                (
+                    nw * (1.0 - t.crop_left - t.crop_right),
+                    nh * (1.0 - t.crop_top - t.crop_bottom),
+                )
+            })
+        })
+    });
+    let mask = Memo::new(move |_| {
+        let (w, h) = cropped.get();
+        clip.with(|c| {
+            let mask = c.as_ref()?.mask.as_ref()?;
+            Some(format!(
+                "url(\"{}\")",
+                svg::data_url(&svg::mask(mask, w, h))
+            ))
+        })
+    });
+    let vignette = Memo::new(move |_| {
+        let (w, h) = cropped.get();
+        let strength = clip.with(|c| c.as_ref().map_or(0.0, |c| c.effects.vignette));
+        (strength > 0.0)
+            .then(|| format!("url(\"{}\")", svg::data_url(&svg::vignette(strength, w, h))))
+    });
     let inner = move || {
         let (nw, nh) = natural.get();
         let (left, top) = clip.get().map_or((0.0, 0.0), |c| {
@@ -304,15 +384,38 @@ fn VisualClip(
             view! { <MediaElement clip asset active style=Signal::derive(inner) /> }.into_any()
         }
         None => {
-            let markup = move || {
-                clip.get()
-                    .map(|c| match &c.content {
+            // Time since the start of the clip, on the same frames as in the exported video.
+            let local = Memo::new(move |_| {
+                let (start, animated) = clip.with(|c| match c {
+                    Some(c) => (
+                        c.start_ms,
+                        matches!(&c.content, ClipContent::Text(t) if t.is_animated()),
+                    ),
+                    None => (0, false),
+                });
+                if !animated {
+                    return 0;
+                }
+                let fps = session.sequence.with(|s| s.fps.max(1) as f64);
+                let frame =
+                    ((session.playhead.get() - start).max(0) as f64 * fps / 1000.0 + 0.01).floor();
+                (frame * 1000.0 / fps).round() as Ms
+            });
+            let markup = Memo::new(move |_| {
+                clip.with(|c| {
+                    let Some(c) = c else {
+                        return String::new();
+                    };
+                    match &c.content {
+                        ClipContent::Text(t) if t.is_animated() => {
+                            svg::text_at(t, local.get(), c.duration_ms).markup
+                        }
                         ClipContent::Text(t) => svg::text(t).markup,
                         ClipContent::Shape(s) => svg::shape(s).markup,
                         ClipContent::Media(_) => String::new(),
-                    })
-                    .unwrap_or_default()
-            };
+                    }
+                })
+            });
             // Colours are checked and text is escaped by the shared library.
             view! { <div class="drawing" style=inner inner_html=markup></div> }.into_any()
         }
@@ -327,9 +430,51 @@ fn VisualClip(
     };
     view! {
         <div class="layer" style=outer on:pointerdown=press>
-            {content}
+            <div class="filter-source" aria-hidden="true" inner_html=filter_element></div>
+            <div
+                class="masked"
+                style:mask-image=move || mask.get()
+                style:-webkit-mask-image=move || mask.get()
+            >
+                <div class="picture" style:filter=filters>
+                    {content}
+                </div>
+                <Show when=move || vignette.with(Option::is_some)>
+                    <div class="vignette" style:background-image=move || vignette.get()></div>
+                </Show>
+            </div>
         </div>
     }
+}
+
+fn css_blend(mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Normal => "normal",
+        BlendMode::Multiply => "multiply",
+        BlendMode::Screen => "screen",
+        BlendMode::Overlay => "overlay",
+        BlendMode::HardLight => "hard-light",
+        BlendMode::Darken => "darken",
+        BlendMode::Lighten => "lighten",
+        BlendMode::Add => "plus-lighter",
+        BlendMode::Difference => "difference",
+    }
+}
+
+fn css_filters(e: &Effects) -> String {
+    let mut filter = String::new();
+    for (name, value, neutral, unit) in [
+        ("brightness", e.brightness, 1.0, ""),
+        ("contrast", e.contrast, 1.0, ""),
+        ("saturate", e.saturation, 1.0, ""),
+        ("hue-rotate", e.hue, 0.0, "deg"),
+        ("blur", e.blur, 0.0, "px"),
+    ] {
+        if value != neutral {
+            filter += &format!("{name}({value}{unit}) ");
+        }
+    }
+    filter
 }
 
 #[component]
@@ -438,6 +583,33 @@ fn MediaElement(
             }
         }
     });
+    // Browsers built on Chromium sometimes keep showing an older picture after quick jumps, and on
+    // Android they show nothing before the first seek. Another tiny seek brings the right picture.
+    let repainted = StoredValue::new(f64::NAN);
+    let repaint = move || {
+        let resting = move || {
+            let element = node.try_get_untracked().flatten()?;
+            (element.paused() && !element.seeking()).then_some(element)
+        };
+        let Some(at) = resting().map(|e| e.current_time()) else {
+            return;
+        };
+        let known = repainted.get_value();
+        if (at - known).abs() < 0.002 {
+            return;
+        }
+        set_timeout(
+            move || {
+                if let Some(element) = resting()
+                    && element.current_time() == at
+                {
+                    repainted.set_value(at);
+                    element.set_current_time(at + 0.0005);
+                }
+            },
+            std::time::Duration::from_millis(120),
+        );
+    };
     view! {
         <video
             node_ref=node
@@ -446,16 +618,15 @@ fn MediaElement(
             disablepictureinpicture
             style=style
             src=source
-            on:seeked=move |_| seeked.update(|n| *n += 1)
-            on:loadeddata=move |_| {
-                // The web view of Android draws nothing before the first seek or playback.
-                if let Some(element) = node.get_untracked()
-                    && element.paused()
-                    && !element.seeking()
-                {
-                    element.set_current_time(element.current_time());
-                }
+            on:seeked=move |_| {
                 seeked.update(|n| *n += 1);
+                repaint();
+            }
+            on:loadeddata=move |_| {
+                seeked.update(|n| *n += 1);
+                // This can be another file than before.
+                repainted.set_value(f64::NAN);
+                repaint();
             }
             on:error=move |_| failed.set(true)
         ></video>
