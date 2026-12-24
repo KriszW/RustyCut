@@ -250,6 +250,122 @@ fn preview_and_export_agree_on_positions() {
     }
 }
 
+/// Compares the exported picture with `layers_at` at many points, for every way to enter and leave.
+#[test]
+fn preview_and_export_agree_on_transitions() {
+    use TransitionKind::*;
+    let kinds = [
+        Fade, SlideLeft, SlideRight, SlideUp, SlideDown, Zoom, WipeLeft, WipeRight, WipeUp,
+        WipeDown, Circle, Spin, Pop,
+    ];
+    let (_dir, folder, mut p) = project();
+    let (w, h) = (120.0, 80.0);
+    let mut clip = rect(100, 1000, "#ffffff", w, h);
+    clip.transform.flip_h = true;
+    clip.keyframes = [(0, 1.0), (600, 0.4)]
+        .map(|(at_ms, value)| Keyframe {
+            property: KeyframeProperty::Opacity,
+            at_ms,
+            value,
+            easing: Easing::Back,
+        })
+        .to_vec();
+    add(&mut p, 0, clip);
+    let clip_id = p.sequences[0].tracks[0].clips[0].id.clone();
+    for kind in kinds {
+        let duration_ms = 400;
+        let half = Some(Transition { kind, duration_ms });
+        let commands = vec![
+            Command::SetTransition {
+                clip_id: clip_id.clone(),
+                transition: half.clone(),
+            },
+            Command::SetExit {
+                clip_id: clip_id.clone(),
+                exit: half,
+            },
+        ];
+        p.apply(&Command::batch("", commands)).unwrap();
+        for at in [200, 400, 1000] {
+            let picture = frame(&folder, &p, at);
+            let layer = &layers_at(&p.sequences[0], at)[0];
+            let (sin, cos) = (-layer.rotation).to_radians().sin_cos();
+            for (px, py) in (0..320)
+                .step_by(9)
+                .flat_map(|x| (0..180).step_by(9).map(move |y| (x, y)))
+            {
+                let dx = px as f64 + 0.5 - 320.0 * (0.5 + layer.x);
+                let dy = py as f64 + 0.5 - 180.0 * (0.5 + layer.y);
+                // Position inside the clip, before it was scaled, rotated and mirrored.
+                let x = -(dx * cos - dy * sin) / layer.scale + w / 2.0;
+                let y = (dx * sin + dy * cos) / layer.scale + h / 2.0;
+                let [top, right, bottom, left] = layer.covered;
+                let mut inside = [
+                    x - w * left,
+                    w * (1.0 - right) - x,
+                    y - h * top,
+                    h * (1.0 - bottom) - y,
+                ]
+                .into_iter()
+                .fold(f64::MAX, f64::min);
+                if let Some(circle) = layer.circle {
+                    let radius = circle * (w / 2.0).hypot(h / 2.0);
+                    inside = inside.min(radius - (x - w / 2.0).hypot(y - h / 2.0));
+                }
+                let distance = inside * layer.scale;
+                if distance.abs() < 2.5 {
+                    continue;
+                }
+                let want = if distance > 0.0 {
+                    layer.opacity.clamp(0.0, 1.0) * 255.0
+                } else {
+                    0.0
+                };
+                let got = rgb(&picture, px, py)[0];
+                assert!(
+                    (got as f64 - want).abs() < 6.0,
+                    "{kind:?} at {at} ms, point {px},{py}: {got}, expected {want:.0}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn volume_follows_its_keyframes() {
+    let (_dir, folder, mut p) = project();
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=1000:r=48000:d=3",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        &folder.root().join("tone.wav"),
+    );
+    folder.rescan(&mut p).unwrap();
+    let mut tone = media_clip(&p.assets[0].id, 500, 2000, 0, 1.0);
+    tone.keyframes = [(500, 0.0), (1500, 1.0)]
+        .map(|(at_ms, value)| Keyframe {
+            property: KeyframeProperty::Volume,
+            at_ms,
+            value,
+            easing: Easing::Linear,
+        })
+        .to_vec();
+    let clip = tone.clone();
+    add(&mut p, 2, tone);
+    let loudness = media::rms_windows(&export(&folder, &p), 50, None).unwrap();
+    let full = loudness[45];
+    for at in [900, 1250, 1500, 1750, 2100] {
+        let got = loudness[at as usize / 50] / full;
+        let want = evaluate::volume_at(&clip, at + 25 - 500) as f32;
+        assert!((got - want).abs() < 0.04, "{at} ms: {got}, expected {want}");
+    }
+}
+
 #[test]
 fn effects_follow_the_css_filter_formulas() {
     let (_dir, folder, mut p) = project();
@@ -296,6 +412,153 @@ fn effects_follow_the_css_filter_formulas() {
         assert!(close(got, want, 4), "{patch:?}: {got:?}, expected {want:?}");
         p.apply(&undo).unwrap();
     }
+}
+
+#[test]
+fn colour_curves_match_the_preview() {
+    let (_dir, folder, mut p) = project();
+    let mut clip = rect(0, 1000, "#c86432", 320.0, 180.0);
+    clip.effects = Effects {
+        temperature: 0.6,
+        tint: -0.4,
+        shadows: 0.7,
+        highlights: -0.8,
+        fade: 0.5,
+        ..Default::default()
+    };
+    let curves = look::curves(&clip.effects).unwrap();
+    let want = [(200, 0), (100, 1), (50, 2)]
+        .map(|(v, i)| (curves[i].at(v as f64 / 255.0) * 255.0).round() as i32);
+    add(&mut p, 0, clip);
+    let got = rgb(&frame(&folder, &p, 100), 160, 90);
+    assert!(close(got, want, 3), "{got:?}, expected {want:?}");
+}
+
+#[test]
+fn blend_modes_follow_the_css_formulas() {
+    let (_dir, folder, mut p) = project();
+    let (below, above) = ([200.0, 100.0, 50.0], [100.0, 180.0, 230.0]);
+    add(&mut p, 0, rect(0, 1000, "#c86432", 320.0, 180.0));
+    let mut top = rect(0, 1000, "#64b4e6", 100.0, 100.0);
+    top.transform.opacity = 0.5;
+    add(&mut p, 1, top);
+    let clip_id = p.sequences[0].tracks[1].clips[0].id.clone();
+    let hard = |a: f64, b: f64| {
+        if b <= 0.5 {
+            2.0 * a * b
+        } else {
+            1.0 - 2.0 * (1.0 - a) * (1.0 - b)
+        }
+    };
+    type Formula<'a> = &'a dyn Fn(f64, f64) -> f64;
+    let modes: [(BlendMode, Formula); 8] = [
+        (BlendMode::Multiply, &|a, b| a * b),
+        (BlendMode::Screen, &|a, b| a + b - a * b),
+        (BlendMode::Overlay, &|a, b| hard(b, a)),
+        (BlendMode::HardLight, &hard),
+        (BlendMode::Darken, &f64::min),
+        (BlendMode::Lighten, &f64::max),
+        (BlendMode::Add, &|a, b| (a + b).min(1.0)),
+        (BlendMode::Difference, &|a, b| (a - b).abs()),
+    ];
+    for (blend, formula) in modes {
+        let patch = EffectsPatch {
+            blend: Some(blend),
+            ..Default::default()
+        };
+        p.apply(&Command::SetEffects {
+            clip_id: clip_id.clone(),
+            patch,
+        })
+        .unwrap();
+        let want = [0, 1, 2].map(|i| {
+            let mixed = formula(below[i] / 255.0, above[i] / 255.0) * 255.0;
+            ((below[i] + mixed) / 2.0).round() as i32
+        });
+        let picture = frame(&folder, &p, 100);
+        let got = rgb(&picture, 160, 90);
+        assert!(close(got, want, 4), "{blend:?}: {got:?}, expected {want:?}");
+        let outside = rgb(&picture, 20, 20);
+        assert!(
+            close(outside, [200, 100, 50], 3),
+            "{blend:?} outside: {outside:?}"
+        );
+    }
+}
+
+#[test]
+fn a_green_screen_becomes_transparent() {
+    let (_dir, folder, mut p) = project();
+    // Green on the left, skin in the middle, and skin with green light on it on the right.
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=0x20b040:s=320x180,format=rgb24,drawbox=x=100:w=100:color=0xe0ac90:t=fill,drawbox=x=200:w=120:color=0xc0c890:t=fill",
+            "-frames:v",
+            "1",
+        ],
+        &folder.root().join("person.png"),
+    );
+    folder.rescan(&mut p).unwrap();
+    add(&mut p, 0, rect(0, 1000, "#0000ff", 320.0, 180.0));
+    let mut person = media_clip(&p.assets[0].id, 0, 1000, 0, 1.0);
+    person.key = Some(ChromaKey {
+        color: "#20b040".into(),
+        spill: 1.0,
+        ..Default::default()
+    });
+    add(&mut p, 1, person);
+    let picture = frame(&folder, &p, 100);
+    let [green, skin, spill] = [50, 150, 260].map(|x| rgb(&picture, x, 90));
+    assert!(close(green, [0, 0, 255], 4), "{green:?}");
+    assert!(close(skin, [224, 172, 144], 4), "{skin:?}");
+    assert!(close(spill, [192, 168, 144], 4), "{spill:?}");
+}
+
+#[test]
+fn masks_cut_out_shapes() {
+    let (_dir, folder, mut p) = project();
+    let mut clip = rect(0, 1000, "#ff0000", 160.0, 120.0);
+    clip.transform.flip_h = true;
+    add(&mut p, 0, clip);
+    let clip_id = p.sequences[0].tracks[0].clips[0].id.clone();
+    let mut show = |mask: Mask| {
+        p.apply(&Command::SetMask {
+            clip_id: clip_id.clone(),
+            mask: Some(mask),
+        })
+        .unwrap();
+        frame(&folder, &p, 100)
+    };
+    let red = |p: &Pixmap, x, y| rgb(p, x, y)[0];
+    let ellipse = Mask {
+        shape: ShapeKind::Ellipse,
+        ..Default::default()
+    };
+    let picture = show(ellipse.clone());
+    assert!(red(&picture, 160, 90) > 250 && red(&picture, 84, 34) < 5);
+    let picture = show(Mask {
+        invert: true,
+        ..ellipse.clone()
+    });
+    assert!(red(&picture, 160, 90) < 5 && red(&picture, 84, 34) > 250);
+    // The clip is mirrored, so its left half is on the right.
+    let picture = show(Mask {
+        x: -0.25,
+        width: 0.5,
+        ..Default::default()
+    });
+    assert!(red(&picture, 200, 90) > 250 && red(&picture, 120, 90) < 5);
+    let picture = show(Mask {
+        feather: 1.0,
+        width: 0.6,
+        height: 0.6,
+        ..ellipse
+    });
+    let edge = red(&picture, 160 + 48, 90);
+    assert!((60..200).contains(&edge), "soft edge: {edge}");
 }
 
 #[test]
