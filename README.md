@@ -83,8 +83,11 @@ are downloaded from Hugging Face.
 
 Projects are folders. Every video, sound and picture you put into a folder belongs to its project;
 the edit itself is in `project.rustycut`. The app needs FFmpeg 7 or newer on the `PATH`, or next to
-the program. Captions also need an FFmpeg build with Whisper (on Windows the "full" build from
-`winget install Gyan.FFmpeg` has it) or `whisper-cli` from whisper.cpp.
+the program. Complete builds can also write captions and steady shaky videos:
+
+- Windows: `winget install Gyan.FFmpeg`
+- macOS: `brew install ffmpeg-full` (the one called `ffmpeg` can do neither)
+- Linux: the package of your distribution, and `whisper-cli` from whisper.cpp for captions
 
 When it starts, the app asks GitHub whether there is a newer version, and offers to install it.
 

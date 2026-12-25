@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum Error {
     #[error("{0} was not found. Install FFmpeg 7 or newer, or set {1}")]
     MissingTool(String, &'static str),
+    #[error(
+        "this FFmpeg was built without the filter {0}. Install a complete build, on macOS with: brew install ffmpeg-full"
+    )]
+    MissingFilter(String),
     #[error("FFmpeg failed: {0}")]
     Ffmpeg(String),
     #[error("{0}: {1}")]
@@ -160,7 +164,30 @@ mod launcher {
     }
 }
 
-#[cfg(not(windows))]
+/// Apps that are opened from the Dock are not told where Homebrew and MacPorts keep programs.
+#[cfg(target_os = "macos")]
+mod launcher {
+    use std::path::PathBuf;
+
+    /// Homebrew never puts its complete build of FFmpeg on the path.
+    const COMPLETE: [&str; 2] = [
+        "/opt/homebrew/opt/ffmpeg-full/bin",
+        "/usr/local/opt/ffmpeg-full/bin",
+    ];
+    const USUAL: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+
+    pub fn program(file: &str) -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let complete = COMPLETE.into_iter().map(PathBuf::from);
+        let mut places = complete
+            .chain(std::env::split_paths(&path))
+            .chain(USUAL.into_iter().map(PathBuf::from))
+            .map(|dir| dir.join(file));
+        places.find(|p| p.is_file()).unwrap_or_else(|| file.into())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod launcher {
     pub fn program(file: &str) -> std::path::PathBuf {
         file.into()
@@ -242,8 +269,11 @@ fn attend(c: &mut Command, talk: impl FnOnce(&mut Child) -> Result<()>) -> Resul
     }
     let status = child.0.wait().map_err(io_err("waiting for FFmpeg"))?;
     let message = errors.join().unwrap_or_default();
+    let filter = message.split_once("No such filter: '");
     if status.success() {
         Ok(())
+    } else if let Some((name, _)) = filter.and_then(|(_, rest)| rest.split_once('\'')) {
+        Err(Error::MissingFilter(name.into()))
     } else {
         Err(Error::Ffmpeg(if message.is_empty() {
             status.to_string()

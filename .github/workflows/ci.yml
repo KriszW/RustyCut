@@ -120,8 +120,9 @@ jobs:
             target/release/bundle/**/*.deb
             target/release/bundle/**/*.AppImage
       # The graphics of Apple. This is not a job of its own, because there are few machines for macOS.
+      # This FFmpeg is not on the path, so the tests also show that it is found anyway.
       - if: runner.os == 'macOS'
-        run: brew install --quiet ffmpeg
+        run: brew install --quiet ffmpeg-full
       - if: runner.os == 'macOS'
         run: cargo test --locked -p rustycut --test media -- --test-threads=1
         timeout-minutes: 20

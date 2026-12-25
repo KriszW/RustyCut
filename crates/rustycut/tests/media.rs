@@ -274,6 +274,19 @@ fn an_export_that_fails_or_is_cancelled_stops_as_a_whole() {
 }
 
 #[test]
+fn a_filter_that_ffmpeg_was_built_without_is_named() {
+    let mut c = media::ffmpeg();
+    c.args([
+        "-f", "lavfi", "-i", "color", "-vf", "steady", "-f", "null", "-",
+    ]);
+    let error = media::run(&mut c, &Cancel::default()).unwrap_err();
+    assert!(
+        matches!(&error, media::Error::MissingFilter(name) if name == "steady"),
+        "{error}"
+    );
+}
+
+#[test]
 fn source_position_speed_and_sound_are_exact() {
     let (_dir, folder, mut p) = project();
     ramp(&folder);
