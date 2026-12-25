@@ -32,6 +32,7 @@ pub struct Account {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ServerInfo {
+    pub version: String,
     pub needs_first_account: bool,
     pub assistant: bool,
     pub speech_model: bool,

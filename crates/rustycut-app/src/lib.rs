@@ -3,6 +3,8 @@
 
 #[cfg(desktop)]
 mod local;
+#[cfg(desktop)]
+mod updates;
 
 use tauri_plugin_opener::OpenerExt;
 
@@ -29,6 +31,7 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(local::State::default())
         .invoke_handler(tauri::generate_handler![
             has_local_projects,
@@ -56,6 +59,8 @@ pub fn run() {
             local::save_llm_settings,
             local::check_llm,
             local::publish,
+            updates::find_update,
+            updates::install_update,
         ]);
     #[cfg(mobile)]
     let builder = builder.invoke_handler(tauri::generate_handler![has_local_projects, open_link]);

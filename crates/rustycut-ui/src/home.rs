@@ -145,6 +145,13 @@ pub fn Home() -> impl IntoView {
                     "New project"
                 </button>
             </div>
+            <Show when=move || app.local.get()>
+                <UpdateNotice />
+            </Show>
+            {move || {
+                let account = app.account.get().filter(|_| desktop::is_app());
+                account.map(|account| view! { <VersionNotice server=account.server /> })
+            }}
             <Show when=is_new>
                 <FirstSteps creating />
             </Show>
@@ -204,6 +211,65 @@ fn ProjectCard(
                     view! { <IconButton icon=Icon::Delete label on_press class="card-delete" /> }
                 })}
         </li>
+    }
+}
+
+/// Offers a newer version of the app.
+#[component]
+fn UpdateNotice() -> impl IntoView {
+    let toasts = expect_context::<Toasts>();
+    let version = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    spawn_local(async move {
+        // Without a connection there is simply nothing to offer.
+        if let Ok(found) = desktop::find_update().await {
+            version.try_set(found);
+        }
+    });
+    let update = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            if let Err(e) = desktop::install_update().await {
+                toasts.error(format!("The update did not work: {e}"));
+            }
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <Show when=move || version.get().is_some()>
+            <div class="notice-bar" role="status">
+                <IconView icon=Icon::Download />
+                <span>"RustyCut " {version} " is available."</span>
+                <button class="button small primary" on:click=update disabled=busy>
+                    {move || if busy.get() { "Installing…" } else { "Update and restart" }}
+                </button>
+            </div>
+        </Show>
+    }
+}
+
+/// Says so if the app and the server may not understand each other.
+#[component]
+fn VersionNotice(server: String) -> impl IntoView {
+    const OWN: &str = env!("CARGO_PKG_VERSION");
+    let other = RwSignal::new(None::<String>);
+    spawn_local(async move {
+        if let Ok(info) = api::server_info(&server).await
+            && info.version != OWN
+        {
+            other.try_set(Some(info.version));
+        }
+    });
+    view! {
+        <Show when=move || other.get().is_some()>
+            <div class="notice-bar" role="status">
+                <IconView icon=Icon::Warning />
+                <span>
+                    "This app has version " {OWN} ", but the server has version " {other}
+                    ". Some things may not work until both are the same."
+                </span>
+            </div>
+        </Show>
     }
 }
 

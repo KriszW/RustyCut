@@ -1,0 +1,149 @@
+# Builds everything for a version and collects it in a draft on the releases page. Nobody sees it
+# before it is published there. Then the apps offer the update, and the server image is public.
+#
+# See "Releasing a version" in the README.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  check:
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      # The app and the server have to be the same version to understand each other.
+      - run: python3 scripts/version.py --check "${GITHUB_REF_NAME#v}"
+      - env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::The secret TAURI_SIGNING_PRIVATE_KEY is missing. Updates cannot be signed without it."
+            exit 1
+          fi
+      # Before the others start, so that each of them finds the same one.
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null ||
+            gh release create "$GITHUB_REF_NAME" --draft --generate-notes --title "RustyCut $GITHUB_REF_NAME"
+
+  desktop:
+    needs: check
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, args: "" }
+          - { os: ubuntu-24.04, args: "" }
+          - { os: macos-latest, args: --target aarch64-apple-darwin }
+          - { os: macos-latest, args: --target x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - if: runner.os == 'Linux'
+        run: >
+          sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev
+          libayatana-appindicator3-dev librsvg2-dev libxdo-dev xdg-utils
+      - run: rustup target add wasm32-unknown-unknown
+      - if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: jetli/trunk-action@v0.5.1
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+        working-directory: crates/rustycut-app
+      # An Apple certificate is optional. Without one, people have to allow the app themselves.
+      - env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+        if: runner.os == 'macOS'
+        run: |
+          if [ -n "$CERTIFICATE" ]; then
+            {
+              echo "APPLE_CERTIFICATE<<END"; echo "$CERTIFICATE"; echo "END"
+              echo "APPLE_CERTIFICATE_PASSWORD=${{ secrets.APPLE_CERTIFICATE_PASSWORD }}"
+              echo "APPLE_SIGNING_IDENTITY=${{ secrets.APPLE_SIGNING_IDENTITY }}"
+              echo "APPLE_ID=${{ secrets.APPLE_ID }}"
+              echo "APPLE_PASSWORD=${{ secrets.APPLE_PASSWORD }}"
+              echo "APPLE_TEAM_ID=${{ secrets.APPLE_TEAM_ID }}"
+            } >> "$GITHUB_ENV"
+          fi
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: crates/rustycut-app
+          tagName: ${{ github.ref_name }}
+          releaseDraft: true
+          updaterJsonPreferNsis: true
+          args: --config tauri.release.json ${{ matrix.args }}
+
+  android:
+    needs: desktop
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    env:
+      KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+    steps:
+      - if: env.KEYSTORE == ''
+        run: echo "::warning::There is no Android app, because the secret ANDROID_KEYSTORE is missing."
+      - if: env.KEYSTORE != ''
+        uses: actions/checkout@v6
+      - if: env.KEYSTORE != ''
+        run: rustup target add wasm32-unknown-unknown aarch64-linux-android armv7-linux-androideabi
+      - if: env.KEYSTORE != ''
+        uses: jetli/trunk-action@v0.5.1
+      - if: env.KEYSTORE != ''
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - if: env.KEYSTORE != ''
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - if: env.KEYSTORE != ''
+        working-directory: crates/rustycut-app
+        env:
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/android.jks"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=rustycut\nkeyPassword=%s\n' \
+            "$RUNNER_TEMP/android.jks" "$PASSWORD" "$PASSWORD" > gen/android/keystore.properties
+          npm ci
+          npm run tauri android build -- --ci --apk --target aarch64 --target armv7
+          cp gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk \
+            "RustyCut_${GITHUB_REF_NAME#v}.apk"
+          gh release upload "$GITHUB_REF_NAME" "RustyCut_${GITHUB_REF_NAME#v}.apk" --clobber
+
+  server:
+    needs: check
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build -t "$image:${GITHUB_REF_NAME#v}" .
+          docker push "$image:${GITHUB_REF_NAME#v}"

@@ -204,6 +204,16 @@ pub async fn check_llm() -> Result<(), String> {
     invoke("check_llm", json!({})).await
 }
 
+/// The number of a newer version of the app, if there is one.
+pub async fn find_update() -> Result<Option<String>, String> {
+    invoke("find_update", json!({})).await
+}
+
+/// Installs the newest version. The app starts again afterwards.
+pub async fn install_update() -> Result<(), String> {
+    invoke("install_update", json!({})).await
+}
+
 /// Opens a web address in the browser of the system.
 pub async fn open_link(url: &str) -> Result<(), String> {
     invoke("open_link", json!({ "url": url })).await

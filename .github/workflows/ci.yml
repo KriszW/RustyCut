@@ -4,7 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-  # The apps for phones take long, so they are started by hand.
+  # The apps for phones take long, so they are only built once a week and by hand.
+  schedule:
+    - cron: "0 4 * * 1"
   workflow_dispatch:
     inputs:
       mobile:
@@ -33,6 +35,24 @@ jobs:
       - run: cargo test --locked
       # Once more with a driver that imitates a graphics card.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - run: cargo test --locked -p rustycut --test media
+        env:
+          RUSTYCUT_RENDERER: gpu
+
+  # The graphics of Apple, and the driver of Windows that imitates a graphics card.
+  graphics:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'macOS'
+        run: brew install --quiet ffmpeg
+      - if: runner.os == 'Windows'
+        run: choco install ffmpeg-full --no-progress -y
       - run: cargo test --locked -p rustycut --test media
         env:
           RUSTYCUT_RENDERER: gpu
@@ -93,7 +113,7 @@ jobs:
             target/release/bundle/**/*.AppImage
 
   mobile:
-    if: inputs.mobile
+    if: inputs.mobile || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
