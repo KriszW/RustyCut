@@ -3,7 +3,7 @@
 use rustycut::assistant::{self, LlmConfig};
 use rustycut::folder::Folder;
 use rustycut::media::{Cancel, Error};
-use rustycut::render::{self, ExportOptions};
+use rustycut::render::{self, ExportOptions, Rendered};
 use rustycut::workspace::Workspace;
 use rustycut::{
     Asset, AssetKind, Command, Project, ProjectKind, publish as server, skills, transcribe,
@@ -367,13 +367,21 @@ pub async fn run(app: AppHandle, kind: String, options: Value) -> Reply<Value> {
     .await
 }
 
+/// A finished video and how it was made.
+#[derive(Serialize)]
+pub struct Exported {
+    file: String,
+    #[serde(flatten)]
+    how: Rendered,
+}
+
 /// Asks where to save the video and renders it. Returns nothing if the user changed their mind.
 #[tauri::command]
 pub async fn export(
     app: AppHandle,
     sequence_id: String,
     options: ExportOptions,
-) -> Reply<Option<String>> {
+) -> Reply<Option<Exported>> {
     in_background(app, move |app, state| {
         let ws = state.copy()?;
         let sequence = ws.sequence(&sequence_id).map_err(text)?;
@@ -391,7 +399,7 @@ pub async fn export(
         let cancel = Cancel::default();
         *lock(&state.cancel) = cancel.clone();
         *lock(&state.progress) = 0.0;
-        render::export(
+        let how = render::export(
             &ws.folder,
             ws.project(),
             sequence,
@@ -401,7 +409,10 @@ pub async fn export(
             |p| *lock(&state.progress) = p,
         )
         .map_err(text)?;
-        Ok(Some(target.to_string_lossy().into_owned()))
+        Ok(Some(Exported {
+            file: target.to_string_lossy().into_owned(),
+            how,
+        }))
     })
     .await
 }

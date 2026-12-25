@@ -128,8 +128,17 @@ pub async fn run<T: DeserializeOwned>(kind: &str, options: &Value) -> Result<T, 
     invoke("run", json!({"kind": kind, "options": options})).await
 }
 
-/// Asks where to save and renders. Returns the file, or nothing if the user cancelled.
-pub async fn export(sequence_id: &str, options: &Value) -> Result<Option<String>, String> {
+/// A finished video and how it was made.
+#[derive(Clone, Deserialize)]
+pub struct Exported {
+    pub file: String,
+    /// Name of the graphics card, or "processor".
+    pub renderer: String,
+    pub gpu_error: Option<String>,
+}
+
+/// Asks where to save and renders. Returns nothing if the user cancelled.
+pub async fn export(sequence_id: &str, options: &Value) -> Result<Option<Exported>, String> {
     invoke(
         "export",
         json!({"sequenceId": sequence_id, "options": options}),

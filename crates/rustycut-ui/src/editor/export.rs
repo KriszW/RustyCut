@@ -14,7 +14,7 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
     let session = expect_context::<Session>();
     let toasts = expect_context::<Toasts>();
     let quality = RwSignal::new("standard".to_string());
-    let encoder = RwSignal::new("x264".to_string());
+    let encoder = RwSignal::new("auto".to_string());
     let format = RwSignal::new("mp4".to_string());
     // Empty for the size and frame rate of the sequence.
     let size = RwSignal::new(String::new());
@@ -24,6 +24,8 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
     let job = RwSignal::new(None::<Job>);
     // A link on the server, or a path on this computer.
     let finished = RwSignal::new(None::<String>);
+    // What drew the video, only known on this computer.
+    let renderer = RwSignal::new(None::<String>);
     let cloud = session.account().is_some();
 
     let start = move |_| {
@@ -38,6 +40,7 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
             }
         }
         finished.set(None);
+        renderer.set(None);
         progress.set(Some(0));
         spawn_local(async move {
             let result = match session.account() {
@@ -75,7 +78,14 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                         }
                     });
                     options["encoder"] = json!(encoder.get_untracked());
-                    desktop::export(&sequence, &options).await
+                    desktop::export(&sequence, &options).await.map(|done| {
+                        let done = done?;
+                        renderer.try_set(Some(match done.gpu_error {
+                            Some(e) => format!("The graphics card could not be used: {e}"),
+                            None => format!("Drawn by: {}", done.renderer),
+                        }));
+                        Some(done.file)
+                    })
                 }
             };
             progress.try_set(None);
@@ -202,8 +212,8 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                                 {choice(
                                     encoder,
                                     &[
-                                        ("x264", "Processor (works everywhere)"),
-                                        ("nvenc", "NVIDIA graphics card (faster)"),
+                                        ("auto", "Automatic (graphics card if possible)"),
+                                        ("x264", "Processor (x264)"),
                                     ],
                                 )}
                             </label>
@@ -228,6 +238,9 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                             }
                         }}
                     </p>
+                    <Show when=move || renderer.get().is_some()>
+                        <p class="muted">{move || renderer.get()}</p>
+                    </Show>
                 </Show>
                 <div class="actions">
                     <Show when=running>
