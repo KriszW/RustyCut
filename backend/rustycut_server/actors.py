@@ -21,9 +21,10 @@ from typing import Any
 from sqlalchemy import Text, cast, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from . import versions
 from .config import Settings
 from .engine import Engine, EngineError, RawJson
-from .models import Edit, Project, new_id, now
+from .models import Edit, Project, Version, new_id, now
 from .schemas import Presence
 
 log = logging.getLogger(__name__)
@@ -120,6 +121,13 @@ class Snapshot:
 
 
 @dataclass
+class Keep:
+    """Keeps the project as it is now as a version."""
+
+    name: str | None = None
+
+
+@dataclass
 class Disconnect:
     """Closes the connections of one person, or of everybody."""
 
@@ -132,7 +140,7 @@ class Stop:
 
 
 Entry = tuple["Message", asyncio.Future[Any] | None]
-Message = Join | Leave | Resync | Apply | Snapshot | Disconnect | Stop
+Message = Join | Leave | Resync | Apply | Snapshot | Keep | Disconnect | Stop
 
 
 class ProjectGone(Exception):
@@ -179,6 +187,7 @@ class ProjectActor:
             Leave: self._leave,
             Resync: self._resync,
             Snapshot: self._snapshot,
+            Keep: self._keep,
             Disconnect: self._disconnect,
         }
 
@@ -251,7 +260,9 @@ class ProjectActor:
             document = cast(Project.document, Text)
             row = (
                 await db.execute(
-                    select(Project.revision, document).where(Project.id == self.project_id)
+                    select(Project.revision, document).where(
+                        Project.id == self.project_id, Project.deleted_at.is_(None)
+                    )
                 )
             ).one_or_none()
             if row is None:
@@ -274,6 +285,7 @@ class ProjectActor:
         document = await self._current_document()
         oldest = self._revision - KEEP_EDITS
         async with self._sessions.begin() as db:
+            await versions.keep_sometimes(db, self.project_id)
             saved = await db.execute(
                 update(Project)
                 .where(Project.id == self.project_id)
@@ -379,6 +391,15 @@ class ProjectActor:
 
     async def _snapshot(self, _: Snapshot) -> dict[str, Any]:
         return json.loads(await self._current_document())
+
+    async def _keep(self, m: Keep) -> None:
+        await self._save()
+        async with self._sessions.begin() as db:
+            version = await db.get(Version, (self.project_id, self._saved_revision))
+            if version is None:
+                await versions.keep_saved(db, self.project_id, m.name)
+            elif m.name:
+                version.name = m.name
 
     async def _apply_all(self) -> None:
         """Applies the edits at the front of the queue. They are stored together, and only then is

@@ -105,8 +105,8 @@ pub struct Replica {
     view: Project,
     revision: u64,
     pending: VecDeque<Outgoing>,
-    undo: Vec<(String, Command)>,
-    redo: Vec<(String, Command)>,
+    undo: Vec<Outgoing>,
+    redo: Vec<Outgoing>,
 }
 
 impl Replica {
@@ -138,6 +138,18 @@ impl Replica {
         !self.redo.is_empty()
     }
 
+    /// What undo and redo would do, the next step last. Each one has the id of the edit that it
+    /// takes back.
+    pub fn steps(&self) -> [&[Outgoing]; 2] {
+        [&self.undo, &self.redo]
+    }
+
+    /// Continues with the steps of an earlier session.
+    pub fn adopt_steps(&mut self, [undo, redo]: [Vec<Outgoing>; 2]) {
+        self.undo = undo;
+        self.redo = redo;
+    }
+
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -155,7 +167,7 @@ impl Replica {
 
     pub fn submit(&mut self, command: Command) -> Result<Outgoing, EditError> {
         let (out, inverse) = self.stage(command)?;
-        self.undo.push((out.request_id.clone(), inverse));
+        self.undo.push(inverse);
         self.redo.clear();
         Ok(out)
     }
@@ -163,29 +175,34 @@ impl Replica {
     /// Undoes the latest edit made by this client. Edits by others are left alone. If somebody
     /// else's change makes the undo impossible, that step is dropped and the reason returned.
     pub fn undo(&mut self) -> Result<Option<Outgoing>, EditError> {
-        let Some((_, command)) = self.undo.pop() else {
+        let Some(step) = self.undo.pop() else {
             return Ok(None);
         };
-        let (out, inverse) = self.stage(command)?;
-        self.redo.push((out.request_id.clone(), inverse));
+        let (out, inverse) = self.stage(step.command)?;
+        self.redo.push(inverse);
         Ok(Some(out))
     }
 
     pub fn redo(&mut self) -> Result<Option<Outgoing>, EditError> {
-        let Some((_, command)) = self.redo.pop() else {
+        let Some(step) = self.redo.pop() else {
             return Ok(None);
         };
-        let (out, inverse) = self.stage(command)?;
-        self.undo.push((out.request_id.clone(), inverse));
+        let (out, inverse) = self.stage(step.command)?;
+        self.undo.push(inverse);
         Ok(Some(out))
     }
 
-    fn stage(&mut self, mut command: Command) -> Result<(Outgoing, Command), EditError> {
+    /// Returns the edit and the step that takes it back.
+    fn stage(&mut self, mut command: Command) -> Result<(Outgoing, Outgoing), EditError> {
         command.assign_ids();
         let inverse = self.view.apply(&command)?;
         let out = Outgoing {
             request_id: uuid::Uuid::new_v4().to_string(),
             command,
+        };
+        let inverse = Outgoing {
+            request_id: out.request_id.clone(),
+            command: inverse,
         };
         self.pending.push_back(out.clone());
         Ok((out, inverse))
@@ -217,8 +234,8 @@ impl Replica {
 
     pub fn on_rejected(&mut self, request_id: &str) {
         self.forget_pending(Some(request_id));
-        self.undo.retain(|(id, _)| id != request_id);
-        self.redo.retain(|(id, _)| id != request_id);
+        self.undo.retain(|step| step.request_id != request_id);
+        self.redo.retain(|step| step.request_id != request_id);
         self.rebuild_view();
     }
 
@@ -373,5 +390,14 @@ mod tests {
         deliver(rev, &unsent[0], &mut [&mut again]);
         assert_eq!(again.project(), &server.project);
         assert!(!again.has_pending());
+
+        again.adopt_steps(a.steps().map(<[Outgoing]>::to_vec));
+        again.undo().unwrap().unwrap();
+        assert_eq!(
+            again.project().find_clip("t").unwrap().2.transform.rotation,
+            0.0
+        );
+        again.redo().unwrap().unwrap();
+        assert_eq!(again.project(), &server.project);
     }
 }

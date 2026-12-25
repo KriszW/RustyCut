@@ -67,6 +67,20 @@ class Project(Base):
     """Revision of `document`. Newer edits are in the `edits` table."""
     created_at: Mapped[datetime] = mapped_column(default=now)
     updated_at: Mapped[datetime] = mapped_column(default=now)
+    deleted_at: Mapped[datetime | None]
+    """Set while the project is in the trash."""
+
+
+class Version(Base):
+    """What a project looked like at a revision."""
+
+    __tablename__ = "versions"
+
+    project_id: Mapped[str] = mapped_column(_cascade("projects.id"), primary_key=True)
+    revision: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(100))
+    document: Mapped[dict[str, Any]]
+    created_at: Mapped[datetime] = mapped_column(default=now)
 
 
 class Member(Base):

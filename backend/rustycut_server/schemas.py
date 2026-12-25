@@ -93,6 +93,22 @@ class ProjectOut(BaseModel):
     updated_at: datetime
 
 
+class DeletedProject(ProjectOut):
+    gone_at: datetime
+    """Until then it can be restored."""
+
+
+class VersionIn(BaseModel):
+    name: Name | None = None
+
+
+class VersionOut(BaseModel):
+    id: str
+    name: str | None
+    at: int
+    """When the project looked like this, in milliseconds since 1970."""
+
+
 class MediaStatus(Out):
     asset_id: str
     status: str

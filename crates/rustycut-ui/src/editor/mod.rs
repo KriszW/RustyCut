@@ -4,6 +4,7 @@ mod actions;
 mod assistant;
 mod auto;
 mod export;
+pub mod history;
 mod inspector;
 mod library;
 mod menu;
@@ -136,6 +137,7 @@ fn TopBar() -> impl IntoView {
     let session = expect_context::<Session>();
     let sharing = RwSignal::new(false);
     let exporting = RwSignal::new(false);
+    let looking_back = RwSignal::new(false);
     let rename = move |ev: ev::Event| {
         let name = event_target_value(&ev).trim().to_string();
         if !name.is_empty() && session.project.with_untracked(|p| p.name != name) {
@@ -221,6 +223,11 @@ fn TopBar() -> impl IntoView {
                     </For>
                 </ul>
             </Show>
+            <IconButton
+                icon=Icon::History
+                label="Earlier versions"
+                on_press=move |()| looking_back.set(true)
+            />
             <button class="button quiet" aria-label="Share" on:click=move |_| sharing.set(true)>
                 <IconView icon=Icon::People />
                 <span class="wide-only">"Share"</span>
@@ -232,6 +239,7 @@ fn TopBar() -> impl IntoView {
         </header>
         <share::Share open=sharing />
         <export::Export open=exporting />
+        <history::History open=looking_back />
     }
 }
 

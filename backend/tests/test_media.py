@@ -53,6 +53,7 @@ def test_upload_edit_and_export(anna: Person, video: Path, tmp_path: Path):
     folder = anna.client.app.state.rustycut.settings.projects_dir / project
     assert folder.exists()
     anna.request("DELETE", f"/projects/{project}", 204)
+    anna.request("DELETE", f"/trash/{project}", 204)
     assert not folder.exists()
 
 

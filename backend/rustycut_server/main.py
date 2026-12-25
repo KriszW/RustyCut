@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy import Connection, delete, event, select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
-from . import __version__, accounts, live, media, projects
+from . import __version__, accounts, history, live, media, projects, versions
 from .actors import ActorSystem
 from .config import Settings
 from .deps import App
@@ -89,7 +89,9 @@ async def _clean_up(app: App) -> None:
                 await db.execute(
                     delete(Upload).where(Upload.created_at < now() - timedelta(days=2))
                 )
+                await versions.clean_up(db)
                 active = set((await db.scalars(select(Upload.id))).all())
+            await projects.empty_trash(app)
             for file in app.settings.uploads_dir.iterdir():
                 if file.name not in active and file.stat().st_mtime < time.time() - 3600:
                     file.unlink(missing_ok=True)
@@ -154,7 +156,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 response.headers.setdefault(name, value)
         return response
 
-    for router in (accounts.router, projects.router, media.router, live.router):
+    routers = (accounts, projects, history, media, live)
+    for router in (module.router for module in routers):
         api.include_router(router, prefix="/api")
 
     if settings.web_dir:

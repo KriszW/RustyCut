@@ -5,14 +5,15 @@ use crate::analysis::Analysis;
 use crate::command::{Command, is_safe_relative_path};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
+use crate::versions::{self, Version};
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PROJECT_FILE: &str = "project.rustycut";
-/// Thumbnails, proxies and analysis results. Safe to delete at any time.
+/// Thumbnails, proxies, analysis results and earlier versions. The project works without it.
 const CACHE_DIR: &str = ".rustycut";
 pub const EXPORT_DIR: &str = "exports";
 const TEMP_PREFIX: &str = "temp-";
@@ -316,6 +317,73 @@ impl Folder {
         let json = serde_json::to_vec(&analysis).expect("analysis serialises");
         std::fs::write(&path, json).map_err(io_err(path.display()))?;
         Ok(analysis)
+    }
+}
+
+fn since_1970(time: SystemTime) -> Ms {
+    let time = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    time.as_millis() as Ms
+}
+
+impl Folder {
+    fn version_path(&self, file_name: &str) -> Result<PathBuf> {
+        let dir = self.cache_path("versions")?;
+        std::fs::create_dir_all(&dir).map_err(io_err(dir.display()))?;
+        Ok(dir.join(file_name))
+    }
+
+    /// Earlier versions, the latest first.
+    pub fn versions(&self) -> Result<Vec<Version>> {
+        let dir = self.version_path("")?;
+        let entries = std::fs::read_dir(&dir).map_err(io_err(dir.display()))?;
+        let mut all: Vec<Version> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let id = path.file_stem()?.to_str()?.to_string();
+                let at = id.parse().ok()?;
+                let name = std::fs::read_to_string(path.with_extension("name")).ok();
+                (path.extension()? == "json").then_some(Version { id, name, at })
+            })
+            .collect();
+        all.sort_by_key(|v| std::cmp::Reverse(v.at));
+        Ok(all)
+    }
+
+    pub fn version(&self, id: &str) -> Result<Project> {
+        // It is part of a path.
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return other("this version does not exist");
+        }
+        let path = self.version_path(&format!("{id}.json"))?;
+        parse_project(&std::fs::read_to_string(&path).map_err(io_err(path.display()))?)
+    }
+
+    /// Keeps the content of a project file as a version.
+    pub fn keep_version(&self, content: &str, at: SystemTime, name: Option<&str>) -> Result<()> {
+        let id = since_1970(at);
+        if let Some(name) = name {
+            let path = self.version_path(&format!("{id}.name"))?;
+            std::fs::write(&path, name).map_err(io_err(path.display()))?;
+        }
+        let path = self.version_path(&format!("{id}.json"))?;
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, content).map_err(io_err(temp.display()))?;
+        std::fs::rename(&temp, &path).map_err(io_err(path.display()))
+    }
+
+    /// Keeps a version if the latest one is not recent any more. `at` is when the project got this
+    /// content.
+    pub(crate) fn keep_version_sometimes(&self, content: &str, at: SystemTime) -> Result<()> {
+        let all = self.versions()?;
+        if !versions::is_due(&all, since_1970(at)) {
+            return Ok(());
+        }
+        self.keep_version(content, at, None)?;
+        for id in versions::outdated(&all, since_1970(SystemTime::now())) {
+            let _ = std::fs::remove_file(self.version_path(&format!("{id}.json"))?);
+        }
+        Ok(())
     }
 }
 

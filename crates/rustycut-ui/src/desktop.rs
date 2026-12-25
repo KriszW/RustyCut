@@ -2,6 +2,7 @@
 //! here is used.
 
 use crate::api::Installed;
+use rustycut::versions::Version;
 use rustycut::{Asset, Command, Project, ProjectKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,18 @@ pub async fn open_project(path: &str) -> Result<Project, String> {
 /// The path makes sure that a late edit cannot end up in the project that was opened next.
 pub async fn apply(path: &str, command: &Command) -> Result<(), String> {
     invoke("apply", json!({"path": path, "command": command})).await
+}
+
+pub async fn versions() -> Result<Vec<Version>, String> {
+    invoke("versions", json!({})).await
+}
+
+pub async fn version(id: &str) -> Result<Project, String> {
+    invoke("version", json!({ "id": id })).await
+}
+
+pub async fn keep_version(name: Option<&str>) -> Result<(), String> {
+    invoke("keep_version", json!({ "name": name })).await
 }
 
 /// The project, if another program changed it or files were added to the folder.

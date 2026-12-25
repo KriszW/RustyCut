@@ -1707,6 +1707,28 @@ progress {
   left: 2px;
 }
 
+/* Earlier versions and the trash */
+
+.name-version {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.name-version .field {
+  flex: 1;
+}
+
+.trash summary {
+  width: fit-content;
+  padding: 6px 0;
+  color: var(--color-muted-foreground);
+}
+
+.trash .people {
+  max-width: 640px;
+}
+
 /* People */
 
 .people li {

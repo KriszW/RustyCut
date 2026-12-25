@@ -83,7 +83,9 @@ class Access:
 async def find_access(db: AsyncSession, project_id: str, user: User) -> Access | None:
     member = await db.get(Member, (project_id, user.id))
     project = await db.get(Project, project_id) if member else None
-    return Access(project, member.role, user) if member and project else None
+    if member is None or project is None or project.deleted_at:
+        return None
+    return Access(project, member.role, user)
 
 
 async def can_view(project_id: str, db: Db, user: CurrentUser) -> Access:

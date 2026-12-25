@@ -20,6 +20,11 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Steps for undo are stored in the browser under this and the project.
+const UNDO_KEY: &str = "rustycut.undo.";
+/// Browsers store about five million characters for a website.
+const MOST_UNDO: usize = 300_000;
+
 /// The server closes a connection with this code if trying again is pointless.
 const NOT_ALLOWED: u16 = 4403;
 
@@ -85,6 +90,9 @@ pub struct Session {
     pub work_progress: RwSignal<Option<u32>>,
     pub installed: RwSignal<Installed>,
     sender: StoredValue<Option<UnboundedSender<Send>>>,
+    undo_key: StoredValue<String>,
+    /// Whether there are steps for undo that are not stored yet.
+    undo_changed: StoredValue<bool>,
     pub toasts: Toasts,
 }
 
@@ -131,6 +139,10 @@ impl Session {
             ids
         });
         let (sender, receiver) = unbounded();
+        let undo_key = match &source {
+            Source::Local(path) => format!("{UNDO_KEY}{path}"),
+            Source::Cloud { id, account } => format!("{UNDO_KEY}{}.{id}", account.user.id),
+        };
         let session = Session {
             source: StoredValue::new(source.clone()),
             replica,
@@ -155,10 +167,16 @@ impl Session {
             work_progress: RwSignal::new(None),
             installed: RwSignal::new(Installed::default()),
             sender: StoredValue::new(Some(sender)),
+            undo_key: StoredValue::new(undo_key),
+            undo_changed: StoredValue::new(false),
             toasts: expect_context(),
         };
-        // Without a sender the loops below end.
-        on_cleanup(move || session.sender.set_value(None));
+        on_cleanup(move || {
+            session.store_undo();
+            // Without a sender the loops below end.
+            session.sender.set_value(None);
+        });
+        session.keep_undo();
         match source {
             Source::Local(path) => spawn_local(session.run_local(path, receiver)),
             Source::Cloud { id, account } => {
@@ -256,7 +274,13 @@ impl Session {
     fn load(self, project: Project, revision: u64) {
         self.replica.update(|r| match r {
             Some(replica) => replica.reset(project, revision),
-            None => *r = Some(Replica::new(project, revision)),
+            None => {
+                let mut replica = Replica::new(project, revision);
+                if let Some(steps) = self.stored_undo() {
+                    replica.adopt_steps(steps);
+                }
+                *r = Some(replica);
+            }
         });
         self.connection.set(Connection::Live);
     }
@@ -268,6 +292,79 @@ impl Session {
             }
         });
         self.toasts.error(error);
+    }
+
+    /// Undo also works after the project was closed and opened again.
+    fn keep_undo(self) {
+        let mut known = None;
+        Effect::new(move |_| {
+            let steps = self.replica.with(|r| {
+                r.as_ref().map(|r| {
+                    let ends = r.steps().map(|s| (s.len(), s.last().cloned()));
+                    ends.map(|(count, last)| (count, last.map(|s| s.request_id)))
+                })
+            });
+            if known.is_some() && known != steps {
+                self.undo_changed.set_value(true);
+            }
+            known = steps;
+        });
+        let leaving = window_event_listener(leptos::ev::pagehide, move |_| self.store_undo());
+        on_cleanup(move || leaving.remove());
+        spawn_local(async move {
+            loop {
+                TimeoutFuture::new(3000).await;
+                if !self.is_open() {
+                    return;
+                }
+                self.store_undo();
+            }
+        });
+    }
+
+    fn stored_undo(self) -> Option<[Vec<Outgoing>; 2]> {
+        let text = local_storage()?
+            .get_item(&self.undo_key.get_value())
+            .ok()??;
+        serde_json::from_str(&text).ok()
+    }
+
+    fn store_undo(self) {
+        if self.undo_changed.try_get_value() != Some(true) {
+            return;
+        }
+        self.undo_changed.set_value(false);
+        let mut room = MOST_UNDO;
+        let steps = self.replica.with_untracked(|r| {
+            let steps = r.as_ref().map(Replica::steps).unwrap_or_default();
+            steps.map(|steps| {
+                // The latest are the most useful ones.
+                let mut kept: Vec<String> = Vec::new();
+                for text in steps.iter().rev().map(|s| json!(s).to_string()) {
+                    let Some(left) = room.checked_sub(text.len()) else {
+                        break;
+                    };
+                    room = left;
+                    kept.push(text);
+                }
+                kept.reverse();
+                format!("[{}]", kept.join(","))
+            })
+        });
+        let text = format!("[{}]", steps.join(","));
+        let key = self.undo_key.get_value();
+        let Some(storage) = local_storage() else {
+            return;
+        };
+        if storage.set_item(&key, &text).is_err() {
+            // It is full. The steps of other projects matter less.
+            let count = storage.length().unwrap_or(0);
+            let keys = (0..count).filter_map(|i| storage.key(i).ok().flatten());
+            for other in keys.filter(|k| k.starts_with(UNDO_KEY)).collect::<Vec<_>>() {
+                let _ = storage.remove_item(&other);
+            }
+            let _ = storage.set_item(&key, &text);
+        }
     }
 
     async fn run_local(self, path: String, mut edits: UnboundedReceiver<Send>) {

@@ -54,6 +54,15 @@ pub struct ProjectSummary {
     pub updated_at: String,
 }
 
+/// A project in the trash.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct DeletedProject {
+    pub id: String,
+    pub name: String,
+    /// Until then it can be restored.
+    pub gone_at: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct MediaStatus {
     pub asset_id: String,

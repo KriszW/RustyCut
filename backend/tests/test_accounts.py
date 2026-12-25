@@ -2,6 +2,7 @@ import asyncio
 import base64
 import gzip
 import hashlib
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,8 @@ from starlette.websockets import WebSocketDisconnect
 
 from rustycut_server.config import Settings
 from rustycut_server.main import create_app
+from rustycut_server.models import Project
+from rustycut_server.projects import empty_trash
 from rustycut_server.reset import create_link
 
 from .conftest import PASSWORD, Person
@@ -120,6 +123,53 @@ def test_projects_are_private_and_roles_are_enforced(anna: Person):
 
     anna.request("DELETE", f"/projects/{project}/members/{ben.id}", 204)
     ben.request("GET", f"/projects/{project}", 404)
+
+
+def test_deleted_projects_go_to_the_trash(anna: Person, settings: Settings):
+    project = anna.create_project()
+    ben = anna.invite("Ben", project_id=project)
+    folder = settings.projects_dir / project
+    with ben.live(project) as live:
+        anna.request("DELETE", f"/projects/{project}", 204)
+        with pytest.raises(WebSocketDisconnect):
+            live.receive("never")
+    for person in (anna, ben):
+        assert person.request("GET", "/projects") == []
+        person.request("GET", f"/projects/{project}", 404)
+    assert ben.request("GET", "/trash") == []
+    ben.request("POST", f"/trash/{project}/restore", 404)
+    ben.request("DELETE", f"/trash/{project}", 404)
+    assert anna.request("GET", "/trash")[0]["name"] == "Holiday"
+
+    anna.request("POST", f"/trash/{project}/restore", 204)
+    anna.request("DELETE", f"/trash/{project}", 404)
+    assert [p["id"] for p in ben.request("GET", "/projects")] == [project]
+    with ben.live(project) as live:
+        assert live.project["name"] == "Holiday"
+
+    anna.request("DELETE", f"/projects/{project}", 204)
+    assert folder.is_dir()
+    anna.request("DELETE", f"/trash/{project}", 204)
+    assert not folder.exists()
+    assert anna.request("GET", "/trash") == []
+
+
+def test_the_trash_is_emptied_after_a_while(anna: Person, settings: Settings):
+    old, recent, kept = (anna.create_project() for _ in range(3))
+    app = anna.client.app.state.rustycut
+    for project, days in ((old, 31), (recent, 29)):
+        anna.request("DELETE", f"/projects/{project}", 204)
+
+        async def age(project: str = project, days: int = days) -> None:
+            async with app.sessions.begin() as db:
+                row = await db.get(Project, project)
+                row.deleted_at -= timedelta(days=days)
+
+        anna.client.portal.call(age)
+    anna.client.portal.call(empty_trash, app)
+    assert [p["id"] for p in anna.request("GET", "/trash")] == [recent]
+    assert [p["id"] for p in anna.request("GET", "/projects")] == [kept]
+    assert not (settings.projects_dir / old).exists()
 
 
 def test_an_invitation_can_include_a_project(anna: Person):

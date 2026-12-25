@@ -281,6 +281,88 @@ def test_editing_tools(browser: Browser, speech: Path):
     assert errors == []
 
 
+def sign_in(page: Page, password: str = PASSWORD) -> None:
+    page.goto(URL)
+    page.get_by_label("Email").fill("anna@example.com")
+    page.get_by_label("Password").fill(password)
+    page.locator("form button[type=submit]").click()
+    page.get_by_role("button", name="New project").wait_for()
+
+
+def test_mistakes_can_be_taken_back(browser: Browser):
+    page, errors = open_page(browser)
+    sign_in(page)
+    page.get_by_role("button", name="New project").click()
+    page.get_by_label("Name").fill("Careful")
+    page.get_by_role("button", name="Create").click()
+    page.get_by_role("button", name="Text", exact=True).click()
+    page.get_by_role("button", name="Title", exact=True).click()
+    page.get_by_role("button", name="Rectangle").click()
+    expect(page.locator(".clip")).to_have_count(2)
+
+    # Undo still works after the project was closed.
+    page.get_by_role("link", name="Back to projects").click()
+    page.get_by_text("Careful").click()
+    expect(page.locator(".clip")).to_have_count(2)
+    page.get_by_role("button", name="Undo").click()
+    expect(page.locator(".clip")).to_have_count(1)
+    page.reload()
+    page.get_by_role("button", name="Redo").click()
+    expect(page.locator(".clip")).to_have_count(2)
+
+    # Going back to a version is one step that can be undone.
+    page.get_by_role("button", name="Earlier versions").click()
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_label("Name the current version").fill("With both")
+    dialog.get_by_role("button", name="Save").click()
+    expect(dialog.get_by_text("With both")).to_be_visible()
+    page.keyboard.press("Escape")
+    page.keyboard.press("Control+a")
+    page.keyboard.press("Delete")
+    expect(page.locator(".clip")).to_have_count(0)
+    page.get_by_role("button", name="Earlier versions").click()
+    dialog.get_by_role("listitem").filter(has_text="With both").get_by_role("button").click()
+    expect(page.locator(".clip")).to_have_count(2)
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    page.keyboard.press("Control+z")
+    expect(page.locator(".clip")).to_have_count(0)
+
+    # A deleted project comes back from the trash.
+    page.get_by_role("link", name="Back to projects").click()
+    page.get_by_role("button", name="Delete Careful").click()
+    page.locator("dialog[open]").get_by_role("button", name="Delete").click()
+    page.get_by_text("Trash (1)").click()
+    page.get_by_role("button", name="Restore Careful").click()
+    expect(page.get_by_role("link", name="Careful")).to_be_visible()
+    expect(page.get_by_text("Trash (1)")).to_have_count(0)
+    assert errors == []
+
+
+def test_passwords_can_be_changed_and_reset(browser: Browser):
+    page, errors = open_page(browser)
+    sign_in(page)
+    page.get_by_role("button", name="Your account").click()
+    page.get_by_label("Current password").fill(PASSWORD)
+    page.get_by_label("New password").fill("a completely new one")
+    page.get_by_role("button", name="Change password").click()
+    expect(page.get_by_text("Your password was changed")).to_be_visible()
+
+    page.get_by_role("button", name="People").click()
+    page.get_by_role("button", name="New password for Anna").click()
+    link = page.get_by_label("Link").input_value()
+    other, other_errors = open_page(browser, phone=True)
+    other.goto(link)
+    other.get_by_label("New password").fill(PASSWORD)
+    other.get_by_role("button", name="Save and sign in").click()
+    expect(other.get_by_role("button", name="New project")).to_be_visible()
+    # The first window is signed out by that.
+    page.reload()
+    expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+    sign_in(page)
+    assert other_errors == []
+    assert [e for e in errors if "401" not in e] == []
+
+
 def test_a_long_timeline_only_draws_what_is_near(browser: Browser):
     page, errors = open_page(browser)
     page.goto(URL)

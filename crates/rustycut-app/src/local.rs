@@ -4,6 +4,7 @@ use rustycut::assistant::{self, LlmConfig};
 use rustycut::folder::Folder;
 use rustycut::media::{Cancel, Error};
 use rustycut::render::{self, ExportOptions, Rendered};
+use rustycut::versions::Version;
 use rustycut::workspace::Workspace;
 use rustycut::{
     Asset, AssetKind, Command, Project, ProjectKind, publish as server, skills, transcribe,
@@ -237,6 +238,25 @@ pub async fn apply(app: AppHandle, path: String, command: Command) -> Reply<()> 
         // The user already went on to another project.
         let mut ws = Workspace::open(Path::new(&path)).map_err(text)?;
         ws.apply(command).map(|_| ()).map_err(text)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn versions(app: AppHandle) -> Reply<Vec<Version>> {
+    in_background(app, |_, state| state.with(|ws| ws.folder.versions())).await
+}
+
+#[tauri::command]
+pub async fn version(app: AppHandle, id: String) -> Reply<Project> {
+    in_background(app, move |_, state| state.with(|ws| ws.folder.version(&id))).await
+}
+
+/// Keeps the open project as it is now as a version.
+#[tauri::command]
+pub async fn keep_version(app: AppHandle, name: Option<String>) -> Reply<()> {
+    in_background(app, move |_, state| {
+        state.with(|ws| ws.keep_version(name.as_deref()))
     })
     .await
 }

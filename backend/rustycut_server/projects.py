@@ -2,17 +2,20 @@
 
 import asyncio
 import shutil
+from datetime import timedelta
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from .actors import Disconnect
-from .deps import AppState, CurrentUser, Db, Editor, Owner, Viewer
+from .deps import App, AppState, CurrentUser, Db, Editor, Owner, Viewer
 from .engine import Engine, EngineError
 from .jobs import EXPORT_TYPES, export_file
-from .models import Job, MediaFile, Member, Project, User, now
+from .models import Job, MediaFile, Member, Project, User, Version, now
 from .schemas import (
+    DeletedProject,
     JobIn,
     JobOut,
     MediaStatus,
@@ -42,7 +45,7 @@ async def list_projects(db: Db, user: CurrentUser) -> list[ProjectOut]:
     rows = await db.execute(
         select(Project, Member.role)
         .join(Member, Member.project_id == Project.id)
-        .where(Member.user_id == user.id)
+        .where(Member.user_id == user.id, Project.deleted_at.is_(None))
         .order_by(Project.updated_at.desc())
     )
     return [_out(project, role) for project, role in rows]
@@ -70,6 +73,8 @@ async def create_project(body: ProjectIn, app: AppState, db: Db, user: CurrentUs
     db.add(project)
     await db.flush()
     db.add(Member(project_id=project.id, user_id=user.id, role="owner"))
+    if body.document is not None:
+        db.add(Version(project_id=project.id, revision=0, document=document))
     (app.settings.projects_dir / project.id).mkdir()
     await db.commit()
     return _out(project, "owner")
@@ -87,17 +92,70 @@ async def get_project(app: AppState, db: Db, access: Viewer) -> ProjectAccess:
 
 @router.delete("/projects/{project_id}", status_code=204)
 async def delete_project(app: AppState, db: Db, access: Owner) -> None:
-    project_id = access.project.id
-    await app.jobs.cancel_project(project_id)
-    await app.actors.stop(project_id)
-    exports = (await db.scalars(select(Job.id).where(Job.project_id == project_id))).all()
-    await db.delete(access.project)
+    """Moves the project to the trash."""
+    access.project.deleted_at = now()
+    # First, so that nobody can open it again.
     await db.commit()
+    await app.jobs.cancel_project(access.project.id)
+    await app.actors.stop(access.project.id)
+
+
+async def deleted_project(project_id: str, db: Db, user: CurrentUser) -> Project:
+    member = await db.get(Member, (project_id, user.id))
+    project = await db.get(Project, project_id) if member and member.role == "owner" else None
+    if project is None or project.deleted_at is None:
+        raise HTTPException(404, "This project is not in the trash.")
+    return project
+
+
+Deleted = Annotated[Project, Depends(deleted_project)]
+
+
+@router.get("/trash")
+async def list_trash(app: AppState, db: Db, user: CurrentUser) -> list[DeletedProject]:
+    projects = await db.scalars(
+        select(Project)
+        .join(Member, Member.project_id == Project.id)
+        .where(Member.user_id == user.id, Member.role == "owner", Project.deleted_at.is_not(None))
+        .order_by(Project.deleted_at.desc())
+    )
+    kept = timedelta(days=app.settings.trash_days)
+    return [
+        DeletedProject(**_out(p, "owner").model_dump(), gone_at=p.deleted_at + kept)
+        for p in projects
+        if p.deleted_at
+    ]
+
+
+@router.post("/trash/{project_id}/restore", status_code=204)
+async def restore_project(db: Db, project: Deleted) -> None:
+    project.deleted_at = None
+    await db.commit()
+
+
+@router.delete("/trash/{project_id}", status_code=204)
+async def delete_for_good(app: AppState, project: Deleted) -> None:
+    await _erase(app, project.id)
+
+
+async def _erase(app: App, project_id: str) -> None:
+    async with app.sessions.begin() as db:
+        exports = (await db.scalars(select(Job.id).where(Job.project_id == project_id))).all()
+        await db.execute(delete(Project).where(Project.id == project_id))
     for job_id in exports:
         if file := export_file(app.settings, job_id):
             file.unlink(missing_ok=True)
     folder = app.settings.projects_dir / project_id
     await asyncio.to_thread(shutil.rmtree, folder, ignore_errors=True)
+
+
+async def empty_trash(app: App) -> None:
+    """Deletes what has been in the trash for too long."""
+    oldest = now() - timedelta(days=app.settings.trash_days)
+    async with app.sessions() as db:
+        old = (await db.scalars(select(Project.id).where(Project.deleted_at < oldest))).all()
+    for project_id in old:
+        await _erase(app, project_id)
 
 
 @router.get("/projects/{project_id}/members")

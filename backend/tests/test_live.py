@@ -1,9 +1,10 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from rustycut_server import actors
+from rustycut_server import actors, versions
 
 from .conftest import Person, wait_for
 
@@ -190,6 +191,49 @@ def test_the_project_is_saved_while_people_keep_moving(
             return anna.request("GET", "/projects")[0]["name"]
 
         wait_for(move_and_look, lambda name: name == "Renamed", 10)
+
+
+def test_earlier_versions_can_be_restored(anna: Person, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(actors, "SAVE_AFTER_SECONDS", 0.05)
+    monkeypatch.setattr(versions, "KEEP_EVERY", timedelta(0))
+    project = anna.create_project()
+    path = f"/projects/{project}/versions"
+
+    def name_of(version: dict) -> str:
+        return anna.request("GET", f"{path}/{version['id']}")["name"]
+
+    with anna.live(project) as a:
+        for i, name in enumerate(["One", "Two", "Three"]):
+            a.apply({"op": "rename_project", "name": name})
+            a.receive("applied")
+            wait_for(
+                lambda: anna.request("GET", "/projects")[0]["name"], lambda n, w=name: n == w, 10
+            )
+            # What was there before is kept, but not the empty project at the start.
+            assert len(anna.request("GET", path)) == i
+        assert [name_of(v) for v in anna.request("GET", path)] == ["Two", "One"]
+
+        # Saving the same state twice only gives it a name.
+        a.apply({"op": "rename_project", "name": "Four"})
+        anna.request("POST", path, 204, json={})
+        anna.request("POST", path, 204, json={"name": "Good"})
+        listed = anna.request("GET", path)
+        assert [(v["name"], name_of(v)) for v in listed[:2]] == [("Good", "Four"), (None, "Three")]
+
+    anna.request("GET", f"{path}/999", 404)
+    ben = anna.invite("Ben", project_id=project, role="viewer")
+    ben.request("GET", path)
+    ben.request("POST", path, 403, json={})
+
+
+def test_old_versions_become_fewer():
+    now = datetime(2026, 5, 20, 12, tzinfo=UTC)
+    ages = [timedelta(hours=1), timedelta(hours=2), timedelta(days=2), timedelta(days=2, hours=1)]
+    ages += [timedelta(days=101)]
+    rows = [("p", 10 - i, now - age) for i, age in enumerate(ages)]
+    # Another project on the same day has its own.
+    rows.insert(3, ("q", 1, now - timedelta(days=2, minutes=5)))
+    assert versions.outdated(rows, now) == [("p", 7), ("p", 6)]
 
 
 def test_idle_actors_save_and_stop(anna: Person, monkeypatch: pytest.MonkeyPatch):

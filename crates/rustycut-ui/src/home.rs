@@ -1,8 +1,9 @@
 //! The list of projects.
 
 use crate::account::{AccountSettings, AssistantSettings, People, SignIn};
-use crate::api::{self, ProjectSummary};
+use crate::api::{self, DeletedProject, ProjectSummary};
 use crate::desktop::{self, RecentProject};
+use crate::editor::history::date_text;
 use crate::ui::*;
 use crate::{App, Route};
 use leptos::prelude::*;
@@ -221,6 +222,7 @@ fn CloudProjects(account: api::Account) -> impl IntoView {
     let app = expect_context::<App>();
     let account = StoredValue::new(account);
     let projects = RwSignal::new(None::<Vec<ProjectSummary>>);
+    let trash = RwSignal::new(Vec::<DeletedProject>::new());
     let doomed = RwSignal::new(None::<ProjectSummary>);
     let confirming = RwSignal::new(false);
     let load = move || {
@@ -235,6 +237,9 @@ fn CloudProjects(account: api::Account) -> impl IntoView {
                     projects.try_set(Some(Vec::new()));
                     toasts.error(e);
                 }
+            }
+            if let Ok(list) = account.get("/trash").await {
+                trash.try_set(list);
             }
         });
     };
@@ -296,11 +301,14 @@ fn CloudProjects(account: api::Account) -> impl IntoView {
                     <p class="muted">"No projects yet."</p>
                 </Show>
             </Show>
+            <Show when=move || !trash.with(Vec::is_empty)>
+                <Trash account=account.get_value() trash on_change=load />
+            </Show>
         </section>
         <Dialog open=confirming title="Delete project?">
             <p>
                 "“"{move || doomed.get().map(|p| p.name)}
-                "” and all its media will be deleted for everybody. This cannot be undone."
+                "” disappears for everybody and moves to your trash. You can restore it from there for some time."
             </p>
             <div class="actions">
                 <button class="button" on:click=move |_| confirming.set(false)>
@@ -308,6 +316,93 @@ fn CloudProjects(account: api::Account) -> impl IntoView {
                 </button>
                 <button class="button danger" on:click=delete>
                     "Delete"
+                </button>
+            </div>
+        </Dialog>
+    }
+}
+
+/// Deleted projects of this person, which are kept for a while.
+#[component]
+fn Trash(
+    account: api::Account,
+    trash: RwSignal<Vec<DeletedProject>>,
+    #[prop(into)] on_change: Callback<()>,
+) -> impl IntoView {
+    let toasts = expect_context::<Toasts>();
+    let account = StoredValue::new(account);
+    let doomed = RwSignal::new(None::<DeletedProject>);
+    let confirming = RwSignal::new(false);
+    let restore = move |id: String| {
+        spawn_local(async move {
+            let path = format!("/trash/{id}/restore");
+            if let Err(e) = account.get_value().post::<()>(&path, json!({})).await {
+                toasts.error(e);
+            }
+            on_change.run(());
+        });
+    };
+    let delete = move |_| {
+        confirming.set(false);
+        let Some(project) = doomed.get_untracked() else {
+            return;
+        };
+        spawn_local(async move {
+            let path = format!("/trash/{}", project.id);
+            if let Err(e) = account.get_value().delete(&path).await {
+                toasts.error(e);
+            }
+            on_change.run(());
+        });
+    };
+    view! {
+        <details class="trash">
+            <summary>{move || format!("Trash ({})", trash.with(Vec::len))}</summary>
+            <ul class="people">
+                <For each=move || trash.get() key=|p| p.id.clone() let:project>
+                    {
+                        let until = js_sys::Date::parse(&project.gone_at);
+                        let (id, forever) = (project.id.clone(), project.clone());
+                        let label = format!("Restore {}", project.name);
+                        view! {
+                            <li>
+                                <span>
+                                    <strong>{project.name.clone()}</strong>
+                                    <small>"Kept until " {date_text(until as i64)}</small>
+                                </span>
+                                <button
+                                    type="button"
+                                    class="button small"
+                                    aria-label=label
+                                    on:click=move |_| restore(id.clone())
+                                >
+                                    "Restore"
+                                </button>
+                                <IconButton
+                                    icon=Icon::Delete
+                                    label=format!("Delete {} for good", project.name)
+                                    on_press=move |()| {
+                                        doomed.set(Some(forever.clone()));
+                                        confirming.set(true);
+                                    }
+                                />
+                            </li>
+                        }
+                    }
+                </For>
+            </ul>
+        </details>
+        <Dialog open=confirming title="Delete for good?">
+            <p>
+                "“"{move || doomed.get().map(|p| p.name)}
+                "” and all its media will be deleted now. This cannot be undone."
+            </p>
+            <div class="actions">
+                <button class="button" on:click=move |_| confirming.set(false)>
+                    "Keep"
+                </button>
+                <button class="button danger" on:click=delete>
+                    "Delete for good"
                 </button>
             </div>
         </Dialog>

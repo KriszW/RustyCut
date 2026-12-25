@@ -68,6 +68,21 @@ impl Workspace {
         }
     }
 
+    /// Keeps what is about to be replaced as a version, unless there is a recent one.
+    fn keep_previous(&self) -> Result<()> {
+        let file = self.folder.root().join(PROJECT_FILE);
+        let saved = std::fs::metadata(&file).and_then(|m| m.modified());
+        let saved = saved.map_err(io_err(file.display()))?;
+        self.folder.keep_version_sometimes(&self.on_disk, saved)
+    }
+
+    /// Keeps the project as it is now as a version.
+    pub fn keep_version(&mut self, name: Option<&str>) -> Result<()> {
+        self.reload_if_changed()?;
+        self.folder
+            .keep_version(&self.on_disk, std::time::SystemTime::now(), name)
+    }
+
     /// A copy for trying out edits. Collect them with [`Workspace::take_log`].
     pub fn scratch(&self) -> Workspace {
         Workspace::detached(self.folder.clone(), self.project.clone())
@@ -118,7 +133,14 @@ impl Workspace {
         let _lock = self.persistent.then(|| self.folder.lock()).transpose()?;
         self.reload_if_changed()?;
         let (project, edits) = (self.project.clone(), self.log.len());
-        let result = change(self).and_then(|result| self.save().map(|()| result));
+        let was_empty = project.sequences.iter().all(|s| s.duration_ms() == 0);
+        let result = change(self).and_then(|result| {
+            if self.persistent && !was_empty {
+                // Without the history, editing still has to work.
+                let _ = self.keep_previous();
+            }
+            self.save().map(|()| result)
+        });
         if result.is_err() {
             // Otherwise an edit that was reported as failed would be saved with the next one.
             self.project = project;
@@ -669,6 +691,42 @@ mod tests {
         // The app met the edit of the agent while making its own, and still has to show it.
         assert!(app.take_changed_outside());
         assert!(!app.take_changed_outside());
+    }
+
+    #[test]
+    fn earlier_versions_are_kept_while_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "First", ProjectKind::Vertical).unwrap();
+        let track_id = ws.project().sequences[0].tracks[0].id.clone();
+        let rename = |name: &str| Command::RenameProject { name: name.into() };
+        let shape = ClipContent::Shape(ShapeProps::default());
+        let clip = Clip::new(0, 1000, shape);
+        ws.apply(Command::AddClip { track_id, clip }).unwrap();
+        assert_eq!(ws.folder.versions().unwrap(), [], "it was empty before");
+
+        // The project was left alone for an hour.
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(PROJECT_FILE));
+        file.unwrap().set_modified(hour_ago).unwrap();
+        ws.apply(rename("Second")).unwrap();
+        ws.apply(rename("Third")).unwrap();
+        ws.apply(rename("Fourth")).unwrap();
+        ws.keep_version(Some("Good")).unwrap();
+        let versions = ws.folder.versions().unwrap();
+        let names: Vec<_> = versions
+            .iter()
+            .map(|v| (v.name.as_deref(), ws.folder.version(&v.id).unwrap().name))
+            .collect();
+        // Nothing was kept between "Second" and "Fourth", which took no time.
+        let expected = [(Some("Good"), "Fourth"), (None, "Second"), (None, "First")];
+        assert_eq!(names, expected.map(|(n, p)| (n, p.to_string())));
+
+        let old = ws.folder.version(&versions[2].id).unwrap();
+        ws.apply(ws.project().change_into(&old)).unwrap();
+        assert_eq!(ws.project(), &old);
+        assert!(ws.folder.version("../../project").is_err());
     }
 
     /// The app looks for new files while an agent edits, so nothing may be lost in between.

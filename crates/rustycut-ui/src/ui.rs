@@ -46,6 +46,7 @@ icons! {
     FullScreen = "corners-out",
     Grid = "grid-four",
     Hidden = "eye-slash",
+    History = "clock-counter-clockwise",
     Horizontal = "monitor",
     Image = "image",
     Link = "link",

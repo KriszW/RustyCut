@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     parallel_jobs: int = 1
     export_days: int = 7
     session_days: int = 30
+    trash_days: int = 30
+    """Deleted projects can be restored for this long."""
     llm_base_url: str = ""
     llm_model: str = ""
 
