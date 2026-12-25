@@ -2,6 +2,7 @@
 name = "rustycut-server"
 version = "0.2.0"
 description = "Self-hosted accounts, storage, rendering and live collaboration for RustyCut"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.16",

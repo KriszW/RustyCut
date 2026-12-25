@@ -1,6 +1,7 @@
 {
   "name": "rustycut-app",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "tauri": "tauri"
   },

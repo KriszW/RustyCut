@@ -3,6 +3,7 @@ name = "rustycut-app"
 description = "RustyCut for desktop and mobile"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [lib]

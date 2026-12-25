@@ -8,6 +8,7 @@ exclude = ["third_party"]
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
+license = "MIT"
 
 [workspace.dependencies]
 rustycut = { path = "crates/rustycut", default-features = false }

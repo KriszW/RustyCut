@@ -303,3 +303,9 @@ even with 10,000 clips.
 - Sharpness looks a little stronger in the preview than in the export, because the preview is smaller.
 - Recording a voice needs HTTPS or `localhost`, because browsers block the microphone elsewhere.
 - In the preview, sound is not louder than 100 %. The export applies volumes up to 200 %.
+
+## Licence
+
+RustyCut is available under the [MIT licence](LICENSE). Parts from others keep their own: the fonts
+(SIL Open Font License), the icons (Phosphor, MIT) and the face detection (BSD-3-Clause). Their
+licences are next to them.

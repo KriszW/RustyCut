@@ -3,6 +3,7 @@ name = "rustycut-ui"
 description = "Interface of RustyCut for the web, desktop and mobile apps"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]
