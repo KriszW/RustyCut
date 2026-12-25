@@ -31,6 +31,11 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked -p rustycut-ui --target wasm32-unknown-unknown -- -D warnings
       - run: cargo test --locked
+      # Once more with a driver that imitates a graphics card.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - run: cargo test --locked -p rustycut --test media
+        env:
+          RUSTYCUT_RENDERER: gpu
 
   server:
     runs-on: ubuntu-24.04
