@@ -8,6 +8,7 @@ use crate::evaluate::{
 };
 use crate::folder::Folder;
 use crate::gpu::{self, Gpu};
+use crate::hdr::Hdr;
 use crate::look::{self, KeyPlan};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
@@ -424,6 +425,7 @@ impl Builder<'_> {
             labels: 0,
         };
         let mut untagged_hd = false;
+        let mut hdr = None;
         // Videos are always solid.
         let mut can_be_transparent = true;
         match &clip.content {
@@ -468,6 +470,7 @@ impl Builder<'_> {
                         num(m.speed)
                     ));
                     untagged_hd = media::is_untagged_hd(asset);
+                    hdr = Hdr::of(asset);
                     can_be_transparent = false;
                 }
             }
@@ -521,7 +524,9 @@ impl Builder<'_> {
         let colors_first = cropped || clip.key.is_some();
         let mut scale = format!("scale={width}:{height}:flags=bicubic");
         if colors_first {
-            if untagged_hd {
+            if let Some(hdr) = hdr {
+                l.push(hdr.filters("")?);
+            } else if untagged_hd {
                 l.push(format!("scale={}", &matrix[1..]));
             }
             l.push("format=rgba");
@@ -559,8 +564,10 @@ impl Builder<'_> {
                 visible = (column.map_or(width, |c| c.1), row.map_or(height, |r| r.1));
             }
         }
-        if !colors_first {
-            scale += matrix;
+        match hdr.filter(|_| !colors_first) {
+            Some(hdr) => scale = hdr.filters(&scale["scale=".len()..])?,
+            None if !colors_first => scale += matrix,
+            None => {}
         }
         l.push(scale);
         // Keying is more exact in whatever format the scaled picture has.

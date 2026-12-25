@@ -68,6 +68,7 @@ transcript.",
         longest / 1000,
     );
     let mut found = Vec::new();
+    let mut problem = None;
     for (i, part) in parts.iter().enumerate() {
         let lines: String = part
             .clone()
@@ -80,8 +81,20 @@ transcript.",
             json!({"role": "system", "content": system}),
             json!({"role": "user", "content": lines}),
         ];
-        let answer = config.chat(&messages, &[])?;
-        for p in parse(&answer)?.passages {
+        let ask = || parse(&config.chat(&messages, &[])?);
+        // Small models sometimes get lost, and mostly do better the second time.
+        let answer = match ask() {
+            Err(Error::Form) => ask(),
+            answer => answer,
+        };
+        let passages = match answer {
+            Ok(answer) => answer.passages,
+            Err(e) => {
+                problem = Some(e);
+                Vec::new()
+            }
+        };
+        for p in passages {
             let known = part.contains(&p.from) && part.contains(&p.to) && p.from <= p.to;
             let span = known.then(|| fit(transcript, p.from, p.to, shortest, longest));
             if let Some(span) = span.flatten() {
@@ -95,7 +108,11 @@ transcript.",
         }
         progress((i + 1) as f64 / parts.len() as f64);
     }
-    Ok(found)
+    // What was found in the other parts is still good.
+    match problem {
+        Some(e) if found.is_empty() => Err(e),
+        _ => Ok(found),
+    }
 }
 
 /// Ranges of lines that are short enough for one question.
@@ -128,8 +145,7 @@ fn parse(answer: &Value) -> Result<Answer> {
         .zip(text.rfind('}'))
         .and_then(|(from, to)| text.get(from..=to))
         .unwrap_or_default();
-    serde_json::from_str(json)
-        .map_err(|_| Error::Other("the language model did not answer in the expected form".into()))
+    serde_json::from_str(json).map_err(|_| Error::Form)
 }
 
 /// Models are bad at adding up times, so whole lines are added or removed until the length is

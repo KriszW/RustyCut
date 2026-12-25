@@ -39,6 +39,7 @@ fn project(clips: usize) -> Project {
         has_audio: true,
         size_bytes: 1_000_000_000,
         color_space: "bt709".into(),
+        transfer: "bt709".into(),
         missing: false,
     };
     p.assets.push(asset);

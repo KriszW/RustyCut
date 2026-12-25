@@ -106,6 +106,52 @@ fn export(folder: &Folder, p: &Project) -> std::path::PathBuf {
     out
 }
 
+/// Phones record in HDR. White paper has 75 % there and must not become grey.
+#[test]
+fn hdr_video_has_normal_colors_everywhere() {
+    let (_dir, folder, mut p) = project();
+    for (name, transfer, white) in [
+        ("hlg", "arib-std-b67", "0xbfbfbf"),
+        ("pq", "smpte2084", "0x949494"),
+    ] {
+        let source = format!(
+            "color={white}:s=320x180:r=30:d=0.5,scale=out_color_matrix=bt2020,format=yuv420p10le,\
+             setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc={transfer}"
+        );
+        let file = folder.root().join(format!("{name}.mkv"));
+        ffmpeg(&["-f", "lavfi", "-i", &source, "-c:v", "ffv1"], &file);
+    }
+    folder.rescan(&mut p).unwrap();
+    let assets = p.assets.clone();
+    for (i, asset) in assets.iter().enumerate() {
+        add(&mut p, 0, media_clip(&asset.id, i as Ms * 500, 500, 0, 1.0));
+    }
+    let bright = |color: [i32; 3], what: &str| {
+        assert!(close(color, [241, 241, 241], 7), "{what}: {color:?}");
+    };
+    // A crop converts the colours at another place.
+    let mut cropped = p.clone();
+    for clip in &mut cropped.sequences[0].tracks[0].clips {
+        clip.transform.crop_top = 0.2;
+    }
+    for (project, name) in [(&p, "whole"), (&cropped, "cropped")] {
+        let color = |at| rgb(&frame(&folder, project, at), 160, 100);
+        bright(color(200), &format!("HLG {name}"));
+        bright(color(700), &format!("PQ {name}"));
+    }
+    for color in frame_colors(&export(&folder, &p)) {
+        bright(color, "export");
+    }
+    for asset in &assets {
+        let proxy = folder.proxy(asset, &Cancel::default()).unwrap();
+        bright(frame_colors(&proxy)[3], "preview");
+        bright(
+            frame_colors(&folder.thumbnail(asset, 100).unwrap())[0],
+            "thumbnail",
+        );
+    }
+}
+
 /// Two copies of a portrait. The left one moves its lips in the first half and the right one in the
 /// second. The portrait of the astronaut Eileen Collins was made by NASA and is in the public domain.
 #[test]

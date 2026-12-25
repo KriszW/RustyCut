@@ -7,6 +7,7 @@ use crate::arrange;
 use crate::command::Command;
 use crate::evaluate::{animated, natural_size};
 use crate::folder::Folder;
+use crate::hdr::Hdr;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::smart::{self, CaptionOptions};
@@ -474,17 +475,17 @@ impl Subject<'_> {
         let until = source as f64 / 1000.0 + 0.4 / self.seq.fps as f64;
         for before in [0.3, 3.0, 60.0] {
             let from = (until - before).max(0.0);
-            let matrix = if media::is_untagged_hd(self.asset) {
-                "bt709"
-            } else {
-                "auto"
+            let colors = match Hdr::of(self.asset) {
+                Some(hdr) => hdr.filters("")?,
+                None if media::is_untagged_hd(self.asset) => "scale=in_color_matrix=bt709".into(),
+                None => "scale=in_color_matrix=auto".into(),
             };
             let mut c = media::ffmpeg();
             c.args(["-ss", &format!("{from:.4}")])
                 .args(["-t", &format!("{:.4}", until - from)])
                 .args(media::input(&self.source))
                 .arg("-vf")
-                .arg(format!("reverse,scale=in_color_matrix={matrix}"))
+                .arg(format!("reverse,{colors}"))
                 .args(["-frames:v", "1"])
                 .arg(&file);
             media::run(&mut c, self.cancel)?;

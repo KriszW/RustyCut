@@ -249,6 +249,17 @@ fn reels_are_chosen_by_what_is_said() {
 }
 
 #[test]
+fn an_answer_that_makes_no_sense_is_asked_for_again() {
+    let (_dir, mut ws) = talk();
+    let good = json!({"passages": [{"from": 2, "to": 5, "score": 60}]});
+    let (config, _requests) = fake_llm(vec![say(""), say(&good.to_string())]);
+    ws.llm = config;
+    ws.reels(&Default::default(), |_| {}).unwrap();
+    let reel = ws.project().sequences[1].reel.as_ref().unwrap();
+    assert_eq!(reel.score.content, Some(60));
+}
+
+#[test]
 fn reels_are_made_even_if_the_model_fails() {
     let (_dir, mut ws) = talk();
     let (config, _requests) = fake_llm(vec![json!({"error": "out of memory"})]);

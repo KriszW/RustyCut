@@ -109,6 +109,9 @@ pub struct Asset {
     pub size_bytes: u64,
     #[serde(default)]
     pub color_space: String,
+    /// How brightness is stored. Tells HDR video from normal video.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transfer: String,
     #[serde(default)]
     pub missing: bool,
 }

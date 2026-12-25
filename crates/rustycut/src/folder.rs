@@ -3,6 +3,7 @@
 
 use crate::analysis::Analysis;
 use crate::command::{Command, is_safe_relative_path};
+use crate::hdr::Hdr;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::versions::{self, Version};
@@ -157,7 +158,9 @@ impl Folder {
         let mut commands = Vec::new();
         for (path, size) in &files {
             let known = project.assets.iter().find(|a| a.path == *path);
-            if known.is_some_and(|a| a.size_bytes == *size && !a.missing) {
+            // Earlier versions did not store how the brightness of a video is stored.
+            let old = |a: &Asset| a.color_space.starts_with("bt2020") && a.transfer.is_empty();
+            if known.is_some_and(|a| a.size_bytes == *size && !a.missing && !old(a)) {
                 continue;
             }
             let Some(mut asset) = probe_once(&self.root.join(path), path) else {
@@ -253,12 +256,18 @@ impl Folder {
         format!("{}-{}", asset.id, asset.size_bytes)
     }
 
+    /// For copies of the picture. Those of HDR video used to have the wrong colours.
+    fn picture_key(asset: &Asset) -> String {
+        let kind = Hdr::of(asset).map_or("", |_| "-sdr");
+        format!("{}{kind}", Self::cache_key(asset))
+    }
+
     /// Path of a picture from the asset, created on first use.
     pub fn thumbnail(&self, asset: &Asset, at_ms: Ms) -> Result<PathBuf> {
         let at_ms = at_ms.clamp(0, (asset.duration_ms - 100).max(0));
-        let path = self.cache_path(&format!("{}-{at_ms}.jpg", Self::cache_key(asset)))?;
+        let path = self.cache_path(&format!("{}-{at_ms}.jpg", Self::picture_key(asset)))?;
         if !path.exists() {
-            media::thumbnail(&self.asset_path(asset)?, at_ms, 180, &path)?;
+            media::thumbnail(&self.asset_path(asset)?, asset, at_ms, 180, &path)?;
         }
         Ok(path)
     }
@@ -273,7 +282,7 @@ impl Folder {
     }
 
     fn proxy_path(&self, asset: &Asset) -> Result<PathBuf> {
-        self.cache_path(&format!("{}-proxy.mp4", Self::cache_key(asset)))
+        self.cache_path(&format!("{}-proxy.mp4", Self::picture_key(asset)))
     }
 
     /// The preview copy, if it has been created already.

@@ -25,6 +25,8 @@ pub mod folder;
 #[cfg(feature = "native")]
 mod gpu;
 #[cfg(feature = "native")]
+mod hdr;
+#[cfg(feature = "native")]
 mod highlights;
 #[cfg(feature = "native")]
 pub mod llm;

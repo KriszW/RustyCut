@@ -334,6 +334,7 @@ mod tests {
             has_audio: true,
             size_bytes: 1,
             color_space: String::new(),
+            transfer: String::new(),
             missing: false,
         });
         for (track, id, start) in [(0, "a", 0), (0, "b", 1000), (0, "c", 2000), (1, "d", 1500)] {

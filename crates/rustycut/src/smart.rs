@@ -914,6 +914,7 @@ mod tests {
             has_audio: true,
             size_bytes: 1,
             color_space: String::new(),
+            transfer: String::new(),
             missing: false,
         }
     }

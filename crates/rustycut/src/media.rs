@@ -1,5 +1,6 @@
 //! Runs FFmpeg and FFprobe as separate programs.
 
+use crate::hdr::Hdr;
 use crate::model::*;
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -19,6 +20,8 @@ pub enum Error {
     Io(String, #[source] std::io::Error),
     #[error(transparent)]
     Edit(#[from] crate::command::EditError),
+    #[error("the language model did not answer in the expected form")]
+    Form,
     #[error("{0}")]
     Other(String),
     #[error("cancelled")]
@@ -351,6 +354,10 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
             .and_then(|v| v["color_space"].as_str())
             .unwrap_or_default()
             .to_string(),
+        transfer: video
+            .and_then(|v| v["color_transfer"].as_str())
+            .unwrap_or_default()
+            .to_string(),
         missing: false,
     })
 }
@@ -369,13 +376,24 @@ pub(crate) fn seconds(ms: Ms) -> String {
 }
 
 /// Writes one JPEG picture from a video or image.
-pub fn thumbnail(source: &Path, at_ms: Ms, height: u32, target: &Path) -> Result<()> {
+pub fn thumbnail(
+    source: &Path,
+    asset: &Asset,
+    at_ms: Ms,
+    height: u32,
+    target: &Path,
+) -> Result<()> {
+    let size = format!("-2:{height}");
+    let filter = match Hdr::of(asset) {
+        Some(hdr) => hdr.filters(&size)?,
+        None => format!("scale={size}"),
+    };
     let mut c = ffmpeg();
     if at_ms > 0 {
         c.args(["-ss", &seconds(at_ms)]);
     }
     c.args(input(source))
-        .args(["-frames:v", "1", "-vf", &format!("scale=-2:{height}")])
+        .args(["-frames:v", "1", "-vf", &filter])
         .args(["-q:v", "4", "-f", "mjpeg"])
         .arg(target);
     run(&mut c, &Cancel::default())
@@ -399,9 +417,12 @@ pub fn proxy(source: &Path, asset: &Asset, target: &Path, cancel: &Cancel) -> Re
         } else {
             "auto"
         };
-        c.arg("-vf").arg(format!(
-            "scale='if(gt(iw,ih),-2,min(iw,720))':'if(gt(iw,ih),min(ih,720),-2)':in_color_matrix={matrix}:out_color_matrix=bt709,format=yuv420p"
-        ));
+        let size = "'if(gt(iw,ih),-2,min(iw,720))':'if(gt(iw,ih),min(ih,720),-2)'";
+        let filter = match Hdr::of(asset) {
+            Some(hdr) => format!("{},scale=out_color_matrix=bt709", hdr.filters(size)?),
+            None => format!("scale={size}:in_color_matrix={matrix}:out_color_matrix=bt709"),
+        };
+        c.args(["-vf", &format!("{filter},format=yuv420p")]);
         c.args([
             "-c:v",
             "libx264",

@@ -8,6 +8,7 @@
 //! while the current ones are drawn, because starting FFmpeg takes longer than drawing.
 
 use crate::evaluate::{self, natural_size, tail_ms};
+use crate::hdr::Hdr;
 use crate::look::{self, KeyPlan};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
@@ -607,7 +608,10 @@ impl Preparation<'_> {
             "setpts=(PTS-{}/TB)/{},fps={}:start_time=0,trim=end_frame={count}",
             start.early, media.speed, self.fps
         );
-        if matches!(asset.color_space.as_str(), "" | "unknown" | "gbr") {
+        if let Some(hdr) = Hdr::of(asset) {
+            let colors = hdr.filters("")?;
+            filter += &format!(",{colors},scale=out_color_matrix=bt709:out_range=tv");
+        } else if matches!(asset.color_space.as_str(), "" | "unknown" | "gbr") {
             // Also says how to convert video that is stored as red, green and blue.
             let matrix = if media::is_untagged_hd(asset) {
                 "bt709"
@@ -1447,6 +1451,8 @@ const BT709: (f64, f64) = (0.2126, 0.0722);
 
 fn color_weights(asset: &Asset) -> (f64, f64) {
     match asset.color_space.as_str() {
+        // It is converted while it is read.
+        _ if Hdr::of(asset).is_some() => BT709,
         "bt709" => BT709,
         "bt2020nc" | "bt2020c" => (0.2627, 0.0593),
         "smpte240m" => (0.212, 0.087),

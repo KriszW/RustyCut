@@ -335,7 +335,7 @@ fn run(command: Cmd) -> Result<()> {
             let asset: Asset = media::probe(&file, "file")?;
             if asset.kind != rustycut::AssetKind::Audio {
                 let at = (asset.duration_ms / 10).min(1000);
-                media::thumbnail(&file, at, 180, &thumbnail)?;
+                media::thumbnail(&file, &asset, at, 180, &thumbnail)?;
             }
             if asset.kind != rustycut::AssetKind::Image {
                 media::proxy(&file, &asset, &proxy, &Cancel::default())?;
