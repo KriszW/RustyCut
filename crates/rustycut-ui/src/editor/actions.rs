@@ -45,7 +45,13 @@ const fn tool(
     }
 }
 
-pub const TOOLS: [ClipTool; 11] = [
+pub const TOOLS: [ClipTool; 12] = [
+    tool(
+        "follow_speaker",
+        "Follow the speaker",
+        "Keeps the person who speaks in the picture",
+        Needs::Picture,
+    ),
     tool(
         "remove_silences",
         "Remove silences",

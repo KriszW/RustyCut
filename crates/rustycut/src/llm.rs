@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// Models that think before they answer can take minutes, above all on a home computer.
+const PATIENCE: Duration = Duration::from_secs(600);
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
@@ -53,7 +56,7 @@ impl LlmConfig {
     /// Sends a conversation and returns the next message of the model.
     pub fn chat(&self, messages: &[Value], tools: &[Value]) -> Result<Value> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(180)))
+            .timeout_global(Some(PATIENCE))
             .http_status_as_error(false)
             .build()
             .into();

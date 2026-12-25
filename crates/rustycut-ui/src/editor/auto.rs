@@ -173,6 +173,7 @@ fn Reels() -> impl IntoView {
     let count = RwSignal::new("3".to_string());
     let captions = RwSignal::new(true);
     let judge = RwSignal::new(true);
+    let follow = RwSignal::new(true);
     let no_speech = Signal::derive(move || session.installed.with(|i| !i.speech_model));
     let no_judge =
         Signal::derive(move || session.installed.with(|i| !i.speech_model || !i.assistant));
@@ -196,6 +197,7 @@ fn Reels() -> impl IntoView {
             "count": count.get_untracked().parse::<usize>().unwrap_or(3),
             "captions": captions.get_untracked(),
             "judge_content": judge.get_untracked(),
+            "follow_speaker": follow.get_untracked(),
         });
         run(session, "reels", options, progress);
     };
@@ -239,6 +241,7 @@ fn Reels() -> impl IntoView {
                 </select>
             </label>
             {checkbox("Add captions", captions, no_speech)}
+            {checkbox("Keep the person who speaks in the picture", follow, Signal::derive(|| false))}
             {checkbox("Let the language model judge what is said", judge, no_judge)}
             <Show when=move || no_judge.get()>
                 <p class="muted">

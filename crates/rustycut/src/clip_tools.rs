@@ -5,11 +5,12 @@
 use crate::analysis::Span;
 use crate::arrange;
 use crate::command::Command;
-use crate::evaluate::animated;
+use crate::evaluate::{animated, natural_size};
 use crate::folder::Folder;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::smart::{self, CaptionOptions};
+use crate::speaker;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,9 @@ pub enum ClipTool {
         #[serde(default = "freeze_length")]
         duration_ms: Ms,
     },
+    /// Move a clip that is wider than the canvas so that the person who speaks stays in the
+    /// picture. Useful for horizontal footage in a vertical video. Replaces keyframes for x.
+    FollowSpeaker { clip_id: String },
     /// Calm down shaky footage. The edges are cropped a little.
     Stabilize { clip_id: String },
     /// Reduce constant background noise such as wind, hum or a fan.
@@ -91,6 +95,7 @@ impl ClipTool {
         match self {
             ClipTool::Reverse { clip_id }
             | ClipTool::FreezeFrame { clip_id, .. }
+            | ClipTool::FollowSpeaker { clip_id }
             | ClipTool::Stabilize { clip_id }
             | ClipTool::RemoveNoise { clip_id }
             | ClipTool::EnhanceVoice { clip_id }
@@ -190,6 +195,7 @@ pub fn run(
         ClipTool::FreezeFrame {
             at_ms, duration_ms, ..
         } => s.freeze(*at_ms, *duration_ms),
+        ClipTool::FollowSpeaker { .. } => s.follow_speaker(&mut progress),
         ClipTool::Stabilize { .. } => s.stabilize(&mut progress),
         ClipTool::RemoveNoise { .. } => s.sound(
             "without noise",
@@ -383,6 +389,42 @@ impl Subject<'_> {
             .arg(&file);
         media::run(&mut c, self.cancel)?;
         self.replace(&file, "reversed")
+    }
+
+    fn follow_speaker(&self, progress: &mut dyn FnMut(f64)) -> Result<Outcome> {
+        if !self.has_picture() {
+            return other("this only works with video");
+        }
+        let (canvas, shown) = (
+            self.seq.width as f64,
+            natural_size(self.project, self.seq, self.clip).0,
+        );
+        if shown * self.clip.transform.scale <= canvas * 1.02 {
+            return other(
+                "the whole width of this clip is visible; make it fill the picture first",
+            );
+        }
+        let analysis = self.folder.analysis(self.asset, None)?;
+        let found = speaker::follow(
+            &self.source,
+            self.asset,
+            &analysis,
+            self.clip,
+            (canvas, shown),
+            self.cancel,
+            progress,
+        )?;
+        let Some(path) = found else {
+            return other("no faces were found in this clip");
+        };
+        let mut keyframes = self.clip.keyframes.clone();
+        keyframes.retain(|k| k.property != KeyframeProperty::X);
+        keyframes.extend(path);
+        Ok(Command::SetKeyframes {
+            clip_id: self.clip.id.clone(),
+            keyframes,
+        }
+        .into())
     }
 
     fn stabilize(&self, progress: &mut dyn FnMut(f64)) -> Result<Outcome> {

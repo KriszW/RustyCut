@@ -3,6 +3,7 @@ resolver = "3"
 members = ["crates/rustycut", "crates/rustycut-app", "crates/rustycut-cli", "crates/rustycut-ui"]
 # The app and its interface need extra tools, so they are not part of a plain `cargo build`.
 default-members = ["crates/rustycut", "crates/rustycut-cli"]
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"

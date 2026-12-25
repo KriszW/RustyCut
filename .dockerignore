@@ -4,6 +4,7 @@
 !crates
 !design-system
 !backend
+!third_party
 **/dist
 **/target
 **/gen

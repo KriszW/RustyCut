@@ -39,6 +39,8 @@ pub mod render;
 #[cfg(feature = "native")]
 pub mod smart;
 #[cfg(feature = "native")]
+mod speaker;
+#[cfg(feature = "native")]
 pub mod transcribe;
 #[cfg(feature = "native")]
 pub mod workspace;

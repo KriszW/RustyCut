@@ -5,11 +5,13 @@
 
 use crate::analysis::{Analysis, Segment, Span, captions};
 use crate::command::Command;
+use crate::evaluate::natural_size;
 use crate::folder::Folder;
 use crate::highlights::{self, Highlight};
 use crate::llm::LlmConfig;
 use crate::media::{Cancel, Result, other};
 use crate::model::*;
+use crate::speaker;
 use crate::transcribe;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,9 @@ pub struct ReelOptions {
     /// Lets the language model choose by what is said, if there is one and the speech model is
     /// installed.
     pub judge_content: bool,
+    /// Moves the picture so that the person who speaks stays in it. Otherwise the middle of the
+    /// video is shown.
+    pub follow_speaker: bool,
 }
 
 impl Default for ReelOptions {
@@ -73,6 +78,7 @@ impl Default for ReelOptions {
             max_ms: 60_000,
             captions: true,
             judge_content: true,
+            follow_speaker: true,
         }
     }
 }
@@ -558,14 +564,14 @@ pub fn reels(
     let mut problem = None;
     if options.judge_content && llm.is_complete() && !said.is_empty() {
         let length = (options.min_ms, options.max_ms);
-        let report = |p| progress(0.6 + 0.35 * p);
+        let report = |p| progress(0.6 + 0.2 * p);
         match highlights::find(llm, said, length, options.count, report) {
             Ok(found) => picks = pick_highlights(asset, &analysis, found, options),
             // The measurements alone are still useful.
             Err(e) => problem = Some(format!("What is said was not judged: {e}")),
         }
     }
-    progress(0.95);
+    progress(0.8);
     if picks.is_empty() {
         picks = pick_reels(asset, &analysis, options);
     }
@@ -576,7 +582,9 @@ pub fn reels(
             options.min_ms / 1000
         ));
     }
-    Ok(picks
+    let source = folder.asset_path(asset)?;
+    let count = picks.len() as f64;
+    let mut reels = picks
         .into_iter()
         .enumerate()
         .map(|(i, pick)| {
@@ -606,7 +614,25 @@ pub fn reels(
             });
             seq
         })
-        .collect())
+        .collect::<Vec<_>>();
+    if options.follow_speaker {
+        for (i, seq) in reels.iter_mut().enumerate() {
+            let canvas = seq.width as f64;
+            let shown = natural_size(project, seq, &seq.tracks[0].clips[0]).0;
+            let clip = &mut seq.tracks[0].clips[0];
+            let found = speaker::follow(
+                &source,
+                asset,
+                &analysis,
+                clip,
+                (canvas, shown),
+                &Cancel::default(),
+                |p| progress(0.8 + 0.2 * (i as f64 + p) / count),
+            )?;
+            clip.keyframes = found.unwrap_or_default();
+        }
+    }
+    Ok(reels)
 }
 
 fn reel_title(a: &Analysis, span: Span, index: usize) -> String {

@@ -1,6 +1,7 @@
 //! End-to-end checks with real files. They need FFmpeg 7 or newer on the PATH.
 
 use resvg::tiny_skia::Pixmap;
+use rustycut::clip_tools::{self, ClipTool};
 use rustycut::evaluate::layers_at;
 use rustycut::folder::Folder;
 use rustycut::media::{self, Cancel};
@@ -103,6 +104,67 @@ fn export(folder: &Folder, p: &Project) -> std::path::PathBuf {
     .unwrap();
     assert_eq!(last, 1.0);
     out
+}
+
+/// Two copies of a portrait. The left one moves its lips in the first half and the right one in the
+/// second. The portrait of the astronaut Eileen Collins was made by NASA and is in the public domain.
+#[test]
+fn a_vertical_clip_follows_the_speaker() {
+    let (_dir, folder, mut p) = project();
+    let face = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/face.jpg");
+    let lips = |from: u32, to: u32| {
+        format!(
+            "drawbox=x=88:y=112:w=26:h=10:color=black@0.8:t=fill:enable='between(t,{from},{to})*lt(mod(t,0.2),0.1)'"
+        )
+    };
+    let graph = format!(
+        "[0:v]split[a][b];[a]{}[left];[b]{}[right];[1:v][left]overlay=60:80[c];[c][right]overlay=960:80",
+        lips(0, 5),
+        lips(5, 10)
+    );
+    ffmpeg(
+        &[
+            "-loop",
+            "1",
+            "-framerate",
+            "30",
+            "-i",
+            face,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=gray:s=1280x360:r=30",
+            "-filter_complex",
+            &graph,
+            "-t",
+            "10",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        &folder.root().join("talk.mp4"),
+    );
+    folder.rescan(&mut p).unwrap();
+    (p.sequences[0].width, p.sequences[0].height) = (360, 360);
+    let id = p.assets[0].id.clone();
+    let mut clip = media_clip(&id, 0, 10_000, 0, 1.0);
+    clip.id = "c".into();
+    let ClipContent::Media(m) = &mut clip.content else {
+        unreachable!()
+    };
+    m.fit = Fit::Cover;
+    add(&mut p, 0, clip);
+
+    let tool = ClipTool::FollowSpeaker {
+        clip_id: "c".into(),
+    };
+    let outcome = clip_tools::run(&folder, &p, &tool, &Cancel::default(), |_| {}).unwrap();
+    p.apply(&outcome.command).unwrap();
+    let path = &p.find_clip("c").unwrap().2.keyframes;
+    assert_eq!(path.len(), 2, "{path:?}");
+    // The faces are at 160 and 1060 of 1280, but the picture ends at the edge of the video.
+    assert!((path[0].value - 1.27).abs() < 0.05, "{path:?}");
+    assert!((path[1].value + 1.17).abs() < 0.05, "{path:?}");
+    assert!((4400..5600).contains(&path[1].at_ms), "{path:?}");
 }
 
 /// More clips than fit into one piece, so this also checks the joins between pieces.
