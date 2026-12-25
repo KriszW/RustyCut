@@ -296,8 +296,8 @@ even with 10,000 clips.
 - Small language models make mistakes. The assistant shows them what they did and points out texts that
   cover a face, but look at the result before you publish it.
 - HDR footage is converted to normal colours. HDR cannot be exported.
-- The graphics card is tested by hand with NVIDIA on Windows only. Cards from AMD and Intel have not
-  been tried. In Docker, the processor draws.
+- The renderer for the graphics card is tested with NVIDIA on Windows and with Apple chips. Cards from
+  AMD and Intel have not been tried. In Docker, the processor draws.
 - The server runs as a single process, which is enough for about 300 people at the same time. It is
   not made for a public service.
 - Sharpness looks a little stronger in the preview than in the export, because the preview is smaller.
