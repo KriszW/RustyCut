@@ -6,13 +6,19 @@ import hmac
 import secrets
 import time
 from collections import OrderedDict, deque
+from datetime import datetime, timedelta
 
 from argon2 import PasswordHasher
 from argon2.exceptions import Argon2Error, InvalidHashError
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .models import PasswordReset, now
 
 _hasher = PasswordHasher()
 _DUMMY_HASH = _hasher.hash(secrets.token_urlsafe(16))
 MEDIA_LINK_SECONDS = 12 * 60 * 60
+RESET_HOURS = 24
 
 
 async def hash_password(password: str) -> str:
@@ -37,6 +43,15 @@ def new_token() -> str:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+async def new_reset(db: AsyncSession, user_id: str) -> tuple[str, datetime]:
+    """A token that sets a new password once. Earlier ones stop working."""
+    token = new_token()
+    expires = now() + timedelta(hours=RESET_HOURS)
+    await db.execute(delete(PasswordReset).where(PasswordReset.user_id == user_id))
+    db.add(PasswordReset(user_id=user_id, token_hash=hash_token(token), expires_at=expires))
+    return token, expires
 
 
 def _signature(secret: str, project_id: str, expires: int) -> str:

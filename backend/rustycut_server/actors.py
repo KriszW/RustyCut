@@ -468,6 +468,11 @@ class ActorSystem:
             self._actors[project_id] = (actor, asyncio.create_task(actor.run()))
         self._actors[project_id][0].inbox.put_nowait(entry)
 
+    def disconnect(self, user_id: str) -> None:
+        """Closes everything that a person has open. Who is still signed in connects again."""
+        for project_id in self._actors:
+            self.ask(project_id, Disconnect(user_id))
+
     def is_running(self, project_id: str) -> bool:
         return project_id in self._actors
 

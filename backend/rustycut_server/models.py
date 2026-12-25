@@ -88,6 +88,16 @@ class Invite(Base):
     expires_at: Mapped[datetime]
 
 
+class PasswordReset(Base):
+    """Lets somebody choose a new password. Everybody has at most one, the latest."""
+
+    __tablename__ = "password_resets"
+
+    user_id: Mapped[str] = mapped_column(_cascade("users.id"), primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[datetime]
+
+
 class Edit(Base):
     """Every accepted edit, written before anybody is told about it."""
 

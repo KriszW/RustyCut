@@ -1,6 +1,8 @@
 //! Client for the self-hosted server.
 
+use crate::Route;
 use gloo_net::http::{Method, RequestBuilder};
+use leptos::prelude::window;
 use rustycut::Asset;
 use rustycut::skills::Skill;
 use serde::de::DeserializeOwned;
@@ -124,6 +126,38 @@ impl Account {
 
     pub async fn delete(&self, path: &str) -> Result<(), String> {
         self.call(Method::DELETE, path, None).await
+    }
+
+    /// Creates a token with a request and returns the address of the page that uses it.
+    async fn link(
+        &self,
+        path: &str,
+        body: Value,
+        page: fn(String) -> Route,
+    ) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Created {
+            token: String,
+        }
+        let created: Created = self.post(path, body).await?;
+        let base = if self.server.is_empty() {
+            window().location().origin().unwrap_or_default()
+        } else {
+            self.server.clone()
+        };
+        Ok(format!("{base}/{}", page(created.token).hash()))
+    }
+
+    /// An invitation for a new account, optionally with access to a project.
+    pub async fn invite_link(&self, project: Option<&str>) -> Result<String, String> {
+        let body = json!({ "project_id": project });
+        self.link("/invites", body, Route::Join).await
+    }
+
+    /// Lets somebody choose a new password.
+    pub async fn reset_link(&self, user_id: &str) -> Result<String, String> {
+        let path = format!("/users/{user_id}/reset");
+        self.link(&path, json!({}), Route::Reset).await
     }
 
     pub fn url(&self, path: &str) -> String {

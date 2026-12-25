@@ -1,7 +1,7 @@
 //! Editing with natural language, and the skills that guide it.
 
+use crate::account::AssistantSettings;
 use crate::desktop;
-use crate::home::AssistantSettings;
 use crate::session::Session;
 use crate::ui::*;
 use leptos::html;

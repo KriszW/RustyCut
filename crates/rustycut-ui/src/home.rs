@@ -1,7 +1,8 @@
-//! Signing in and the list of projects.
+//! The list of projects.
 
+use crate::account::{AccountSettings, AssistantSettings, People, SignIn};
 use crate::api::{self, ProjectSummary};
-use crate::desktop::{self, LlmSettings, RecentProject};
+use crate::desktop::{self, RecentProject};
 use crate::ui::*;
 use crate::{App, Route};
 use leptos::prelude::*;
@@ -23,174 +24,6 @@ fn kind_name(kind: ProjectKind) -> &'static str {
     }
 }
 
-/// Full-page sign-in for the website.
-#[component]
-pub fn Welcome(#[prop(optional, into)] invite: String, after: Route) -> impl IntoView {
-    view! {
-        <main class="welcome">
-            <div class="welcome-card">
-                <h1>"RustyCut"</h1>
-                <SignIn invite after=StoredValue::new(Some(after)) />
-            </div>
-        </main>
-    }
-}
-
-/// Completes an address typed by a person. Phone keyboards like to start with a capital letter.
-fn server_address(typed: &str) -> String {
-    let typed = typed.trim();
-    let full = if typed.contains("://") {
-        typed.to_string()
-    } else {
-        format!("https://{typed}")
-    };
-    // The browser writes the protocol and the host in lower case.
-    let clean = web_sys::Url::new(&full).map_or(full, |u| u.href());
-    clean.trim_end_matches('/').to_string()
-}
-
-/// Signs in, creates the first account of a server, or accepts an invitation.
-#[component]
-fn SignIn(
-    #[prop(optional, into)] invite: String,
-    #[prop(into)] after: StoredValue<Option<Route>>,
-) -> impl IntoView {
-    let app = expect_context::<App>();
-    let is_app = desktop::is_app();
-    let server = RwSignal::new(String::new());
-    let (email, name, password) = (
-        RwSignal::new(String::new()),
-        RwSignal::new(String::new()),
-        RwSignal::new(String::new()),
-    );
-    let invite_code = RwSignal::new(invite);
-    let first = RwSignal::new(false);
-    let joining = RwSignal::new(!invite_code.get_untracked().is_empty());
-    let error = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
-    if !is_app {
-        spawn_local(async move {
-            if let Ok(info) = api::server_info("").await {
-                first.try_set(info.needs_first_account);
-            }
-        });
-    }
-    let registering = Memo::new(move |_| first.get() || joining.get());
-
-    let submit = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        busy.set(true);
-        error.set(String::new());
-        spawn_local(async move {
-            let address = if is_app {
-                server_address(&server.get_untracked())
-            } else {
-                String::new()
-            };
-            let register = registering.get_untracked();
-            let result = async {
-                // Apps only learn about a brand-new server once its address was entered.
-                if is_app && !register && api::server_info(&address).await?.needs_first_account {
-                    first.set(true);
-                    return Err(
-                        "This server is new. Choose a name and password for its first account."
-                            .to_string(),
-                    );
-                }
-                let mut body = json!({
-                    "email": email.get_untracked(), "password": password.get_untracked(),
-                });
-                let path = if register {
-                    body["name"] = json!(name.get_untracked());
-                    // The code can be pasted as the whole link.
-                    let code = invite_code.get_untracked();
-                    body["invite"] = json!(code.rsplit('/').next().unwrap_or_default().trim());
-                    "/auth/register"
-                } else {
-                    "/auth/login"
-                };
-                api::sign_in(&address, path, body).await
-            }
-            .await;
-            busy.try_set(false);
-            match result {
-                Ok(account) => {
-                    if let Some(Some(route)) = after.try_get_value() {
-                        route.go();
-                    }
-                    app.set_account(Some(account));
-                }
-                Err(e) => {
-                    error.try_set(e);
-                }
-            }
-        });
-    };
-    let title = move || match (first.get(), joining.get()) {
-        (true, _) => "Create the first account",
-        (_, true) => "Accept your invitation",
-        _ => "Sign in",
-    };
-    view! {
-        <form class="stack" on:submit=submit>
-            <h2>{title}</h2>
-            <Show when=move || first.get()>
-                <p class="muted">"It becomes the administrator of this server."</p>
-            </Show>
-            {is_app
-                .then(|| {
-                    view! {
-                        <TextField
-                            label="Server address"
-                            value=server
-                            kind="text"
-                            hint="For example video.example.com or http://192.168.1.10:8000"
-                            required=true
-                        />
-                    }
-                })}
-            <Show when=move || joining.get() && !first.get()>
-                <TextField label="Invitation" value=invite_code required=true />
-            </Show>
-            <Show when=move || registering.get()>
-                <TextField label="Your name" value=name autocomplete="name" required=true />
-            </Show>
-            <TextField label="Email" value=email kind="email" autocomplete="username" required=true />
-            <label class="field">
-                <span>"Password"</span>
-                <input
-                    type="password"
-                    autocomplete=move || {
-                        if registering.get() { "new-password" } else { "current-password" }
-                    }
-                    required
-                    minlength=move || registering.get().then_some("10")
-                    prop:value=password
-                    on:input=move |ev| password.set(event_target_value(&ev))
-                />
-                <Show when=move || registering.get()>
-                    <small>"At least 10 characters"</small>
-                </Show>
-            </label>
-            <p class="form-error" role="alert">{error}</p>
-            <button class="button primary" type="submit" disabled=busy>
-                {move || if busy.get() { "One moment…" } else { title() }}
-            </button>
-            <Show when=move || !first.get()>
-                <button
-                    type="button"
-                    class="button quiet"
-                    on:click=move |_| joining.update(|j| *j = !*j)
-                >
-                    {move || {
-                        if joining.get() { "I already have an account" } else { "I have an invitation" }
-                    }}
-                </button>
-            </Show>
-        </form>
-    }
-}
-
 #[component]
 pub fn Home() -> impl IntoView {
     let app = expect_context::<App>();
@@ -198,7 +31,8 @@ pub fn Home() -> impl IntoView {
     let creating = RwSignal::new(false);
     let connecting = RwSignal::new(false);
     let settings = RwSignal::new(false);
-    let inviting = RwSignal::new(false);
+    let managing = RwSignal::new(false);
+    let own_account = RwSignal::new(false);
     // A successful sign-in closes the window.
     Effect::new(move |_| {
         if app.account.get().is_some() {
@@ -241,9 +75,9 @@ pub fn Home() -> impl IntoView {
                 />
             </Show>
             <Show when=is_admin>
-                <button class="button quiet" on:click=move |_| inviting.set(true)>
+                <button class="button quiet" on:click=move |_| managing.set(true)>
                     <IconView icon=Icon::People />
-                    "Invite"
+                    "People"
                 </button>
             </Show>
             <Show
@@ -257,9 +91,17 @@ pub fn Home() -> impl IntoView {
                     }
                 }
             >
-                <span class="muted account-name">
-                    {move || app.account.get().map(|a| a.user.name)}
-                </span>
+                <button
+                    class="button quiet"
+                    title="Your account"
+                    aria-label="Your account"
+                    on:click=move |_| own_account.set(true)
+                >
+                    <IconView icon=Icon::Account />
+                    <span class="wide-only">
+                        {move || app.account.get().map(|a| a.user.name)}
+                    </span>
+                </button>
                 <IconButton
                     icon=Icon::SignOut
                     label="Sign out"
@@ -307,7 +149,8 @@ pub fn Home() -> impl IntoView {
             <SignIn after=StoredValue::new(None) />
         </Dialog>
         <AssistantSettings open=settings />
-        <InvitePeople open=inviting />
+        <People open=managing />
+        <AccountSettings open=own_account />
     }
 }
 
@@ -563,89 +406,6 @@ fn NewProject(open: RwSignal<bool>) -> impl IntoView {
                     "Create"
                 </button>
             </form>
-        </Dialog>
-    }
-}
-
-/// The desktop app talks to the language model directly.
-#[component]
-pub fn AssistantSettings(open: RwSignal<bool>) -> impl IntoView {
-    let toasts = expect_context::<Toasts>();
-    let (address, model, key) = (
-        RwSignal::new(String::new()),
-        RwSignal::new(String::new()),
-        RwSignal::new(String::new()),
-    );
-    Effect::new(move |_| {
-        if open.get() {
-            spawn_local(async move {
-                if let Ok(s) = desktop::llm_settings().await {
-                    address.set(s.base_url);
-                    model.set(s.model);
-                    key.set(s.api_key);
-                }
-            });
-        }
-    });
-    let save = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        let settings = LlmSettings {
-            base_url: address.get_untracked().trim().to_string(),
-            model: model.get_untracked().trim().to_string(),
-            api_key: key.get_untracked().trim().to_string(),
-        };
-        spawn_local(async move {
-            match desktop::save_llm_settings(&settings).await {
-                Ok(()) => open.set(false),
-                Err(e) => toasts.error(e),
-            }
-        });
-    };
-    view! {
-        <Dialog open title="Assistant settings">
-            <form class="stack" on:submit=save>
-                <p class="muted">
-                    "Works with every server that offers the OpenAI chat format, including OpenAI, OpenRouter and Ollama."
-                </p>
-                <TextField
-                    label="Server address"
-                    value=address
-                    hint="https://api.openai.com/v1, or http://localhost:11434/v1 for Ollama"
-                />
-                <TextField label="Model" value=model />
-                <TextField
-                    label="API key"
-                    value=key
-                    kind="password"
-                    autocomplete="off"
-                    hint="Stored in your user profile on this computer. Leave empty for Ollama."
-                />
-                <button class="button primary" type="submit">
-                    "Save"
-                </button>
-            </form>
-        </Dialog>
-    }
-}
-
-#[component]
-fn InvitePeople(open: RwSignal<bool>) -> impl IntoView {
-    let app = expect_context::<App>();
-    let link = RwSignal::new(String::new());
-    Effect::new(move |_| {
-        let Some(account) = app.account.get_untracked().filter(|_| open.get()) else {
-            return;
-        };
-        link.set(String::new());
-        spawn_local(async move {
-            let text = crate::editor::share::invite_link(&account, None).await;
-            link.try_set(text.unwrap_or_else(|e| e));
-        });
-    });
-    view! {
-        <Dialog open title="Invite somebody">
-            <p>"Send this link to one person. It works once, within 7 days, and creates an account."</p>
-            <crate::editor::share::CopyField label="Invitation link" text=link />
         </Dialog>
     }
 }

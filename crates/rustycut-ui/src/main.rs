@@ -1,3 +1,4 @@
+mod account;
 mod api;
 mod desktop;
 mod editor;
@@ -22,6 +23,8 @@ pub enum Route {
     Cloud(String),
     /// An invitation.
     Join(String),
+    /// Choosing a new password.
+    Reset(String),
 }
 
 impl Route {
@@ -37,6 +40,7 @@ impl Route {
             ["", "folder", path] => Route::Local(decode(path)),
             ["", "project", id] => Route::Cloud(decode(id)),
             ["", "join", token] => Route::Join(decode(token)),
+            ["", "reset", token] => Route::Reset(decode(token)),
             _ => Route::Home,
         }
     }
@@ -48,6 +52,7 @@ impl Route {
             Route::Local(path) => format!("#/folder/{}", encode(path)),
             Route::Cloud(id) => format!("#/project/{}", encode(id)),
             Route::Join(token) => format!("#/join/{}", encode(token)),
+            Route::Reset(token) => format!("#/reset/{}", encode(token)),
         }
     }
 
@@ -92,11 +97,14 @@ fn Root() -> impl IntoView {
             view! { <editor::Editor source=Source::Cloud { id, account } /> }.into_any()
         }
         (Route::Join(invite), None) => {
-            view! { <home::Welcome invite after=Route::Home /> }.into_any()
+            view! { <account::Welcome invite after=Route::Home /> }.into_any()
         }
-        (Route::Cloud(id), None) => view! { <home::Welcome after=Route::Cloud(id) /> }.into_any(),
+        (Route::Reset(token), _) => view! { <account::ResetPassword token /> }.into_any(),
+        (Route::Cloud(id), None) => {
+            view! { <account::Welcome after=Route::Cloud(id) /> }.into_any()
+        }
         (Route::Home, None) if !desktop::is_app() => {
-            view! { <home::Welcome after=Route::Home /> }.into_any()
+            view! { <account::Welcome after=Route::Home /> }.into_any()
         }
         _ => view! { <home::Home /> }.into_any(),
     };

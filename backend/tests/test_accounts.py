@@ -1,12 +1,16 @@
+import asyncio
 import base64
 import gzip
 import hashlib
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from rustycut_server.config import Settings
 from rustycut_server.main import create_app
+from rustycut_server.reset import create_link
 
 from .conftest import PASSWORD, Person
 
@@ -36,6 +40,59 @@ def test_sign_in_and_out(client: TestClient, anna: Person):
     assert client.post("/api/auth/logout", headers=headers).status_code == 204
     assert client.get("/api/auth/me", headers=headers).status_code == 401
     anna.request("GET", "/auth/me")
+
+
+def _sign_in(client: TestClient, email: str, password: str) -> dict[str, str]:
+    answer = client.post("/api/auth/login", json={"email": email, "password": password})
+    assert answer.status_code == 200, answer.text
+    return {"Authorization": f"Bearer {answer.json()['token']}"}
+
+
+def test_changing_the_password_signs_out_other_devices(client: TestClient, anna: Person):
+    phone = _sign_in(client, anna.email, PASSWORD)
+    new = "a completely new one"
+    anna.request("POST", "/auth/password", 403, json={"current": "wrong", "password": new})
+    anna.request("POST", "/auth/password", 422, json={"current": PASSWORD, "password": "short"})
+    assert client.get("/api/auth/me", headers=phone).status_code == 200
+
+    project = anna.create_project()
+    with anna.live(project) as live:
+        anna.request("POST", "/auth/password", 204, json={"current": PASSWORD, "password": new})
+        with pytest.raises(WebSocketDisconnect):
+            live.receive("never")
+    assert client.get("/api/auth/me", headers=phone).status_code == 401
+    anna.request("GET", "/auth/me")
+    old = {"email": anna.email, "password": PASSWORD}
+    assert client.post("/api/auth/login", json=old).status_code == 401
+    _sign_in(client, anna.email, new)
+
+
+def test_the_administrator_can_let_others_choose_a_new_password(client: TestClient, anna: Person):
+    ben = anna.invite("Ben")
+    assert [u["name"] for u in anna.request("GET", "/users")] == ["Anna", "Ben"]
+    ben.request("GET", "/users", 403)
+    ben.request("POST", f"/users/{anna.id}/reset", 403)
+    anna.request("POST", "/users/nobody/reset", 404)
+
+    first, second = (anna.request("POST", f"/users/{ben.id}/reset", 201)["token"] for _ in "12")
+    body = {"token": second, "password": "a completely new one"}
+    assert client.post("/api/auth/reset", json={**body, "token": first}).status_code == 403
+    assert client.post("/api/auth/reset", json={**body, "password": "short"}).status_code == 422
+    assert client.post("/api/auth/reset", json=body).json()["user"]["id"] == ben.id
+    # It works once, and whoever knew the old password is out.
+    assert client.post("/api/auth/reset", json=body).status_code == 403
+    ben.request("GET", "/auth/me", 401)
+    _sign_in(client, ben.email, body["password"])
+
+
+def test_a_locked_out_administrator_gets_a_link_on_the_server(
+    client: TestClient, anna: Person, settings: Settings
+):
+    here = {"data_dir": settings.data_dir, "database_url": settings.database_url}
+    assert asyncio.run(create_link(Settings(**here), "nobody@example.com")) is None
+    link = asyncio.run(create_link(Settings(**here), anna.email.upper()))
+    body = {"token": link.removeprefix("/#/reset/"), "password": "a completely new one"}
+    assert client.post("/api/auth/reset", json=body).json()["user"]["is_admin"] is True
 
 
 def test_guessing_passwords_is_slowed_down(client: TestClient, anna: Person):

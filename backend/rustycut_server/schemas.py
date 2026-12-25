@@ -33,6 +33,16 @@ class LoginIn(BaseModel):
     password: str = Field(max_length=200)
 
 
+class PasswordIn(BaseModel):
+    current: str = Field(max_length=200)
+    password: Password
+
+
+class ResetIn(BaseModel):
+    token: str
+    password: Password
+
+
 class UserOut(Out):
     id: str
     email: str
@@ -63,7 +73,7 @@ class InviteIn(BaseModel):
     role: Role = "editor"
 
 
-class InviteOut(BaseModel):
+class TokenOut(BaseModel):
     token: str
     expires_at: datetime
 

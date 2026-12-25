@@ -7,25 +7,7 @@ use crate::ui::*;
 use crate::{App, Route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use serde::Deserialize;
 use serde_json::json;
-
-/// Creates an invitation for a new account, optionally with access to a project.
-pub async fn invite_link(account: &Account, project: Option<&str>) -> Result<String, String> {
-    #[derive(Deserialize)]
-    struct Invite {
-        token: String,
-    }
-    let invite: Invite = account
-        .post("/invites", json!({ "project_id": project }))
-        .await?;
-    let base = if account.server.is_empty() {
-        window().location().origin().unwrap_or_default()
-    } else {
-        account.server.clone()
-    };
-    Ok(format!("{base}/{}", Route::Join(invite.token).hash()))
-}
 
 #[component]
 pub fn CopyField(label: &'static str, text: RwSignal<String>) -> impl IntoView {
@@ -122,7 +104,7 @@ fn Members(id: String, account: Account) -> impl IntoView {
     let invite = move |_| {
         spawn_local(async move {
             let (id, account) = context.get_value();
-            match invite_link(&account, Some(&id)).await {
+            match account.invite_link(Some(&id)).await {
                 Ok(text) => {
                     link.try_set(text);
                 }

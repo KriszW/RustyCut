@@ -60,9 +60,15 @@ class Settings(BaseSettings):
         path = os.environ.get("RUSTYCUT_SKILLS_DIR")
         return Path(path) if path else self.data_dir / "skills"
 
-    def prepare(self) -> None:
-        """Creates folders and fills in values that depend on them."""
+    def locate(self) -> None:
+        """Fills in where everything is stored."""
         self.data_dir = self.data_dir.resolve()
+        if not self.database_url:
+            self.database_url = f"sqlite+aiosqlite:///{(self.data_dir / 'rustycut.db').as_posix()}"
+
+    def prepare(self) -> None:
+        """Gets the data folder ready for a server that starts."""
+        self.locate()
         # Left behind by jobs that were running when the server stopped.
         shutil.rmtree(self.temp_dir, ignore_errors=True)
         for folder in (
@@ -73,8 +79,6 @@ class Settings(BaseSettings):
             self.temp_dir,
         ):
             folder.mkdir(parents=True, exist_ok=True)
-        if not self.database_url:
-            self.database_url = f"sqlite+aiosqlite:///{(self.data_dir / 'rustycut.db').as_posix()}"
         if not self.secret_key:
             file = self.data_dir / "secret.key"
             if not file.exists():

@@ -19,6 +19,7 @@ macro_rules! icons {
 }
 
 icons! {
+    Account = "user-circle",
     Add = "plus",
     Ai = "sparkle",
     AlignBottom = "align-bottom",

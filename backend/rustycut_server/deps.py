@@ -64,6 +64,15 @@ async def get_user(
 CurrentUser = Annotated[User, Depends(get_user)]
 
 
+async def get_admin(user: CurrentUser) -> User:
+    if not user.is_admin:
+        raise HTTPException(403, "Only the administrator can do this.")
+    return user
+
+
+Admin = Annotated[User, Depends(get_admin)]
+
+
 @dataclass
 class Access:
     project: Project

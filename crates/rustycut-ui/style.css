@@ -64,6 +64,7 @@ body {
 
 h1,
 h2,
+h3,
 p,
 ul,
 ol,
@@ -90,6 +91,10 @@ h1 {
 
 h2 {
   font: 600 15px/1.4 var(--font-heading);
+}
+
+h3 {
+  font: 600 14px/1.4 var(--font-heading);
 }
 
 small {
@@ -1762,10 +1767,6 @@ progress {
 
   .topbar .button {
     padding-inline: 10px;
-  }
-
-  .account-name {
-    display: none;
   }
 
   .project-name,

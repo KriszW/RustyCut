@@ -27,7 +27,7 @@ from .config import Settings
 from .deps import App
 from .engine import to_json
 from .jobs import JobRunner
-from .models import Invite, Session, Upload, now
+from .models import Invite, PasswordReset, Session, Upload, now
 from .security import RateLimiter
 
 log = logging.getLogger(__name__)
@@ -85,6 +85,7 @@ async def _clean_up(app: App) -> None:
             async with app.sessions.begin() as db:
                 await db.execute(delete(Session).where(Session.expires_at < now()))
                 await db.execute(delete(Invite).where(Invite.expires_at < now()))
+                await db.execute(delete(PasswordReset).where(PasswordReset.expires_at < now()))
                 await db.execute(
                     delete(Upload).where(Upload.created_at < now() - timedelta(days=2))
                 )
