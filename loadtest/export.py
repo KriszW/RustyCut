@@ -10,6 +10,7 @@
 # ruff: noqa: S603, S607
 
 import argparse
+import itertools
 import json
 import subprocess
 import tempfile
@@ -68,17 +69,19 @@ class Project:
         size = {"sequence_id": self.sequence["id"], "width": width, "height": height}
         self.run("apply", str(self.folder), "-", text=json.dumps({"op": "update_sequence", **size}))
 
-    def export(self, encoder: str) -> float:
+    def export(self, renderer: str, encoder: str) -> float:
         begin = time.perf_counter()
         output = str(self.folder.with_suffix(".mp4"))
-        self.run("export", str(self.folder), "--encoder", encoder, "-o", output)
+        options = ["--renderer", renderer, "--encoder", encoder, "-o", output]
+        self.run("export", str(self.folder), *options)
         return time.perf_counter() - begin
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--cli", default="rustycut")
-    parser.add_argument("--encoders", nargs="+", default=["x264"], help="x264 and nvenc")
+    parser.add_argument("--renderers", nargs="+", default=["auto"], help="gpu and cpu")
+    parser.add_argument("--encoders", nargs="+", default=["auto"], help="hardware and x264")
     options = parser.parse_args()
     short, long = {"seconds": 30, "clip_seconds": 3}, {"seconds": 180, "clip_seconds": 3}
     plain = {"titles": False, "effects": None}
@@ -99,10 +102,11 @@ def main() -> None:
             project = Project(options.cli, folder)
             project.resize(*size)
             project.fill(**content)
-            for encoder in options.encoders:
-                took = project.export(encoder)
+            for renderer, encoder in itertools.product(options.renderers, options.encoders):
+                took = project.export(renderer, encoder)
                 speed = content["seconds"] / took
-                print(f"{name:24} {encoder:6} {took:7.1f} s  {speed:5.2f}x", flush=True)
+                how = f"{renderer} {encoder}"
+                print(f"{name:24} {how:14} {took:6.1f} s  {speed:5.2f}x", flush=True)
 
 
 if __name__ == "__main__":
