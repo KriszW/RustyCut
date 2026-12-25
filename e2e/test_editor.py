@@ -338,6 +338,39 @@ def test_mistakes_can_be_taken_back(browser: Browser):
     assert errors == []
 
 
+@pytest.mark.parametrize("phone", [False, True])
+def test_a_wide_video_in_a_short_can_be_scaled(browser: Browser, video: Path, phone: bool):
+    page, errors = open_page(browser, phone)
+    sign_in(page)
+    page.get_by_role("button", name="New project").click()
+    page.get_by_label("Name").fill("Phone" if phone else "Computer")
+    page.get_by_role("button", name="Create").click()
+    with page.expect_file_chooser() as chooser:
+        page.get_by_role("button", name="Add files").click()
+    chooser.value.set_files(video)
+    page.get_by_role("button", name="clip.webm").click()
+    # The timeline shows the new clip although the panel is still open.
+    timeline = page.locator(".timeline-scroll").bounding_box()
+    clip = page.locator(".clip").bounding_box()
+    assert timeline and clip
+    assert timeline["y"] <= clip["y"] <= timeline["y"] + timeline["height"] - clip["height"]
+
+    # The video is three times as wide as the picture, so its corners are far outside.
+    area = page.locator(".stage-area").bounding_box()
+    assert area
+    for handle in page.locator(".handle").all():
+        box = handle.bounding_box()
+        assert box and area["x"] <= box["x"] <= area["x"] + area["width"] - box["width"]
+        assert area["y"] <= box["y"] <= area["y"] + area["height"] - box["height"]
+    corner = page.locator(".handle.se").bounding_box()
+    outline = page.locator(".handles").bounding_box()
+    assert corner and outline
+    drag(page, corner["x"] + 7, corner["y"] + 7, -40, -40)
+    smaller = page.locator(".handles").bounding_box()
+    assert smaller and smaller["width"] < outline["width"] * 0.95
+    assert errors == []
+
+
 def test_passwords_can_be_changed_and_reset(browser: Browser):
     page, errors = open_page(browser)
     sign_in(page)

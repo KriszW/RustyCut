@@ -3,7 +3,7 @@
 use leptos::html;
 use leptos::prelude::*;
 use std::time::Duration;
-use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
 
 macro_rules! icons {
     ($($name:ident = $file:literal),* $(,)?) => {
@@ -287,6 +287,31 @@ pub fn ToastList() -> impl IntoView {
             </For>
         </div>
     }
+}
+
+/// Calls a function whenever the size of an element changes, and once at the start.
+pub fn observe_size(
+    node: NodeRef<html::Div>,
+    changed: impl Fn(&web_sys::HtmlElement) + Copy + 'static,
+) {
+    let observer = StoredValue::new_local(None::<web_sys::ResizeObserver>);
+    Effect::new(move |_| {
+        let Some(element) = node.get() else { return };
+        let target: web_sys::HtmlElement = element.clone().into();
+        let call = Closure::<dyn FnMut()>::new(move || changed(&target));
+        if let Ok(o) = web_sys::ResizeObserver::new(call.as_ref().unchecked_ref()) {
+            o.observe(&element);
+            observer.set_value(Some(o));
+        }
+        call.forget();
+    });
+    on_cleanup(move || {
+        observer.try_with_value(|o| {
+            if let Some(o) = o {
+                o.disconnect();
+            }
+        });
+    });
 }
 
 /// `1:02.5`, for positions and lengths.

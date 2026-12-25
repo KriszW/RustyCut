@@ -1301,8 +1301,6 @@ progress {
 }
 
 .handle.nw {
-  top: -8px;
-  left: -8px;
   cursor: nwse-resize;
 }
 
@@ -1311,8 +1309,6 @@ progress {
 }
 
 .handle.ne {
-  top: -8px;
-  right: -8px;
   cursor: nesw-resize;
 }
 
@@ -1321,8 +1317,6 @@ progress {
 }
 
 .handle.sw {
-  bottom: -8px;
-  left: -8px;
   cursor: nesw-resize;
 }
 
@@ -1331,8 +1325,6 @@ progress {
 }
 
 .handle.se {
-  right: -8px;
-  bottom: -8px;
   cursor: nwse-resize;
 }
 
@@ -1341,14 +1333,17 @@ progress {
 }
 
 .handle.rotate {
-  top: -36px;
-  left: calc(50% - 7px);
   background: var(--color-primary);
   cursor: grab;
 }
 
 .handle.rotate::after {
   inset: var(--reach) -12px -4px;
+}
+
+/* At the edge of the preview, away from the object is out of sight. */
+.handle.moved::after {
+  inset: -14px;
 }
 
 .their-pointer {
@@ -1872,6 +1867,28 @@ progress {
   .toolbar {
     padding-right: 24px;
     mask-image: linear-gradient(to left, transparent, #000 28px);
+  }
+}
+
+/* An open panel leaves enough of the timeline to see what is there */
+
+@media (max-width: 800px) and (min-height: 560px) {
+  .editor:has(> .panel:not(.closed)),
+  .editor:has(> .inspector.open) {
+    grid-template:
+      "top" auto
+      "stage" minmax(0, 1fr)
+      "time" 128px
+      "panel" 34dvh
+      "rail" auto
+      / minmax(0, 1fr);
+  }
+
+  .panel,
+  .inspector {
+    grid-area: panel;
+    margin-top: 0;
+    box-shadow: none;
   }
 }
 

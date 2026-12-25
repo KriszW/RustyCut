@@ -16,6 +16,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{MouseEvent, PointerEvent};
 
 const ROW: f64 = 52.0;
+/// Height of the ruler above the tracks.
+const RULER: i32 = 26;
 /// Clips snap to the playhead and to each other within this many pixels.
 const SNAP: f64 = 8.0;
 const MIN_CLIP: Ms = 100;
@@ -60,13 +62,32 @@ pub fn Timeline() -> impl IntoView {
             visible.set((s.scroll_left() as f64, s.client_width() as f64));
         }
     };
-    Effect::new(move |_| {
-        if scroller.get().is_some() {
+    let height = RwSignal::new(0);
+    observe_size(scroller, move |s| {
+        if height.try_set(s.client_height()).is_none() {
             look();
         }
     });
-    let resized = window_event_listener(leptos::ev::resize, move |_| look());
-    on_cleanup(move || resized.remove());
+    // On a phone, an open panel leaves room for one track, which should be the one in use.
+    Effect::new(move |_| {
+        let (selected, height) = (session.selected.get(), height.get());
+        let row = session.sequence.with_untracked(|s| {
+            let holds = |&i: &usize| s.tracks[i].clips.iter().any(|c| c.id == selected);
+            display_order(s).iter().position(holds)
+        });
+        if let (Some(row), Some(s)) = (row, scroller.get_untracked()) {
+            // The ruler covers what is scrolled away.
+            let (top, room) = (row as i32 * ROW as i32, height - RULER - ROW as i32);
+            let scrolled = s.scroll_top();
+            if top < scrolled || top > scrolled + room {
+                s.set_scroll_top(if top < scrolled {
+                    top
+                } else {
+                    top - room.max(0)
+                });
+            }
+        }
+    });
     // One screen more on each side. It moves in whole screens, so scrolling rarely changes it.
     let drawn = Memo::new(move |_| {
         let (left, width) = visible.get();

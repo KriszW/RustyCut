@@ -76,6 +76,14 @@ pub fn Editor(source: Source) -> impl IntoView {
             Connection::Live | Connection::Reconnecting
         )
     });
+    Effect::new(move |_| {
+        // On a phone there is little space, so an edit that has begun is more useful than the media.
+        let narrow = window().match_media("(max-width: 800px)").ok().flatten();
+        let begun = session.sequence.with_untracked(|s| s.duration_ms() > 0);
+        if ready.get() && begun && narrow.is_some_and(|m| m.matches()) {
+            panel.set(None);
+        }
+    });
     view! {
         {body}
         <Show when=move || ready.get()>

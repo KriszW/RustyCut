@@ -48,6 +48,7 @@ features = [
     "KeyboardEvent",
     "Location",
     "MediaDevices",
+    "MediaQueryList",
     "MediaRecorder",
     "MediaStream",
     "MediaStreamConstraints",

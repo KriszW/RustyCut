@@ -5,6 +5,7 @@ use crate::session::Session;
 use crate::ui::*;
 use leptos::html;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use rustycut::evaluate::{Layer, layers_at, natural_size, place, volume_at};
 use rustycut::{
     AssetKind, BlendMode, Clip, ClipContent, Command, Effects, Ms, TextPatch, TrackKind,
@@ -12,13 +13,14 @@ use rustycut::{
 };
 use std::cell::RefCell;
 use std::rc::Rc;
-use wasm_bindgen::prelude::*;
 use web_sys::PointerEvent;
 
 /// Media that is about to be shown is loaded this early.
 const PRELOAD_MS: Ms = 3000;
 /// Distance in pixels within which objects snap to the centre.
 const SNAP: f64 = 7.0;
+/// Handles keep this distance in pixels from the edge of the preview.
+const HANDLE_MARGIN: f64 = 14.0;
 /// Pointer movement below this is a click.
 const DRAG_THRESHOLD: f64 = 3.0;
 
@@ -48,25 +50,8 @@ pub fn Stage() -> impl IntoView {
     let session = expect_context::<Session>();
     let area = NodeRef::<html::Div>::new();
     let space = RwSignal::new((0.0, 0.0));
-    let observer = StoredValue::new_local(None::<web_sys::ResizeObserver>);
-    Effect::new(move |_| {
-        let Some(element) = area.get() else { return };
-        let target = element.clone();
-        let changed = Closure::<dyn FnMut()>::new(move || {
-            space.try_set((target.client_width() as f64, target.client_height() as f64));
-        });
-        if let Ok(o) = web_sys::ResizeObserver::new(changed.as_ref().unchecked_ref()) {
-            o.observe(&element);
-            observer.set_value(Some(o));
-        }
-        changed.forget();
-    });
-    on_cleanup(move || {
-        observer.try_with_value(|o| {
-            if let Some(o) = o {
-                o.disconnect();
-            }
-        });
+    observe_size(area, move |e| {
+        space.try_set((e.client_width() as f64, e.client_height() as f64));
     });
     let size = Memo::new(move |_| session.sequence.with(|s| (s.width as f64, s.height as f64)));
     // Screen pixels per canvas pixel.
@@ -157,7 +142,7 @@ pub fn Stage() -> impl IntoView {
                     <Show when=move || lines.get()>
                         <div class="grid-lines" class:upright=upright></div>
                     </Show>
-                    <Handles layers size zoom guides />
+                    <Handles layers size zoom space guides />
                     <OtherPeople layers size zoom />
                 </div>
             </div>
@@ -571,7 +556,12 @@ fn MediaElement(
                 if distance > 0.05 {
                     element.set_current_time(target);
                 }
-                let _ = element.play();
+                if let Ok(started) = element.play() {
+                    // It fails if somebody stops again right away, which does not matter.
+                    spawn_local(async move {
+                        let _ = wasm_bindgen_futures::JsFuture::from(started).await;
+                    });
+                }
             } else if distance > 0.3 && !element.seeking() {
                 element.set_current_time(target);
             }
@@ -648,13 +638,53 @@ fn selected_layer(session: Session, layers: Memo<Vec<Layer>>) -> Option<Layer> {
         .with(|id| layers.with(|l| l.iter().find(|l| l.clip_id == *id).cloned()))
 }
 
-/// Outline of a layer in screen pixels.
-fn outline(
-    session: Session,
-    layer: &Layer,
-    (w, h): (f64, f64),
-    zoom: f64,
-) -> Option<(String, Clip)> {
+/// Where a layer is on the canvas, in screen pixels.
+#[derive(Clone, PartialEq)]
+struct Outline {
+    center: (f64, f64),
+    size: (f64, f64),
+    rotation: f64,
+}
+
+/// A handle and whether it had to be moved to stay within reach.
+#[derive(Clone, PartialEq)]
+struct Handle {
+    style: String,
+    moved: bool,
+}
+
+impl Outline {
+    fn style(&self) -> String {
+        format!(
+            "left: {}px; top: {}px; width: {}px; height: {}px; \
+             transform: translate(-50%, -50%) rotate({}deg);",
+            self.center.0, self.center.1, self.size.0, self.size.1, self.rotation
+        )
+    }
+
+    /// The handle at a distance from the centre. A video that fills the picture can be much larger
+    /// than the preview, so its corners may be far outside.
+    fn handle(&self, (dx, dy): (f64, f64), canvas: (f64, f64), space: (f64, f64)) -> Handle {
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let x = self.center.0 + dx * cos - dy * sin;
+        let y = self.center.1 + dx * sin + dy * cos;
+        // The canvas is in the middle of the space.
+        let within = |at: f64, canvas: f64, space: f64| {
+            let half = (space / 2.0 - HANDLE_MARGIN).max(0.0);
+            at.clamp(canvas / 2.0 - half, canvas / 2.0 + half)
+        };
+        let near = (within(x, canvas.0, space.0), within(y, canvas.1, space.1));
+        Handle {
+            style: format!(
+                "left: {}px; top: {}px; transform: translate(-50%, -50%) rotate({}deg);",
+                near.0, near.1, self.rotation
+            ),
+            moved: near != (x, y),
+        }
+    }
+}
+
+fn outline(session: Session, layer: &Layer, (w, h): (f64, f64), zoom: f64) -> Option<Outline> {
     let project = session.project.get();
     let sequence = session.sequence.get();
     let mut clips = sequence.tracks.iter().flat_map(|t| &t.clips);
@@ -662,16 +692,14 @@ fn outline(
     let (nw, nh) = natural_size(&project, &sequence, clip);
     let t = &clip.transform;
     let k = layer.scale * zoom;
-    let style = format!(
-        "left: {}px; top: {}px; width: {}px; height: {}px; \
-         transform: translate(-50%, -50%) rotate({}deg);",
-        w * zoom * (0.5 + layer.x),
-        h * zoom * (0.5 + layer.y),
-        nw * k * (1.0 - t.crop_left - t.crop_right),
-        nh * k * (1.0 - t.crop_top - t.crop_bottom),
-        layer.rotation
-    );
-    Some((style, clip.clone()))
+    Some(Outline {
+        center: (w * zoom * (0.5 + layer.x), h * zoom * (0.5 + layer.y)),
+        size: (
+            nw * k * (1.0 - t.crop_left - t.crop_right),
+            nh * k * (1.0 - t.crop_top - t.crop_bottom),
+        ),
+        rotation: layer.rotation,
+    })
 }
 
 #[component]
@@ -679,13 +707,34 @@ fn Handles(
     layers: Memo<Vec<Layer>>,
     size: Memo<(f64, f64)>,
     zoom: Memo<f64>,
+    /// Size of the area around the canvas.
+    space: RwSignal<(f64, f64)>,
     guides: RwSignal<(bool, bool)>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let shown = Memo::new(move |_| {
         let layer = selected_layer(session, layers)?;
-        Some(outline(session, &layer, size.get(), zoom.get())?.0)
+        outline(session, &layer, size.get(), zoom.get())
     });
+    // Moves with the object: the side of the centre, and pixels beyond the edge.
+    let handle = move |(x, y): (f64, f64), beyond: f64| {
+        Memo::new(move |_| {
+            let outline = shown.get()?;
+            let ((w, h), zoom) = (size.get(), zoom.get());
+            let from_center = (
+                x * outline.size.0 / 2.0,
+                y * (outline.size.1 / 2.0 + beyond),
+            );
+            Some(outline.handle(from_center, (w * zoom, h * zoom), space.get()))
+        })
+    };
+    let handles = [
+        ("nw", handle((-1.0, -1.0), 0.0), Grip::Scale),
+        ("ne", handle((1.0, -1.0), 0.0), Grip::Scale),
+        ("sw", handle((-1.0, 1.0), 0.0), Grip::Scale),
+        ("se", handle((1.0, 1.0), 0.0), Grip::Scale),
+        ("rotate", handle((0.0, -1.0), 29.0), Grip::Rotate),
+    ];
     let grab = move |grip: Grip| {
         move |ev: PointerEvent| {
             ev.stop_propagation();
@@ -720,24 +769,24 @@ fn Handles(
         <Show when=move || is_shown.get()>
             <div
                 class="handles"
-                style=move || shown.get()
+                style=move || shown.with(|s| s.as_ref().map(Outline::style))
                 tabindex="0"
                 role="group"
                 aria-label="Selected object. Move it with the arrow keys."
                 on:keydown=nudge
-            >
-                {["nw", "ne", "sw", "se"]
-                    .map(|corner| {
-                        view! {
-                            <span
-                                class=format!("handle {corner}")
-                                on:pointerdown=grab(Grip::Scale)
-                            ></span>
-                        }
-                    })
-                    .collect_view()}
-                <span class="handle rotate" on:pointerdown=grab(Grip::Rotate)></span>
-            </div>
+            ></div>
+            {handles
+                .map(|(name, handle, grip)| {
+                    view! {
+                        <span
+                            class=format!("handle {name}")
+                            class:moved=move || handle.with(|h| h.as_ref().is_some_and(|h| h.moved))
+                            style=move || handle.with(|h| h.as_ref().map(|h| h.style.clone()))
+                            on:pointerdown=grab(grip)
+                        ></span>
+                    }
+                })
+                .collect_view()}
         </Show>
     }
 }
@@ -759,8 +808,8 @@ fn OtherPeople(layers: Memo<Vec<Layer>>, size: Memo<(f64, f64)>, zoom: Memo<f64>
                 let selection = layers
                     .with(|l| l.iter().find(|l| l.clip_id == m.presence.clip_id).cloned())
                     .and_then(|l| outline(session, &l, size, zoom))
-                    .map(|(style, _)| {
-                        let style = format!("{style} border-color: {}", m.color);
+                    .map(|outline| {
+                        let style = format!("{} border-color: {}", outline.style(), m.color);
                         view! { <div class="their-selection" style=style></div> }
                     });
                 let pointer = m.presence.pointer.map(|(x, y)| {
