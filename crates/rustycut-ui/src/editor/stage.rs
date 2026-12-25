@@ -255,6 +255,8 @@ fn VisualClip(
             format!("clip-path: inset({top}% {right}% {bottom}% {left}%);")
         };
         let flip = |on: bool| if on { -1.0 } else { 1.0 };
+        // Chromium does not draw anything without a size, and sometimes forgets to do it later.
+        let scale = l.scale.max(0.001);
         format!(
             "z-index: {order}; left: {}px; top: {}px; width: {}px; height: {}px; opacity: {}; \
              transform: translate(-50%, -50%) rotate({}deg) scale({}, {}); mix-blend-mode: {}; {visible}",
@@ -264,8 +266,8 @@ fn VisualClip(
             ch,
             l.opacity,
             l.rotation,
-            l.scale * flip(t.flip_h),
-            l.scale * flip(t.flip_v),
+            scale * flip(t.flip_h),
+            scale * flip(t.flip_v),
             css_blend(clip.effects.blend),
         )
     };

@@ -371,6 +371,26 @@ def test_a_wide_video_in_a_short_can_be_scaled(browser: Browser, video: Path, ph
     assert errors == []
 
 
+def test_a_template_can_be_exported_without_any_files(browser: Browser):
+    page, errors = open_page(browser)
+    sign_in(page)
+    page.get_by_role("button", name="New project").click()
+    page.get_by_label("Name").fill("Listicle")
+    page.get_by_role("button", name="Three things").click()
+    page.get_by_role("button", name="Create").click()
+    expect(page.locator(".clip.shape")).to_have_count(4)
+    page.locator(".clip", has_text="3 things").click()
+    page.locator("textarea[aria-label=Text]").fill("3 tips")
+    page.get_by_role("button", name="Export").first.click()
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_label("Quality").select_option("draft")
+    dialog.get_by_role("button", name="Export").click()
+    with page.expect_download(timeout=120_000) as download:
+        dialog.get_by_role("link", name="Download").click(timeout=120_000)
+    assert download.value.suggested_filename == "Listicle.mp4"
+    assert errors == []
+
+
 def test_passwords_can_be_changed_and_reset(browser: Browser):
     page, errors = open_page(browser)
     sign_in(page)

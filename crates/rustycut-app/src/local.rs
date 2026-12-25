@@ -8,7 +8,8 @@ use rustycut::render::{self, ExportOptions, Rendered};
 use rustycut::versions::Version;
 use rustycut::workspace::Workspace;
 use rustycut::{
-    Asset, AssetKind, Command, Project, ProjectKind, publish as server, skills, transcribe,
+    Asset, AssetKind, Command, Project, ProjectKind, publish as server, skills, templates,
+    transcribe,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -191,10 +192,15 @@ pub async fn create_project(
     parent: String,
     name: String,
     kind: ProjectKind,
+    template: Option<String>,
 ) -> Reply<String> {
     in_background(app, move |_, _| {
         let path = Path::new(&parent).join(folder_name(&name));
-        Workspace::create(&path, &name, kind).map_err(text)?;
+        let mut ws = Workspace::create(&path, &name, kind).map_err(text)?;
+        if let Some(template) = template.as_deref().and_then(templates::find) {
+            let filled = ws.project().change_into(&template.project(&name));
+            ws.apply(filled).map_err(text)?;
+        }
         Ok(path.to_string_lossy().into_owned())
     })
     .await

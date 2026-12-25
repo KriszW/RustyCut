@@ -93,10 +93,15 @@ pub async fn pick_folder() -> Result<Option<String>, String> {
 }
 
 /// Creates a folder for the project inside `parent` and returns its path.
-pub async fn create_project(parent: &str, name: &str, kind: ProjectKind) -> Result<String, String> {
+pub async fn create_project(
+    parent: &str,
+    name: &str,
+    kind: ProjectKind,
+    template: Option<&str>,
+) -> Result<String, String> {
     invoke(
         "create_project",
-        json!({"parent": parent, "name": name, "kind": kind}),
+        json!({"parent": parent, "name": name, "kind": kind, "template": template}),
     )
     .await
 }

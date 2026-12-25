@@ -9,6 +9,7 @@ use crate::{App, Route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rustycut::ProjectKind;
+use rustycut::templates::{self, TEMPLATES, Template};
 use serde_json::json;
 
 fn kind_icon(kind: ProjectKind) -> Icon {
@@ -65,6 +66,13 @@ pub fn Home() -> impl IntoView {
             .with(|a| a.as_ref().is_some_and(|a| a.user.is_admin))
     };
 
+    // Nothing until the lists have arrived.
+    let (on_computer, on_server) = (RwSignal::new(None::<usize>), RwSignal::new(None::<usize>));
+    let is_new = move || {
+        let empty = |shown: bool, count: Option<usize>| !shown || count == Some(0);
+        let (local, server) = (app.local.get(), app.account.get().is_some());
+        (local || server) && empty(local, on_computer.get()) && empty(server, on_server.get())
+    };
     view! {
         <header class="topbar">
             <strong class="brand">"RustyCut"</strong>
@@ -137,11 +145,14 @@ pub fn Home() -> impl IntoView {
                     "New project"
                 </button>
             </div>
+            <Show when=is_new>
+                <FirstSteps creating />
+            </Show>
             <Show when=move || app.local.get()>
-                <LocalProjects />
+                <LocalProjects count=on_computer />
             </Show>
             {move || {
-                app.account.get().map(|account| view! { <CloudProjects account /> })
+                app.account.get().map(|account| view! { <CloudProjects account count=on_server /> })
             }}
             <Show when=move || !app.local.get() && app.account.get().is_none()>
                 <div class="empty">
@@ -196,9 +207,82 @@ fn ProjectCard(
     }
 }
 
+/// For somebody who has no projects yet.
 #[component]
-fn LocalProjects() -> impl IntoView {
+fn FirstSteps(creating: RwSignal<bool>) -> impl IntoView {
+    let app = expect_context::<App>();
+    let toasts = expect_context::<Toasts>();
+    let busy = RwSignal::new(false);
+    let open_example = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            let start = Start {
+                name: "Example".into(),
+                kind: ProjectKind::Vertical,
+                template: templates::find(templates::EXAMPLE),
+            };
+            let made = start
+                .create(app, app.account.get_untracked().is_some())
+                .await;
+            busy.try_set(false);
+            match made {
+                Ok(Some(route)) => route.go(),
+                Ok(None) => {}
+                Err(e) => toasts.error(e),
+            }
+        });
+    };
+    let steps = [
+        (
+            Icon::Upload,
+            "Add your files",
+            "Videos, pictures and music. Everything stays with you.",
+        ),
+        (
+            Icon::Split,
+            "Cut them together",
+            "By hand, automatically, or by telling the assistant what you want.",
+        ),
+        (
+            Icon::Export,
+            "Export the video",
+            "For YouTube, Shorts, Reels and TikTok, or as a GIF.",
+        ),
+    ];
+    view! {
+        <section class="first-steps" aria-labelledby="first-title">
+            <h2 id="first-title">"Make your first video"</h2>
+            <ol>
+                {steps
+                    .map(|(icon, title, text)| {
+                        view! {
+                            <li>
+                                <IconView icon />
+                                <strong>{title}</strong>
+                                <span>{text}</span>
+                            </li>
+                        }
+                    })
+                    .collect_view()}
+            </ol>
+            <div class="button-row">
+                <button class="button primary" on:click=move |_| creating.set(true)>
+                    <IconView icon=Icon::Add />
+                    "Start your own"
+                </button>
+                <button class="button" on:click=open_example disabled=busy>
+                    <IconView icon=Icon::Play />
+                    "Open the example"
+                </button>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn LocalProjects(count: RwSignal<Option<usize>>) -> impl IntoView {
     let projects = RwSignal::new(None::<Vec<RecentProject>>);
+    Effect::new(move |_| count.set(projects.with(|p| p.as_ref().map(Vec::len))));
     spawn_local(async move {
         projects.try_set(Some(desktop::recent_projects().await.unwrap_or_default()));
     });
@@ -221,7 +305,7 @@ fn LocalProjects() -> impl IntoView {
             </ul>
             <Show when=move || projects.get().is_some_and(|p| p.is_empty())>
                 <p class="muted">
-                    "No projects yet. A project is a folder, and all media inside it belongs to the project."
+                    "Nothing here yet. A project is a folder, and all media inside it belongs to the project."
                 </p>
             </Show>
         </section>
@@ -229,11 +313,12 @@ fn LocalProjects() -> impl IntoView {
 }
 
 #[component]
-fn CloudProjects(account: api::Account) -> impl IntoView {
+fn CloudProjects(account: api::Account, count: RwSignal<Option<usize>>) -> impl IntoView {
     let toasts = expect_context::<Toasts>();
     let app = expect_context::<App>();
     let account = StoredValue::new(account);
     let projects = RwSignal::new(None::<Vec<ProjectSummary>>);
+    Effect::new(move |_| count.set(projects.with(|p| p.as_ref().map(Vec::len))));
     let trash = RwSignal::new(Vec::<DeletedProject>::new());
     let doomed = RwSignal::new(None::<ProjectSummary>);
     let confirming = RwSignal::new(false);
@@ -310,7 +395,7 @@ fn CloudProjects(account: api::Account) -> impl IntoView {
                     </For>
                 </ul>
                 <Show when=move || projects.get().is_some_and(|p| p.is_empty())>
-                    <p class="muted">"No projects yet."</p>
+                    <p class="muted">"Nothing here yet."</p>
                 </Show>
             </Show>
             <Show when=move || !trash.with(Vec::is_empty)>
@@ -421,6 +506,34 @@ fn Trash(
     }
 }
 
+/// What a new project should be.
+struct Start {
+    name: String,
+    kind: ProjectKind,
+    template: Option<&'static Template>,
+}
+
+impl Start {
+    /// Returns nothing if the user did not choose a folder.
+    async fn create(self, app: App, on_server: bool) -> Result<Option<Route>, String> {
+        let account = app.account.get_untracked().filter(|_| on_server);
+        if let Some(account) = account {
+            let mut body = json!({"name": self.name, "kind": self.kind});
+            if let Some(template) = self.template {
+                body["document"] = json!(template.project(self.name));
+            }
+            let made: ProjectSummary = account.post("/projects", body).await?;
+            return Ok(Some(Route::Cloud(made.id)));
+        }
+        let Some(parent) = desktop::pick_folder().await? else {
+            return Ok(None);
+        };
+        let template = self.template.map(|t| t.id);
+        let path = desktop::create_project(&parent, &self.name, self.kind, template).await?;
+        Ok(Some(Route::Local(path)))
+    }
+}
+
 #[component]
 fn NewProject(open: RwSignal<bool>) -> impl IntoView {
     let app = expect_context::<App>();
@@ -428,6 +541,12 @@ fn NewProject(open: RwSignal<bool>) -> impl IntoView {
     let name = RwSignal::new(String::new());
     let kind = RwSignal::new(ProjectKind::Vertical);
     let on_server = RwSignal::new(false);
+    // Its id, or empty to begin with nothing.
+    let template = RwSignal::new("");
+    Effect::new(move |_| {
+        kind.track();
+        template.set("");
+    });
     let busy = RwSignal::new(false);
     let both = move || app.local.get() && app.account.get().is_some();
 
@@ -435,25 +554,13 @@ fn NewProject(open: RwSignal<bool>) -> impl IntoView {
         ev.prevent_default();
         busy.set(true);
         spawn_local(async move {
-            let (title, kind) = (name.get_untracked(), kind.get_untracked());
-            let account = app.account.get_untracked();
-            let server = !app.local.get_untracked() || on_server.get_untracked();
-            let result = match account.filter(|_| server) {
-                Some(account) => account
-                    .post::<ProjectSummary>("/projects", json!({"name": title, "kind": kind}))
-                    .await
-                    .map(|p| Some(Route::Cloud(p.id))),
-                None => {
-                    async {
-                        let Some(parent) = desktop::pick_folder().await? else {
-                            return Ok(None);
-                        };
-                        let path = desktop::create_project(&parent, &title, kind).await?;
-                        Ok(Some(Route::Local(path)))
-                    }
-                    .await
-                }
+            let start = Start {
+                name: name.get_untracked(),
+                kind: kind.get_untracked(),
+                template: templates::find(template.get_untracked()),
             };
+            let server = !app.local.get_untracked() || on_server.get_untracked();
+            let result = start.create(app, server).await;
             busy.try_set(false);
             match result {
                 Ok(Some(route)) => {
@@ -493,6 +600,36 @@ fn NewProject(open: RwSignal<bool>) -> impl IntoView {
                     <legend>"What are you making?"</legend>
                     {choice(ProjectKind::Vertical, "Short", "9:16 for Shorts, Reels and TikTok")}
                     {choice(ProjectKind::Horizontal, "Video", "16:9 for YouTube and everything else")}
+                </fieldset>
+                <fieldset class="stack">
+                    <legend>"Start with"</legend>
+                    <div class="chips">
+                        {move || {
+                            let fitting = TEMPLATES
+                                .iter()
+                                .filter(|t| t.kind == kind.get() && t.id != templates::EXAMPLE)
+                                .map(|t| (t.id, t.name));
+                            [("", "Nothing")]
+                                .into_iter()
+                                .chain(fitting)
+                                .map(|(id, name)| {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="chip"
+                                            aria-pressed=move || (template.get() == id).to_string()
+                                            on:click=move |_| template.set(id)
+                                        >
+                                            {name}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                    <p class="muted">
+                        {move || templates::find(template.get()).map_or("An empty timeline", |t| t.text)}
+                    </p>
                 </fieldset>
                 <Show when=both>
                     <label class="check">

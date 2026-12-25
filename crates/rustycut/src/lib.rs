@@ -12,6 +12,7 @@ pub mod model;
 pub mod replica;
 pub mod skills;
 pub mod svg;
+pub mod templates;
 pub mod versions;
 
 #[cfg(feature = "native")]

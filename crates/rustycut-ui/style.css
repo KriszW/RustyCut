@@ -412,6 +412,14 @@ progress {
   color: #cbd5e1;
 }
 
+.hint small {
+  color: #cbd5e1;
+}
+
+.hint .field {
+  width: 100%;
+}
+
 .hint {
   display: grid;
   justify-items: start;
@@ -569,6 +577,45 @@ progress {
   gap: 8px;
 }
 
+.first-steps {
+  gap: 20px !important;
+  padding: 24px;
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  background: linear-gradient(140deg, rgb(236 72 153 / 0.16), transparent 45%), var(--color-card);
+}
+
+.first-steps h2 {
+  font-size: 20px;
+}
+
+.first-steps ol {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 20px;
+}
+
+.first-steps li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 12px;
+}
+
+.first-steps li .icon {
+  grid-row: 1 / 3;
+  width: 40px;
+  height: 40px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--color-raised);
+  color: var(--color-primary-text);
+}
+
+.first-steps li span:last-child {
+  color: var(--color-muted-foreground);
+}
+
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
@@ -675,8 +722,9 @@ progress {
   gap: 10px;
 }
 
-.choices legend {
+.dialog legend {
   margin-bottom: 6px;
+  padding: 0;
   font-weight: 550;
 }
 

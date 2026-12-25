@@ -522,9 +522,9 @@ fn Skills(open: RwSignal<bool>, all_skills: Memo<Vec<Skill>>) -> impl IntoView {
 /// What to expect from a speech model.
 fn describe(model: &api::SpeechModel) -> String {
     let text = match model.id.as_str() {
-        "base" => "Fast, but only good at English",
-        "small" => "Balanced, for all languages",
-        "large-v3-turbo" => "Most accurate, takes the longest",
+        "base" => "Fast, for English",
+        "small" => "Balanced",
+        "large-v3-turbo" => "Most accurate",
         other => other,
     };
     if model.installed {
@@ -602,6 +602,9 @@ pub fn SpeechModel() -> impl IntoView {
                         </option>
                     </For>
                 </select>
+                <small>
+                    "The more accurate it is, the longer it takes. The fast one is only good at English."
+                </small>
             </label>
             <Show when=move || used() != Some(chosen.get())>
                 <button type="button" class="button small" disabled=busy on:click=use_it>
