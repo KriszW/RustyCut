@@ -52,21 +52,14 @@ jobs:
         env:
           RUSTYCUT_RENDERER: gpu
 
-  # The graphics of Apple, and the driver of Windows that imitates a graphics card.
+  # With the driver of Windows that imitates a graphics card.
   graphics:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
-      - if: runner.os == 'macOS'
-        run: brew install --quiet ffmpeg
-      - if: runner.os == 'Windows'
-        run: choco install ffmpeg-full --no-progress -y
+      - run: choco install ffmpeg-full --no-progress -y
       # One after the other, because a driver that gets stuck would otherwise not be found.
       - run: cargo test --locked -p rustycut --test media -- --test-threads=1
         env:
@@ -126,6 +119,14 @@ jobs:
             target/release/bundle/**/*.dmg
             target/release/bundle/**/*.deb
             target/release/bundle/**/*.AppImage
+      # The graphics of Apple. This is not a job of its own, because there are few machines for macOS.
+      - if: runner.os == 'macOS'
+        run: brew install --quiet ffmpeg
+      - if: runner.os == 'macOS'
+        run: cargo test --locked -p rustycut --test media -- --test-threads=1
+        timeout-minutes: 20
+        env:
+          RUSTYCUT_RENDERER: gpu
 
   mobile:
     if: inputs.mobile || github.event_name == 'schedule'
