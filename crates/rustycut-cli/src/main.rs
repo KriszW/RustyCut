@@ -322,7 +322,7 @@ fn run(command: Cmd) -> Result<()> {
             }
             print(json!(answer));
         }
-        Cmd::CheckAssistant => LlmConfig::from_env().check()?,
+        Cmd::CheckAssistant => assistant::check(&LlmConfig::from_env())?,
         Cmd::Skills => print(json!(rustycut::skills::installed())),
         Cmd::Probe { file, relative } => {
             let relative = relative.unwrap_or_else(|| {

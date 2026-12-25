@@ -1,10 +1,13 @@
 //! Edits a project from natural language, using any server with an OpenAI-compatible chat API.
 
 use crate::command::Command;
+use crate::evaluate::{layers_at, natural_size};
 use crate::llm::{self, LlmConfig};
-use crate::media::{Error, Result, other};
-use crate::model::Ms;
+use crate::media::{Error, Result, io_err, other};
+use crate::model::{Clip, ClipContent, Ms, Project, TrackKind};
+use crate::render;
 use crate::skills;
+use crate::speaker;
 use crate::workspace::{self, ToolOutput, Workspace};
 use resvg::tiny_skia::Pixmap;
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,9 @@ const MAX_ROUNDS: usize = 16;
 /// Takes too long for a chat.
 const EXPORT: &str = "export_video";
 const LOOK: &str = "preview_frame";
+/// In sequences with more clips, the model only gets to know those around the playhead at first.
+const MANY_CLIPS: usize = 60;
+const AROUND_MS: Ms = 30_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatTurn {
@@ -45,6 +51,35 @@ pub struct AssistantReply {
     pub assets: Vec<crate::Asset>,
 }
 
+fn tools(can_look: bool) -> Vec<Value> {
+    workspace::specs()
+        .into_iter()
+        .filter(|t| t.name != EXPORT && (can_look || t.name != LOOK))
+        .map(|t| {
+            json!({"type": "function", "function": {
+                "name": t.name, "description": t.description, "parameters": t.input_schema,
+            }})
+        })
+        .collect()
+}
+
+/// Asks for a short answer the way the assistant does, so that wrong settings are found right away.
+/// That includes models that cannot use tools or do not remember enough.
+pub fn check(config: &LlmConfig) -> Result<()> {
+    if !config.is_complete() {
+        return other("enter the address of the server and the name of the model");
+    }
+    let question = "This is a test. Do not use a tool. Answer with the word ok.";
+    let content = if config.pictures {
+        let grey = llm::image(&[128; 3 * 32 * 32], 32, 32)?;
+        json!([{"type": "text", "text": question}, grey])
+    } else {
+        json!(question)
+    };
+    let message = json!({"role": "user", "content": content});
+    config.chat(&[message], &tools(config.pictures)).map(|_| ())
+}
+
 /// Plans edits on a copy of the project. The caller applies the returned command.
 pub fn run(
     workspace: &Workspace,
@@ -59,6 +94,18 @@ pub fn run(
     let seq = scratch.sequence(&request.sequence_id)?;
     let available = scratch.skills();
     let (skill, message) = skills::split_invocation(&request.message, &available);
+    let clips: usize = seq.tracks.iter().map(|t| t.clips.len()).sum();
+    let (range, only) = if clips > MANY_CLIPS {
+        let at = request.playhead_ms;
+        (
+            at - AROUND_MS..at + AROUND_MS,
+            format!(
+                " (only what is near the playhead; use get_sequence to see more of its {clips} clips)"
+            ),
+        )
+    } else {
+        (0..Ms::MAX, String::new())
+    };
     let mut system = format!(
         "You are the editing assistant inside the video editor RustyCut. Make the changes the \
 user asks for with the tools, then answer in one or two short sentences in the user's language. \
@@ -70,9 +117,10 @@ overview matches the request, read it with use_skill before you start, and follo
 user asks for something else.\n\
 Times are milliseconds. Positions x and y are offsets from the centre as a fraction of the \
 canvas, so y 0.35 is near the bottom. Clips on one track cannot overlap; put overlays on a higher \
-track.\n\nProject: {}\n\nCurrent sequence: {}\n\nPlayhead: {} ms. Selected clip: {}.",
+track. Settings with their usual value are left out.\n\nProject: {}\n\n\
+Current sequence{only}: {}\n\nPlayhead: {} ms. Selected clip: {}.",
         workspace::overview(&scratch),
-        json!(seq),
+        workspace::describe(seq, range),
         request.playhead_ms,
         if request.clip_id.is_empty() {
             "none"
@@ -97,6 +145,11 @@ track.\n\nProject: {}\n\nCurrent sequence: {}\n\nPlayhead: {} ms. Selected clip:
 you decide anything that depends on what can be seen, and check the result of visual changes. A \
 few pictures are enough."
         ));
+    } else {
+        system.push_str(
+            "\n\nYou cannot see or hear the video. You only know what is written here and what is \
+said in it. If an answer needs more than that, say so instead of guessing.",
+        );
     }
     let mut messages = vec![json!({"role": "system", "content": system})];
     for turn in request.history.iter().rev().take(20).rev() {
@@ -108,16 +161,11 @@ few pictures are enough."
         messages.push(json!({"role": role, "content": turn.content}));
     }
     messages.push(json!({"role": "user", "content": message}));
-    let mut tools: Vec<Value> = workspace::specs()
-        .into_iter()
-        .filter(|t| t.name != EXPORT && (can_look || t.name != LOOK))
-        .map(|t| {
-            json!({"type": "function", "function": {
-                "name": t.name, "description": t.description, "parameters": t.input_schema,
-            }})
-        })
-        .collect();
+    let mut tools = tools(can_look);
 
+    // How many edits there were when the model last saw the video.
+    let mut seen = 0;
+    let mut was_shown = false;
     for _ in 0..MAX_ROUNDS {
         let answer = match config.chat(&messages, &tools) {
             Err(_) if forget_pictures(&mut messages) => {
@@ -129,6 +177,26 @@ few pictures are enough."
             answer => answer?,
         };
         let calls = answer["tool_calls"].as_array().cloned().unwrap_or_default();
+        // Models like to claim that everything is right without having looked.
+        if calls.is_empty() && can_look && !was_shown {
+            was_shown = true;
+            let moment = changed_moment(scratch.project(), &scratch.log()[seen..]);
+            let covered = moment
+                .as_ref()
+                .and_then(|m| covered_faces(&scratch, m).ok());
+            let covered = covered.flatten().unwrap_or_default();
+            let shown = moment.map(|args| workspace::call(&mut scratch, LOOK, args));
+            if let Some(Ok(ToolOutput::Png(png))) = shown {
+                let question = "This is what the video looks like now. Compare it with what I asked \
+for: Is everything in the right place and easy to read? Does a text cover a face or something else \
+that matters? If so, correct it by calling a tool; saying it is not enough. Then answer me again, \
+without mentioning this check.";
+                messages.push(answer);
+                let text = json!({"type": "text", "text": format!("{question}{covered}")});
+                messages.push(json!({"role": "user", "content": [text, picture(&png)?]}));
+                continue;
+            }
+        }
         if calls.is_empty() {
             let (mut edits, mut assets) = (Vec::new(), Vec::new());
             for edit in scratch.take_log() {
@@ -166,6 +234,7 @@ few pictures are enough."
             let content = match outcome {
                 Ok(ToolOutput::Json(v)) => v.to_string(),
                 Ok(ToolOutput::Png(png)) => {
+                    seen = scratch.log().len();
                     let text = format!("Picture {}:", pictures.len() / 2 + 1);
                     let note = format!("{text} see the next message.");
                     pictures.push(json!({"type": "text", "text": text}));
@@ -184,16 +253,111 @@ few pictures are enough."
     other("the assistant needed too many steps; try a smaller request")
 }
 
-fn picture(png: &[u8]) -> Result<Value> {
+/// The middle of the clip in the picture that was changed last, as arguments for [`LOOK`].
+fn changed_moment(project: &Project, edits: &[Command]) -> Option<Value> {
+    fn clips<'a>(edit: &'a Command, ids: &mut Vec<&'a str>) {
+        match edit {
+            Command::Batch { commands, .. } => commands.iter().for_each(|c| clips(c, ids)),
+            Command::AddClip { clip, .. } => ids.push(&clip.id),
+            Command::AddTrack { track, .. } => ids.extend(track.clips.iter().map(|c| &*c.id)),
+            Command::SetTransform { clip_id, .. }
+            | Command::SetEffects { clip_id, .. }
+            | Command::SetKey { clip_id, .. }
+            | Command::SetMask { clip_id, .. }
+            | Command::SetText { clip_id, .. }
+            | Command::SetShape { clip_id, .. }
+            | Command::SetMedia { clip_id, .. }
+            | Command::SetKeyframes { clip_id, .. } => ids.push(clip_id),
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    edits.iter().for_each(|e| clips(e, &mut ids));
+    ids.iter().rev().find_map(|id| {
+        let (sequence, track, clip) = project.find_clip(id)?;
+        let at = clip.start_ms + clip.duration_ms / 2;
+        (track.kind == TrackKind::Visual).then(|| json!({"sequence_id": sequence.id, "at_ms": at}))
+    })
+}
+
+fn pixels(png: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     let picture =
         Pixmap::decode_png(png).map_err(|e| Error::Other(format!("cannot read a picture: {e}")))?;
     // Exported pictures are always solid.
-    let pixels: Vec<u8> = picture
-        .pixels()
+    let pixels = picture.pixels().iter();
+    let pixels = pixels.flat_map(|p| [p.red(), p.green(), p.blue()]);
+    Ok((pixels.collect(), picture.width(), picture.height()))
+}
+
+fn picture(png: &[u8]) -> Result<Value> {
+    let (pixels, width, height) = pixels(png)?;
+    llm::image(&pixels, width as u16, height as u16)
+}
+
+/// Small models overlook that a text is in front of a face, so it is measured as well.
+fn covered_faces(ws: &Workspace, moment: &Value) -> Result<Option<String>> {
+    let id = moment["sequence_id"].as_str().unwrap_or_default();
+    let at = moment["at_ms"].as_i64().unwrap_or_default();
+    let seq = ws.sequence(id)?;
+    let (w, h) = (seq.width as f64, seq.height as f64);
+    let texts: Vec<(&Clip, [f64; 4])> = layers_at(seq, at)
         .iter()
-        .flat_map(|p| [p.red(), p.green(), p.blue()])
+        .filter_map(|layer| {
+            let mut clips = seq.tracks.iter().flat_map(|t| &t.clips);
+            let clip = clips.find(|c| c.id == layer.clip_id)?;
+            let size = natural_size(ws.project(), seq, clip);
+            let half = (
+                size.0 * layer.scale / w / 2.0,
+                size.1 * layer.scale / h / 2.0,
+            );
+            let (x, y) = (layer.x + 0.5, layer.y + 0.5);
+            matches!(clip.content, ClipContent::Text(_))
+                .then_some((clip, [x - half.0, y - half.1, x + half.0, y + half.1]))
+        })
         .collect();
-    llm::image(&pixels, picture.width() as u16, picture.height() as u16)
+    if texts.is_empty() {
+        return Ok(None);
+    }
+    // Nobody can find a face behind a text.
+    let mut bare = seq.clone();
+    for track in &mut bare.tracks {
+        track.clips.retain(|c| c.media().is_some());
+    }
+    let file = tempfile::NamedTempFile::new().map_err(io_err("temporary file"))?;
+    render::frame(&ws.folder, ws.project(), &bare, at, 640, file.path())?;
+    let png = std::fs::read(file.path()).map_err(io_err("reading the picture"))?;
+    let (pixels, width, height) = pixels(&png)?;
+    let faces = speaker::faces_in(&pixels, width as usize, height as usize);
+    let covers = |t: &[f64; 4], f: &[f64; 4]| {
+        let width = (t[2].min(f[2]) - t[0].max(f[0])).max(0.0);
+        let height = (t[3].min(f[3]) - t[1].max(f[1])).max(0.0);
+        width * height > 0.08 * (f[2] - f[0]) * (f[3] - f[1])
+    };
+    let notes: Vec<String> = texts
+        .iter()
+        .flat_map(|(clip, text)| {
+            let hidden = faces.iter().filter(|face| covers(text, face));
+            hidden.map(|face| {
+                let half = (text[3] - text[1]) / 2.0 + 0.02;
+                // Further out, it would leave the picture.
+                let edge = 0.5 - half;
+                let (above, below) = (face[1] - 0.5 - half, face[3] - 0.5 + half);
+                let room = [(-edge, above), (below, edge)];
+                let room: Vec<String> = room
+                    .iter()
+                    .filter(|(from, to)| from < to)
+                    .map(|(from, to)| format!("between {from:.2} and {to:.2}"))
+                    .collect();
+                format!(
+                    "The text clip {} covers a face. There is room for it where its y is {}.",
+                    clip.id,
+                    room.join(" or ")
+                )
+            })
+        })
+        .collect();
+    let notes = notes.join(" ");
+    Ok((!notes.is_empty()).then(|| format!("\n\nMeasured in the picture: {notes}")))
 }
 
 /// Replaces all pictures with a note. Returns false if there were none.

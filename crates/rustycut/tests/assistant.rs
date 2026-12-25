@@ -160,6 +160,72 @@ fn the_assistant_looks_at_the_video_only_if_it_may() {
     assert!(color[0] > 240 && color[1] < 15, "{color:?}");
 }
 
+#[test]
+fn the_assistant_is_shown_what_it_did_before_it_can_finish() {
+    let (_dir, ws) = workspace();
+    let track = &ws.project().sequences[0].tracks[0].id;
+    let clip = |id: &str| json!({"id": id, "start_ms": 0, "duration_ms": 900, "content": {"type": "text"}});
+    let (mut config, requests) = fake_llm(vec![
+        call("add_clip", json!({"track_id": track, "clip": clip("a")})),
+        say("It is at the top."),
+        call(
+            "set_transform",
+            json!({"clip_id": "a", "patch": {"y": -0.4}}),
+        ),
+        say("Now it is at the top."),
+    ]);
+    config.pictures = true;
+    let answer = assistant::run(&ws, &config, &ask("a text at the top")).unwrap();
+    assert_eq!(answer.reply, "Now it is at the top.");
+    let Some(Command::Batch { commands, .. }) = answer.command else {
+        panic!("no edit");
+    };
+    assert_eq!(commands.len(), 2);
+    let requests: Vec<Value> = requests.iter().collect();
+    let shown = requests[2]["messages"].as_array().unwrap().last().unwrap();
+    assert!(shown["content"][1]["image_url"].is_object());
+    // Once is enough, so there is no fifth request.
+    assert_eq!(requests.len(), 4);
+}
+
+#[test]
+fn a_text_in_front_of_a_face_is_noticed() {
+    let (dir, mut ws) = workspace();
+    let face = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/face.jpg");
+    std::fs::copy(face, dir.path().join("face.jpg")).unwrap();
+    ws.rescan().unwrap();
+    let asset = ws.project().assets[0].id.clone();
+    let tracks: Vec<String> = ws.project().sequences[0]
+        .tracks
+        .iter()
+        .map(|t| t.id.clone())
+        .collect();
+    let clip = |content: Value| json!({"id": content["type"], "start_ms": 0, "duration_ms": 900, "content": content});
+    for (track, content) in [
+        (&tracks[0], json!({"type": "media", "asset_id": asset})),
+        (&tracks[1], json!({"type": "text", "text": "Hello there"})),
+    ] {
+        let add = json!({"op": "add_clip", "track_id": track, "clip": clip(content)});
+        ws.apply(serde_json::from_value(add).unwrap()).unwrap();
+    }
+    let (mut config, requests) = fake_llm(vec![
+        call(
+            "set_transform",
+            json!({"clip_id": "text", "patch": {"y": 0.0}}),
+        ),
+        say("Done."),
+        say("Done."),
+    ]);
+    config.pictures = true;
+    assistant::run(&ws, &config, &ask("centre it")).unwrap();
+    let last = requests.iter().last().unwrap();
+    let note = last["messages"].as_array().unwrap().last().unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(note.contains("The text clip text covers a face"), "{note}");
+}
+
 fn decode(base64: &str) -> Vec<u8> {
     let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let value = |c| digits.iter().position(|&d| d == c).unwrap() as u32;
@@ -196,9 +262,9 @@ fn wrong_settings_are_found_by_a_test() {
         json!({"error": "model 'fake' does not support tools"}),
     ]);
     config.pictures = true;
-    config.check().unwrap();
+    assistant::check(&config).unwrap();
     assert!(requests.recv().unwrap()["messages"][0]["content"][1]["image_url"].is_object());
-    let error = config.check().unwrap_err().to_string();
+    let error = assistant::check(&config).unwrap_err().to_string();
     assert!(error.contains("does not support tools"), "{error}");
 }
 

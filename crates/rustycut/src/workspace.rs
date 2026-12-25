@@ -100,6 +100,11 @@ impl Workspace {
         &self.project
     }
 
+    /// The edits that were made since the log was taken.
+    pub fn log(&self) -> &[Command] {
+        &self.log
+    }
+
     pub fn take_log(&mut self) -> Vec<Command> {
         std::mem::take(&mut self.log)
     }
@@ -329,6 +334,10 @@ const INTERNAL: &[&str] = &[
 struct SequenceArgs {
     /// Empty for the main sequence.
     sequence_id: String,
+    /// Only clips after this time. Useful for long videos.
+    from_ms: Option<Ms>,
+    /// Only clips before this time.
+    to_ms: Option<Ms>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -378,6 +387,64 @@ fn schema_of<T: JsonSchema>() -> Value {
     schema
 }
 
+/// Everything that is said about the tools is sent to the model again with every step. Without this,
+/// the same description of a clip would be in there three times and be more than half of it.
+fn shorten(tool: &str, schema: &mut Value) {
+    fn drop_noise(schema: &mut Value) {
+        match schema {
+            Value::Object(o) => {
+                // Whether a number has 64 bits does not matter to anybody.
+                if o.get("format").is_some_and(Value::is_string) {
+                    o.remove("format");
+                }
+                if o.get("default").is_some_and(Value::is_object) {
+                    o.remove("default");
+                }
+                o.values_mut().for_each(drop_noise);
+            }
+            Value::Array(all) => all.iter_mut().for_each(drop_noise),
+            _ => {}
+        }
+    }
+    drop_noise(schema);
+    let mut refer = |path: &str, text: &str| {
+        if let Some(part) = schema.pointer_mut(path) {
+            let kind = part["type"].clone();
+            *part = json!({"description": text});
+            // Lists stay lists, but most settings can also be left out.
+            if kind.is_string() {
+                part["type"] = kind;
+            }
+        }
+    };
+    match tool {
+        "add_sequence" => refer(
+            "/properties/sequence/properties/tracks/items",
+            "A track in the form that add_track takes.",
+        ),
+        "add_track" => refer(
+            "/properties/track/properties/clips/items",
+            "A clip in the form that add_clip takes.",
+        ),
+        "add_clip" => {
+            for (field, setter) in [
+                ("transform", "patch of set_transform"),
+                ("effects", "patch of set_effects"),
+                ("audio", "patch of set_audio"),
+                ("key", "key of set_key"),
+                ("mask", "mask of set_mask"),
+                ("transition", "transition of set_transition"),
+                ("exit", "exit of set_exit"),
+                ("keyframes", "keyframes of set_keyframes"),
+            ] {
+                let path = format!("/properties/clip/properties/{field}");
+                refer(&path, &format!("The same as {setter}."));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// One tool for every variant of an enum. `tag` is the field that holds the name of the variant.
 fn variants_of<T: JsonSchema>(tag: &str) -> Vec<ToolSpec> {
     let schema = schema_of::<T>();
@@ -390,6 +457,7 @@ fn variants_of<T: JsonSchema>(tag: &str) -> Vec<ToolSpec> {
                 return None;
             }
             let description = v["description"].as_str().unwrap_or(&name).to_string();
+            shorten(&name, &mut v);
             let o = v.as_object_mut()?;
             o.remove("description");
             o["properties"].as_object_mut()?.remove(tag);
@@ -421,7 +489,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         tool(
             "get_sequence",
-            "All tracks and clips of one sequence with their exact settings.",
+            "All tracks and clips of one sequence with their exact settings. Settings with their usual value are left out.",
             schema_of::<SequenceArgs>(),
         ),
         tool(
@@ -512,6 +580,80 @@ pub fn overview(ws: &Workspace) -> Value {
     })
 }
 
+/// Ids of everything that an edit added, in the order in which it was described.
+fn new_ids(command: &Command) -> Vec<&str> {
+    fn track(t: &Track) -> Vec<&str> {
+        let clips = t.clips.iter().map(|c| c.id.as_str());
+        [t.id.as_str()].into_iter().chain(clips).collect()
+    }
+    match command {
+        Command::Batch { commands, .. } => commands.iter().flat_map(new_ids).collect(),
+        Command::AddClip { clip, .. } => vec![&clip.id],
+        Command::AddTrack { track: t, .. } => track(t),
+        Command::AddSequence { sequence, .. } => [sequence.id.as_str()]
+            .into_iter()
+            .chain(sequence.tracks.iter().flat_map(track))
+            .collect(),
+        Command::AddMarker { marker, .. } => vec![&marker.id],
+        Command::SplitClip { new_clip_id, .. } => vec![new_clip_id],
+        _ => Vec::new(),
+    }
+}
+
+/// A sequence with the clips in a range of time, without settings that have their usual value.
+pub fn describe(seq: &Sequence, range: std::ops::Range<Ms>) -> Value {
+    fn drop_usual(value: &mut Value, usual: &Value) {
+        let (Some(o), Some(usual)) = (value.as_object_mut(), usual.as_object()) else {
+            return;
+        };
+        o.retain(|name, v| {
+            let Some(usual) = usual.get(name) else {
+                return true;
+            };
+            drop_usual(v, usual);
+            v != usual && v.as_object().is_none_or(|o| !o.is_empty())
+        });
+    }
+    let usual = |content: ClipContent| {
+        let mut usual = json!(Clip::new(-1, -1, content));
+        usual["content"]
+            .as_object_mut()
+            .map(|content| content.remove("type"));
+        usual
+    };
+    let texts = usual(ClipContent::Text(TextProps {
+        // Always shown, whatever it says.
+        text: String::new(),
+        ..Default::default()
+    }));
+    let shapes = usual(ClipContent::Shape(ShapeProps::default()));
+    let media = usual(ClipContent::Media(MediaProps::default()));
+    let mut shown = json!(seq);
+    for (track, value) in seq
+        .tracks
+        .iter()
+        .zip(shown["tracks"].as_array_mut().into_iter().flatten())
+    {
+        let clips = track.clips.iter();
+        let near = clips.filter(|c| c.start_ms < range.end && c.end_ms() > range.start);
+        value["clips"] = near
+            .map(|clip| {
+                let mut value = json!(clip);
+                drop_usual(
+                    &mut value,
+                    match &clip.content {
+                        ClipContent::Text(_) => &texts,
+                        ClipContent::Shape(_) => &shapes,
+                        ClipContent::Media(_) => &media,
+                    },
+                );
+                value
+            })
+            .collect();
+    }
+    shown
+}
+
 pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
     let done = |v: Value| Ok(ToolOutput::Json(v));
     match name {
@@ -522,7 +664,8 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
         "get_sequence" => {
             ws.reload_if_changed()?;
             let args: SequenceArgs = parse(args)?;
-            done(json!(ws.sequence(&args.sequence_id)?))
+            let range = args.from_ms.unwrap_or(0)..args.to_ms.unwrap_or(Ms::MAX);
+            done(describe(ws.sequence(&args.sequence_id)?, range))
         }
         "use_skill" => {
             ws.reload_if_changed()?;
@@ -631,7 +774,7 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             o.insert("op".into(), json!(name));
             let command: Command = serde_json::from_value(args)
                 .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
-            done(json!({"applied": ws.apply(command)?}))
+            done(json!({"applied": name, "new_ids": new_ids(&ws.apply(command)?)}))
         }
         _ => other(format!("unknown tool: {name}")),
     }
@@ -663,6 +806,39 @@ mod tests {
             assert!(tool.input_schema["properties"].get("tool").is_none());
         }
         assert!(find("remove_asset").is_none());
+        // Models on a home computer often cannot remember more than this and the project.
+        let letters: usize = specs
+            .iter()
+            .map(|s| s.name.len() + s.description.len() + s.input_schema.to_string().len())
+            .sum();
+        assert!(letters < 42_000, "{letters}");
+    }
+
+    #[test]
+    fn descriptions_only_contain_what_is_special() {
+        let mut seq = Sequence::new("s", ProjectKind::Vertical);
+        let text = TextProps {
+            text: "Text".into(),
+            color: "#ff0000".into(),
+            ..Default::default()
+        };
+        for start in [0, 5000, 9000] {
+            let mut clip = Clip::new(start, 1000, ClipContent::Text(text.clone()));
+            clip.id = format!("at{start}");
+            clip.transform.x = 0.25;
+            seq.tracks[0].clips.push(clip);
+        }
+        let shown = describe(&seq, 4000..9000);
+        assert_eq!(
+            shown["tracks"][0]["clips"],
+            json!([{
+                "id": "at5000", "start_ms": 5000, "duration_ms": 1000, "transform": {"x": 0.25},
+                "content": {"type": "text", "text": "Text", "color": "#ff0000"},
+            }])
+        );
+        // What is left out must not change anything.
+        let again: Sequence = serde_json::from_value(describe(&seq, 0..Ms::MAX)).unwrap();
+        assert_eq!(again, seq);
     }
 
     /// Built-in skills name tools and settings, which must keep existing.

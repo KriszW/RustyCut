@@ -34,25 +34,6 @@ impl LlmConfig {
         !self.base_url.is_empty() && !self.model.is_empty()
     }
 
-    /// Asks for an answer the way the assistant does, so that wrong settings are found right away.
-    pub fn check(&self) -> Result<()> {
-        if !self.is_complete() {
-            return other("enter the address of the server and the name of the model");
-        }
-        let question = "This is a test. Answer with the word ok.";
-        let nothing = json!({"type": "object", "properties": {}});
-        let tool = json!({"type": "function", "function": {
-            "name": "test", "description": "Does nothing. Do not use it.", "parameters": nothing,
-        }});
-        let message = if self.pictures {
-            let grey = image(&[128; 3 * 32 * 32], 32, 32)?;
-            json!({"role": "user", "content": [{"type": "text", "text": question}, grey]})
-        } else {
-            json!({"role": "user", "content": question})
-        };
-        self.chat(&[message], &[tool]).map(|_| ())
-    }
-
     /// Sends a conversation and returns the next message of the model.
     pub fn chat(&self, messages: &[Value], tools: &[Value]) -> Result<Value> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -61,17 +42,25 @@ impl LlmConfig {
             .build()
             .into();
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let mut request = agent.post(&url);
-        if !self.api_key.is_empty() {
-            request = request.header("Authorization", &format!("Bearer {}", self.api_key));
-        }
+        let send = |body: &Value| {
+            let mut request = agent.post(&url);
+            if !self.api_key.is_empty() {
+                request = request.header("Authorization", &format!("Bearer {}", self.api_key));
+            }
+            request
+                .send_json(body)
+                .map_err(|e| Error::Other(format!("cannot reach the LLM server: {e}")))
+        };
         let mut body = json!({"model": self.model, "messages": messages});
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
-        let mut response = request
-            .send_json(body)
-            .map_err(|e| Error::Other(format!("cannot reach the LLM server: {e}")))?;
+        let mut response = send(&body)?;
+        if response.status().is_server_error() {
+            // Ollama does this when the model wrote a tool call that is not valid. The next answer is
+            // usually better.
+            response = send(&body)?;
+        }
         let status = response.status();
         let body: Value = response
             .body_mut()

@@ -273,6 +273,23 @@ fn watch(
     Ok(found.into_iter().map(|(_, faces)| faces).collect())
 }
 
+/// Finds faces in a single picture with three bytes for each pixel. Returns the left, upper, right
+/// and lower edge as fractions of the picture.
+pub fn faces_in(picture: &[u8], width: usize, height: usize) -> Vec<[f64; 4]> {
+    let found = Detector::new().detect_rgb(picture, width, height, width * 3);
+    let Ok(found) = found else {
+        return Vec::new();
+    };
+    let faces = found.faces().iter().filter(|f| f.score >= MIN_SCORE);
+    faces
+        .map(|f| {
+            let (w, h) = (width as f64, height as f64);
+            let (x, y) = (f.x as f64 / w, f.y as f64 / h);
+            [x, y, x + f.width as f64 / w, y + f.height as f64 / h]
+        })
+        .collect()
+}
+
 fn faces(detector: &mut Detector, picture: &[u8], height: usize) -> Result<Vec<Face>> {
     let found = detector
         .detect_rgb(picture, WIDTH, height, WIDTH * 3)

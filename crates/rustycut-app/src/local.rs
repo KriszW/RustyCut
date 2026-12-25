@@ -512,7 +512,10 @@ pub fn save_llm_settings(app: AppHandle, settings: LlmConfig) -> Reply<()> {
 /// Asks the model for a short answer.
 #[tauri::command]
 pub async fn check_llm(app: AppHandle) -> Reply<()> {
-    in_background(app, |app, _| Settings::llm(app).check().map_err(text)).await
+    in_background(app, |app, _| {
+        assistant::check(&Settings::llm(app)).map_err(text)
+    })
+    .await
 }
 
 #[tauri::command]
