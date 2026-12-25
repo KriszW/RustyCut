@@ -196,7 +196,8 @@ class Person:
         self.count["added"] += 1
         added = f"n{self.number}x{self.count['added']}"
         self.own_clips.append(added)
-        start = LATER + (self.number * 1000 + self.count["added"] % 1000) * 1000 % 60_000_000
+        # Everybody has a place of their own, because clips must not overlap.
+        start = LATER + (self.number * 100 + self.count["added"] % 100) * 1000 % 60_000_000
         content = {"type": "text", "text": f"Added by person {self.number}", "size": 90}
         clip = {"id": added, "start_ms": start, "duration_ms": 1000, "content": content}
         return {"op": "add_clip", "track_id": "t0", "clip": clip}
