@@ -13,6 +13,8 @@ ROOT = Path(__file__).parents[1]
 CRATES = ("rustycut", "rustycut-app", "rustycut-cli", "rustycut-ui")
 PLACES = {
     "Cargo.toml": r'(?m)^version = "(.+)"$',
+    # Without it, the phone apps would keep an old version.
+    "crates/rustycut-app/tauri.conf.json": r'(?m)^  "version": "(.+)",$',
     "backend/pyproject.toml": r'(?m)^version = "(.+)"$',
     "backend/rustycut_server/__init__.py": r'__version__ = "(.+)"',
     "Cargo.lock": rf'(?m)^name = "(?:{"|".join(CRATES)})"\nversion = "(.+)"$',
