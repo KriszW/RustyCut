@@ -7,8 +7,11 @@ An AI-assisted video editor for desktop, web and phone, with a server you host y
   [Everything it can do](#editing).
 - **Say what you want:** the assistant edits with natural language and can use *skills*.
 - **Smart edit and Reels (preview):** build a first cut from raw footage, or find the best moments
-  of a long video. The results are normal sequences that you can keep editing.
+  of a long video by what is said in them. Reels follow the person who speaks. The results are
+  normal sequences that you can keep editing.
 - **Work together:** everybody sees each other's edits, selection and pointer live.
+- **Nothing gets lost:** earlier versions of every project, a trash, and undo that still works after
+  you closed it.
 - **Open for agents:** an MCP server and a command line do everything without a window.
 
 ## Editing
@@ -21,7 +24,7 @@ An AI-assisted video editor for desktop, web and phone, with a server you host y
 | **Motion** | Keyframes for position, scale, rotation, opacity and volume with 6 kinds of movement; 13 ways to enter and leave; ready-made zooms, pans, pulse and shake |
 | **Text** | 8 fonts, outline, shadow, box, spacing; typed, fading, rising and spoken words; highlight for the word that is being said; automatic captions in 5 styles; 9 shapes |
 | **Sound** | Volume, fades, detaching from video, voice recording, noise removal, clear voice, even loudness, music that gets quiet under speech |
-| **Clip tools** | Speed, reverse, freeze frame, stabilise, smooth slow motion, remove silences, split at scenes, mark beats, blurred background |
+| **Clip tools** | Speed, reverse, freeze frame, stabilise, smooth slow motion, remove silences, split at scenes, mark beats, blurred background, follow the speaker |
 | **Export** | MP4, WebM, GIF, MP3 and WAV, from 480p to 4K and 15 to 60 frames per second |
 
 Tools that calculate new media, such as *Reverse*, save it as a new file in the project. The original
@@ -50,7 +53,7 @@ docker compose up -d
 Open <http://localhost:8000> and **create the first account right away: it becomes the
 administrator.** Everybody else needs an invitation from that account.
 
-Settings are optional. Copy `.env.example` to `.env` to change the port or to set up the assistant.
+Settings are optional. Copy `.env.example` to `.env` to change the port or the limits.
 
 - **From other devices:** put a reverse proxy with HTTPS in front, for example Caddy with
   `reverse_proxy localhost:8000`. WebSockets have to be passed on. Plain HTTP is only
@@ -59,8 +62,22 @@ Settings are optional. Copy `.env.example` to `.env` to change the port or to se
 - **Update:** `git pull && docker compose up -d --build`. The database is updated automatically.
   Update the apps at the same time, because older ones may not understand a newer server.
 - **Size:** 4 cores and 4 GB of memory are enough for a team, including exports.
-- **Captions** need a speech model of 148 MB. The administrator can download it in the editor under
-  *Auto*. It runs on your server.
+- **Assistant:** the administrator chooses a language model with the gear on the start page. Any
+  server with the OpenAI chat format works. With Ollama, set `OLLAMA_CONTEXT_LENGTH` to 16384 or
+  more, because its default is too little.
+- **Captions** need a speech model, which runs on your server. The administrator can download it in
+  the editor under *Auto*. For languages other than English, choose at least the balanced one.
+- **Forgotten passwords:** the administrator creates a link for somebody under *People*. If it is the
+  administrator who cannot sign in, run
+  `docker compose exec app rustycut-reset-password name@example.com`.
+- **Deleted projects** stay in the trash of their owner for 30 days.
+
+### What leaves your server
+
+Only what you send to the language model, if you set one up: names, texts and what is said in a video
+when somebody uses the assistant or makes reels. Single pictures of the video are only sent if you
+allow it in the settings. Finding faces and writing down speech happen on your server. Speech models
+are downloaded from Hugging Face.
 
 ## Desktop app
 
@@ -68,6 +85,8 @@ Projects are folders. Every video, sound and picture you put into a folder belon
 the edit itself is in `project.rustycut`. The app needs FFmpeg 7 or newer on the `PATH`, or next to
 the program. Captions also need an FFmpeg build with Whisper (on Windows the "full" build from
 `winget install Gyan.FFmpeg` has it) or `whisper-cli` from whisper.cpp.
+
+When it starts, the app asks GitHub whether there is a newer version, and offers to install it.
 
 Building it needs [Rust](https://rustup.rs), [Trunk](https://trunkrs.dev), Node.js and the
 [system packages for Tauri](https://tauri.app/start/prerequisites/).
@@ -90,13 +109,33 @@ the Android SDK, or a Mac with Xcode for iOS.
 cd crates/rustycut-app
 npm install
 npm run tauri android build -- --apk --debug --target aarch64   # signed with a test key
-npm run tauri ios init && npm run tauri ios build               # not tried yet
+npm run tauri ios init && npm run tauri ios build
 ```
 
-Android only installs signed apps. For a release, leave out `--debug` and
-[sign the app with your own key](https://tauri.app/distribute/sign/android/).
+Android only installs signed apps. Without `--debug`, the key has to be named in
+`gen/android/keystore.properties` with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`.
 
 You can also open the server in the browser of the phone. The interface adapts to small screens.
+
+## Releasing a version
+
+```sh
+python scripts/version.py 0.3.0      # the app and the server always have the same version
+git commit -am "Version 0.3.0" && git tag v0.3.0 && git push --follow-tags origin main v0.3.0
+```
+
+GitHub then builds the apps for Windows, macOS, Linux and Android and the server image, and puts them
+into a draft on the releases page. **Once you publish the draft, installed apps offer the update.**
+
+It needs these secrets in the settings of the repository:
+
+| Secret | |
+|---|---|
+| `TAURI_SIGNING_PRIVATE_KEY` | Required. Content of the private key for updates. The public one is in `tauri.conf.json`. **If you lose it, installed apps can never be updated again.** |
+| `ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASSWORD` | For the Android app: the key store in Base64, with a key named `rustycut`, and its password |
+| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Optional, from a paid Apple developer account. Without them, macOS warns before the first start |
+
+Windows also warns before it installs an app without a paid certificate.
 
 ## AI agents (MCP)
 
@@ -156,7 +195,9 @@ rustycut export trip --renderer cpu --encoder x264 -o trip.mp4   # without the g
 ```
 
 `rustycut --help` lists everything. The assistant needs `RUSTYCUT_LLM_BASE_URL`,
-`RUSTYCUT_LLM_MODEL` and, depending on the provider, `RUSTYCUT_LLM_API_KEY`.
+`RUSTYCUT_LLM_MODEL` and, depending on the provider, `RUSTYCUT_LLM_API_KEY`. With
+`RUSTYCUT_LLM_PICTURES=true` it may look at pictures of the video. `rustycut check-assistant` tests
+the settings, and `rustycut download-model` gets a speech model.
 
 ## How it is built
 
@@ -167,6 +208,7 @@ rustycut export trip --renderer cpu --encoder x264 -o trip.mp4   # without the g
 | `crates/rustycut-ui` | The interface (Leptos, WebAssembly) |
 | `crates/rustycut-app` | Desktop and phone app (Tauri) |
 | `backend` | Server (FastAPI, Pydantic, SQLAlchemy) |
+| `third_party` | Code from others that is not available as a package: face detection |
 | `design-system` | Colours, type and spacing, generated with the UI/UX Pro Max skill |
 
 - **Every change is a command.** Applying one returns the command that undoes it. The interface,
@@ -175,6 +217,11 @@ rustycut export trip --renderer cpu --encoder x264 -o trip.mp4   # without the g
   process check them, stores each one in the database and then sends it to everybody. If anything
   fails, the actor is replaced by a new one that continues from the database.
 - **Preview and export use the same maths.** Tests compare the two.
+- **Going back is an edit as well.** Restoring a version sends the difference to everybody like any
+  other change, so it can be undone, and nobody has to load the project again.
+- **Reels are chosen in two steps.** The language model reads the transcript in parts and suggests
+  passages; the measurements of sound, pace and natural breaks count 40 %. Faces are found by a small
+  neural network, and whoever moves their lips is the speaker.
 - **Two renderers make the same video.** One draws on the graphics card with its own shaders
   (`gpu.rs`, `gpu.wgsl`; Vulkan, DirectX 12 or Metal through wgpu). The other one uses the filters of
   FFmpeg. It takes over if there is no graphics card, or if anything goes wrong with it. FFmpeg
@@ -241,11 +288,13 @@ even with 10,000 clips.
 
 ## Known limits
 
-- The virality score is a rule of thumb: it compares moments of one video by loudness, pace, first
-  words and natural breaks. It cannot predict views.
-- HDR footage is not converted, so its colours look flat.
-- The graphics card is tested with NVIDIA on Windows and with a software driver on Linux, but not yet
-  with cards from AMD, Intel or Apple. In Docker, the processor draws.
+- The virality score is a rule of thumb. It cannot predict views. Without a language model it only
+  compares loudness, pace, first words and natural breaks, and often begins in the middle of a thought.
+- Small language models make mistakes. The assistant shows them what they did and points out texts that
+  cover a face, but look at the result before you publish it.
+- HDR footage is converted to normal colours. HDR cannot be exported.
+- The graphics card is tested by hand with NVIDIA on Windows only. Cards from AMD and Intel have not
+  been tried. In Docker, the processor draws.
 - The server runs as a single process, which is enough for about 300 people at the same time. It is
   not made for a public service.
 - Sharpness looks a little stronger in the preview than in the export, because the preview is smaller.

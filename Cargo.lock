@@ -4390,7 +4390,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustycut"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "criterion",
@@ -4411,7 +4411,7 @@ dependencies = [
 
 [[package]]
 name = "rustycut-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustycut",
  "serde",
@@ -4425,7 +4425,7 @@ dependencies = [
 
 [[package]]
 name = "rustycut-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "rustycut",
@@ -4436,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "rustycut-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "console_error_panic_hook",
  "futures",

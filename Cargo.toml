@@ -6,7 +6,7 @@ default-members = ["crates/rustycut", "crates/rustycut-cli"]
 exclude = ["third_party"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [workspace.dependencies]
