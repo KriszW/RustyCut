@@ -87,19 +87,99 @@ fn program(name: &str, env: &'static str) -> PathBuf {
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(&file)))
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| file.into())
+        .unwrap_or_else(|| launcher::program(&file))
+}
+
+/// Package managers for Windows do not put a program itself on the path but a small launcher. If that
+/// was stopped, the program would go on, so it has to be started directly.
+#[cfg(windows)]
+mod launcher {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    pub fn program(file: &str) -> PathBuf {
+        static KNOWN: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let known = known.get_or_insert_default();
+        let find = || {
+            let folders = std::env::var_os("PATH")?;
+            let mut places = std::env::split_paths(&folders).map(|dir| dir.join(file));
+            let found = places.find(|p| p.is_file())?;
+            Some(behind(&found).filter(|p| p.is_file()).unwrap_or(found))
+        };
+        let path = known.entry(file.into());
+        path.or_insert_with(|| find().unwrap_or_else(|| file.into()))
+            .clone()
+    }
+
+    fn behind(launcher: &Path) -> Option<PathBuf> {
+        // Scoop writes it into a file next to the launcher.
+        if let Ok(text) = std::fs::read_to_string(launcher.with_extension("shim")) {
+            return scoop_target(&text);
+        }
+        // Those of Chocolatey say it themselves.
+        let folder = launcher.parent()?;
+        let name = |p: &Path| p.file_name().map(|n| n.to_ascii_lowercase());
+        if name(folder)? != "bin" || name(folder.parent()?)? != "chocolatey" {
+            return None;
+        }
+        let mut c = std::process::Command::new(launcher);
+        super::hide_window(c.arg("--shimgen-noop"));
+        let output = c.stdin(std::process::Stdio::null()).output().ok()?;
+        chocolatey_target(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    fn scoop_target(text: &str) -> Option<PathBuf> {
+        let mut settings = text.lines().filter_map(|l| l.split_once('='));
+        let (_, path) = settings.find(|(name, _)| name.trim() == "path")?;
+        Some(path.trim().trim_matches('"').into())
+    }
+
+    fn chocolatey_target(text: &str) -> Option<PathBuf> {
+        let mut lines = text.lines().map(str::trim);
+        let path = lines.find_map(|l| l.strip_prefix("path to executable:"))?;
+        Some(path.trim().into())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn launchers_reveal_the_program_behind_them() {
+            let scoop = "path = \"C:\\scoop\\apps\\ffmpeg\\current\\bin\\ffmpeg.exe\"\nargs =\n";
+            let expected = PathBuf::from(r"C:\scoop\apps\ffmpeg\current\bin\ffmpeg.exe");
+            assert_eq!(scoop_target(scoop), Some(expected));
+            let chocolatey = "[shim]: Set up Shim to run with the following parameters:\r\n  \
+                              path to executable: C:\\tools\\ffmpeg.exe\r\n  is gui? False\r\n";
+            let expected = PathBuf::from(r"C:\tools\ffmpeg.exe");
+            assert_eq!(chocolatey_target(chocolatey), Some(expected));
+            assert_eq!(chocolatey_target("ffmpeg version 9.1"), None);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod launcher {
+    pub fn program(file: &str) -> std::path::PathBuf {
+        file.into()
+    }
+}
+
+/// Programs without any console would lose their input and output if they start another one.
+#[cfg(windows)]
+fn hide_window(c: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    c.creation_flags(CREATE_NO_WINDOW);
 }
 
 pub(crate) fn command(name: &str, env: &'static str) -> Command {
     let mut c = Command::new(program(name, env));
     c.stdin(Stdio::null());
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // No console window, and no helper process for one either.
-        const DETACHED_PROCESS: u32 = 0x8;
-        c.creation_flags(DETACHED_PROCESS);
-    }
+    hide_window(&mut c);
     c
 }
 
