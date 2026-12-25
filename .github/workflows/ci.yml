@@ -46,6 +46,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
@@ -53,7 +54,8 @@ jobs:
         run: brew install --quiet ffmpeg
       - if: runner.os == 'Windows'
         run: choco install ffmpeg-full --no-progress -y
-      - run: cargo test --locked -p rustycut --test media
+      # One after the other, because a driver that gets stuck would otherwise not be found.
+      - run: cargo test --locked -p rustycut --test media -- --test-threads=1
         env:
           RUSTYCUT_RENDERER: gpu
 
