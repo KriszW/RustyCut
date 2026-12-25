@@ -1,6 +1,7 @@
 //! Runs the assistant against a scripted server that speaks the OpenAI chat format.
 
-use rustycut::assistant::{self, AssistantRequest, LlmConfig};
+use rustycut::assistant::{self, AssistantRequest};
+use rustycut::llm::LlmConfig;
 use rustycut::skills::Skill;
 use rustycut::workspace::Workspace;
 use rustycut::{Command, ProjectKind};
@@ -20,6 +21,7 @@ fn fake_llm(answers: Vec<Value>) -> (LlmConfig, Receiver<Value>) {
     let (sender, requests) = channel();
     std::thread::spawn(move || {
         for answer in answers {
+            let refused = answer.get("error").is_some();
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut length = 0;
@@ -36,10 +38,16 @@ fn fake_llm(answers: Vec<Value>) -> (LlmConfig, Receiver<Value>) {
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             sender.send(serde_json::from_slice(&body).unwrap()).unwrap();
-            let body = json!({"choices": [{"message": answer}]}).to_string();
+            let (status, body) = match refused {
+                true => ("400 Bad Request", answer.to_string()),
+                false => (
+                    "200 OK",
+                    json!({"choices": [{"message": answer}]}).to_string(),
+                ),
+            };
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
@@ -108,6 +116,147 @@ fn edits_are_planned_on_a_copy_and_errors_go_back_to_the_model() {
     assert!(content(&requests[1], 3).contains("track not found"));
     assert!(content(&requests[2], 5).contains("applied"));
     assert!(content(&requests[3], 7).contains("unknown tool"));
+}
+
+fn offers(request: &Value, tool: &str) -> bool {
+    let tools = request["tools"].as_array().unwrap();
+    tools.iter().any(|t| t["function"]["name"] == tool)
+}
+
+#[test]
+fn the_assistant_looks_at_the_video_only_if_it_may() {
+    let (_dir, ws) = workspace();
+    let track = &ws.project().sequences[0].tracks[0].id;
+    let shape = json!({"type": "shape", "width": 2000, "height": 2000, "fill": "#ff0000"});
+    let clip = json!({"start_ms": 0, "duration_ms": 900, "content": shape});
+    let answers = vec![
+        call("add_clip", json!({"track_id": track, "clip": clip})),
+        call("preview_frame", json!({"at_ms": 100})),
+        say("It is red."),
+    ];
+    let (mut config, requests) = fake_llm(answers.clone());
+    assistant::run(&ws, &config, &ask("look")).unwrap();
+    let blind: Vec<Value> = requests.iter().collect();
+    assert!(!offers(&blind[0], "preview_frame"));
+    assert!(content(&blind[2], 5).contains("unknown tool"));
+
+    let requests;
+    (config, requests) = fake_llm(answers);
+    config.pictures = true;
+    assistant::run(&ws, &config, &ask("look")).unwrap();
+    let seen: Vec<Value> = requests.iter().collect();
+    assert!(offers(&seen[0], "preview_frame"));
+    // The picture already contains the clip that was only planned.
+    let url = seen[2]["messages"][6]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap();
+    let data = url.strip_prefix("data:image/jpeg;base64,").unwrap();
+    let file = _dir.path().join("seen.jpg.tmp");
+    std::fs::write(&file, decode(data)).unwrap();
+    let mut c = rustycut::media::ffmpeg();
+    c.args(["-f", "mjpeg", "-i"]).arg(&file);
+    c.args(["-vf", "scale=1:1:flags=area", "-pix_fmt", "rgb24"]);
+    let color = rustycut::media::output(c.args(["-f", "rawvideo", "-"])).unwrap();
+    assert!(color[0] > 240 && color[1] < 15, "{color:?}");
+}
+
+fn decode(base64: &str) -> Vec<u8> {
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let value = |c| digits.iter().position(|&d| d == c).unwrap() as u32;
+    let clean: Vec<u32> = base64.bytes().filter(|c| *c != b'=').map(value).collect();
+    clean
+        .chunks(4)
+        .flat_map(|c| {
+            let bits = c.iter().fold(0, |b, v| b << 6 | v) << (6 * (4 - c.len()));
+            bits.to_be_bytes()[1..c.len()].to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn models_that_do_not_understand_pictures_go_on_without() {
+    let (_dir, ws) = workspace();
+    let (mut config, requests) = fake_llm(vec![
+        call("preview_frame", json!({})),
+        json!({"error": {"message": "image input is not supported"}}),
+        say("Done."),
+    ]);
+    config.pictures = true;
+    let answer = assistant::run(&ws, &config, &ask("look")).unwrap();
+    assert_eq!(answer.reply, "Done.");
+    let last = requests.iter().last().unwrap();
+    assert!(!offers(&last, "preview_frame"));
+    assert!(content(&last, 4).contains("without them"));
+}
+
+#[test]
+fn wrong_settings_are_found_by_a_test() {
+    let (mut config, requests) = fake_llm(vec![
+        say("ok"),
+        json!({"error": "model 'fake' does not support tools"}),
+    ]);
+    config.pictures = true;
+    config.check().unwrap();
+    assert!(requests.recv().unwrap()["messages"][0]["content"][1]["image_url"].is_object());
+    let error = config.check().unwrap_err().to_string();
+    assert!(error.contains("does not support tools"), "{error}");
+}
+
+/// A minute of video whose transcript is already known.
+fn talk() -> (tempfile::TempDir, Workspace) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = rustycut::media::ffmpeg();
+    c.args(["-f", "lavfi", "-i", "testsrc2=s=160x90:r=10:d=60"])
+        .args(["-f", "lavfi", "-i", "sine=300:d=60", "-pix_fmt", "yuv420p"])
+        .arg(dir.path().join("talk.mp4"));
+    rustycut::media::run(&mut c, &Default::default()).unwrap();
+    let ws = Workspace::create(dir.path(), "Talk", ProjectKind::Horizontal).unwrap();
+    ws.folder.analysis(&ws.project().assets[0], None).unwrap();
+    let cache = std::fs::read_dir(dir.path().join(".rustycut")).unwrap();
+    let file = cache
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with("-analysis.json"))
+        .unwrap();
+    let mut analysis: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    analysis["transcript"] = (0..12)
+        .map(|i| json!({"start_ms": i * 5000, "end_ms": i * 5000 + 4500, "text": format!("Mondat {i}.")}))
+        .collect();
+    std::fs::write(&file, analysis.to_string()).unwrap();
+    (dir, ws)
+}
+
+#[test]
+fn reels_are_chosen_by_what_is_said() {
+    let (_dir, mut ws) = talk();
+    let passages = json!({"passages": [
+        {"from": 1, "to": 3, "score": 30, "title": "Gyenge", "reason": "Unalmas"},
+        {"from": 6, "to": 9, "score": 95, "title": "A csavar", "reason": "Meglepő fordulat"},
+        {"from": 7, "to": 10, "score": 80, "title": "Átfedés", "reason": ""},
+        {"from": 40, "to": 50, "score": 99, "title": "Nincs ilyen", "reason": ""},
+    ]});
+    let (config, requests) = fake_llm(vec![say(&passages.to_string())]);
+    ws.llm = config;
+    ws.reels(&Default::default(), |_| {}).unwrap();
+    assert!(content(&requests.recv().unwrap(), 1).contains("7 [35] Mondat 7."));
+
+    let reels = &ws.project().sequences[1..];
+    let names: Vec<&str> = reels.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Reel 1: A csavar", "Reel 2: Gyenge"]);
+    let best = reels[0].reel.as_ref().unwrap();
+    assert_eq!((best.source_start_ms, best.source_end_ms), (29_920, 49_700));
+    assert_eq!(best.score.content, Some(95));
+    assert_eq!(best.score.reasons[0], "Meglepő fordulat");
+}
+
+#[test]
+fn reels_are_made_even_if_the_model_fails() {
+    let (_dir, mut ws) = talk();
+    let (config, _requests) = fake_llm(vec![json!({"error": "out of memory"})]);
+    ws.llm = config;
+    ws.reels(&Default::default(), |_| {}).unwrap();
+    let reel = ws.project().sequences[1].reel.as_ref().unwrap();
+    assert_eq!(reel.score.content, None);
+    assert!(reel.score.reasons.last().unwrap().contains("out of memory"));
 }
 
 #[test]

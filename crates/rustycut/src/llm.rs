@@ -1,0 +1,103 @@
+//! Talks to any server that offers the OpenAI chat format.
+
+use crate::media::{Error, Result, other};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    /// For example `https://api.openai.com/v1` or `http://localhost:11434/v1` for Ollama.
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// Whether the assistant may look at pictures from the video. They are sent to the server.
+    pub pictures: bool,
+}
+
+impl LlmConfig {
+    pub fn from_env() -> LlmConfig {
+        let get = |name| std::env::var(name).unwrap_or_default();
+        LlmConfig {
+            base_url: get("RUSTYCUT_LLM_BASE_URL"),
+            api_key: get("RUSTYCUT_LLM_API_KEY"),
+            model: get("RUSTYCUT_LLM_MODEL"),
+            pictures: matches!(get("RUSTYCUT_LLM_PICTURES").as_str(), "1" | "true" | "yes"),
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.base_url.is_empty() && !self.model.is_empty()
+    }
+
+    /// Asks for an answer the way the assistant does, so that wrong settings are found right away.
+    pub fn check(&self) -> Result<()> {
+        if !self.is_complete() {
+            return other("enter the address of the server and the name of the model");
+        }
+        let question = "This is a test. Answer with the word ok.";
+        let nothing = json!({"type": "object", "properties": {}});
+        let tool = json!({"type": "function", "function": {
+            "name": "test", "description": "Does nothing. Do not use it.", "parameters": nothing,
+        }});
+        let message = if self.pictures {
+            let grey = image(&[128; 3 * 32 * 32], 32, 32)?;
+            json!({"role": "user", "content": [{"type": "text", "text": question}, grey]})
+        } else {
+            json!({"role": "user", "content": question})
+        };
+        self.chat(&[message], &[tool]).map(|_| ())
+    }
+
+    /// Sends a conversation and returns the next message of the model.
+    pub fn chat(&self, messages: &[Value], tools: &[Value]) -> Result<Value> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(180)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let mut request = agent.post(&url);
+        if !self.api_key.is_empty() {
+            request = request.header("Authorization", &format!("Bearer {}", self.api_key));
+        }
+        let mut body = json!({"model": self.model, "messages": messages});
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+        let mut response = request
+            .send_json(body)
+            .map_err(|e| Error::Other(format!("cannot reach the LLM server: {e}")))?;
+        let status = response.status();
+        let body: Value = response
+            .body_mut()
+            .read_json()
+            .map_err(|e| Error::Other(format!("the LLM server sent an invalid answer: {e}")))?;
+        if !status.is_success() {
+            let error = &body["error"];
+            // Ollama only sends a text.
+            let message = error["message"].as_str().or(error.as_str());
+            let message = message.unwrap_or("unknown error");
+            return other(format!("the LLM server answered {status}: {message}"));
+        }
+        let message = body["choices"][0]["message"].clone();
+        if message.is_object() {
+            Ok(message)
+        } else {
+            other("the LLM server sent an answer without a message")
+        }
+    }
+}
+
+/// A picture as a part of a message. `pixels` has three bytes for each pixel.
+pub fn image(pixels: &[u8], width: u16, height: u16) -> Result<Value> {
+    use base64::Engine;
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 80)
+        .encode(pixels, width, height, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| Error::Other(format!("cannot store the picture: {e}")))?;
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let url = format!("data:image/jpeg;base64,{data}");
+    Ok(json!({"type": "image_url", "image_url": {"url": url}}))
+}

@@ -10,6 +10,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import __version__
+from .assistant import assistant_settings
 from .deps import Admin, App, AppState, CurrentUser, Db, client_address
 from .engine import EngineError, run_cli
 from .models import Invite, Member, PasswordReset, Session, User, now
@@ -45,7 +46,7 @@ async def server_info(app: AppState, db: Db) -> ServerInfo:
     return ServerInfo(
         version=__version__,
         needs_first_account=not await _has_users(db),
-        assistant=bool(app.settings.llm_base_url and app.settings.llm_model),
+        assistant=(await assistant_settings(app.settings, db)).is_complete,
         speech_model=app.settings.speech_model.is_file(),
     )
 

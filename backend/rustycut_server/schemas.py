@@ -62,6 +62,40 @@ class ServerInfo(BaseModel):
     speech_model: bool
 
 
+WebAddress = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, max_length=500, pattern=r"^(https?://\S+)?$"),
+]
+
+
+class AssistantSettings(BaseModel):
+    """The language model behind the assistant. Without address or model there is none."""
+
+    base_url: WebAddress = ""
+    model: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = ""
+    pictures: bool = False
+    api_key: str = ""
+
+    @property
+    def is_complete(self) -> bool:
+        return bool(self.base_url and self.model)
+
+
+class AssistantIn(BaseModel):
+    base_url: WebAddress
+    model: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
+    pictures: bool = False
+    api_key: str | None = Field(None, max_length=500)
+    """Missing to keep the key that is stored."""
+
+
+class AssistantOut(BaseModel):
+    base_url: str
+    model: str
+    pictures: bool
+    has_key: bool
+
+
 class Skill(BaseModel):
     name: str
     description: str

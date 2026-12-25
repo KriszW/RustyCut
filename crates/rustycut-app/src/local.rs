@@ -1,7 +1,8 @@
 //! Projects in folders on this computer.
 
-use rustycut::assistant::{self, LlmConfig};
+use rustycut::assistant;
 use rustycut::folder::Folder;
+use rustycut::llm::LlmConfig;
 use rustycut::media::{Cancel, Error};
 use rustycut::render::{self, ExportOptions, Rendered};
 use rustycut::versions::Version;
@@ -359,10 +360,10 @@ pub async fn run(app: AppHandle, kind: String, options: Value) -> Reply<Value> {
     }
     in_background(app, move |app, state| {
         let mut ws = state.copy()?;
+        ws.llm = Settings::llm(app);
         match kind.as_str() {
             "assistant" => {
-                let reply =
-                    assistant::run(&ws, &Settings::llm(app), &parse(options)?).map_err(text)?;
+                let reply = assistant::run(&ws, &ws.llm, &parse(options)?).map_err(text)?;
                 state.add_assets(&ws, &reply.assets)?;
                 Ok(json!(reply))
             }
@@ -495,6 +496,12 @@ pub fn save_llm_settings(app: AppHandle, settings: LlmConfig) -> Reply<()> {
         return Err("the server address must start with https:// or http://".into());
     }
     Settings::change(&app, |s| s.llm = settings)
+}
+
+/// Asks the model for a short answer.
+#[tauri::command]
+pub async fn check_llm(app: AppHandle) -> Reply<()> {
+    in_background(app, |app, _| Settings::llm(app).check().map_err(text)).await
 }
 
 #[tauri::command]

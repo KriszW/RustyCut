@@ -125,6 +125,15 @@ class Edit(Base):
     command: Mapped[dict[str, Any]]
 
 
+class Setting(Base):
+    """Something that the administrator entered in the interface."""
+
+    __tablename__ = "settings"
+
+    name: Mapped[str] = mapped_column(String(50), primary_key=True)
+    value: Mapped[dict[str, Any]]
+
+
 class MediaFile(Base):
     __tablename__ = "media_files"
 

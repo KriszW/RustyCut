@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["native"]
-native = ["dep:base64", "dep:pollster", "dep:resvg", "dep:tempfile", "dep:ureq", "dep:wgpu"]
+native = ["dep:base64", "dep:jpeg-encoder", "dep:pollster", "dep:resvg", "dep:tempfile", "dep:ureq", "dep:wgpu"]
 
 [dependencies]
 schemars.workspace = true
@@ -18,6 +18,7 @@ ttf-parser = "0.25"
 uuid = { version = "1", features = ["v4"] }
 
 base64 = { version = "0.23", optional = true }
+jpeg-encoder = { version = "0.7", optional = true }
 pollster = { version = "1", optional = true }
 resvg = { version = "0.51", optional = true, default-features = false, features = ["text", "system-fonts"] }
 tempfile = { version = "3", optional = true }

@@ -86,6 +86,7 @@ async def run_cli(
     stdin: str | None = None,
     progress: Callable[[int], None] | None = None,
     temp: Path | None = None,
+    environment: dict[str, str] | None = None,
 ) -> Any:
     """Runs one command and returns the JSON it prints. Cancelling the task stops the program."""
     process = await asyncio.create_subprocess_exec(
@@ -100,6 +101,7 @@ async def run_cli(
             "RUSTYCUT_WHISPER_MODEL": str(settings.speech_model),
             "RUSTYCUT_SKILLS_DIR": str(settings.skills_dir),
             "RUSTYCUT_TEMP_DIR": str(temp or settings.temp_dir),
+            **(environment or {}),
         },
         # A separate group, so that FFmpeg can be stopped together with the program.
         start_new_session=os.name == "posix",

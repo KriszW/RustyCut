@@ -3,9 +3,10 @@
 mod engine;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rustycut::assistant::{self, AssistantRequest, LlmConfig};
+use rustycut::assistant::{self, AssistantRequest};
 use rustycut::clip_tools::ClipTool;
 use rustycut::folder::{Folder, parse_project};
+use rustycut::llm::LlmConfig;
 use rustycut::media::{Cancel, Error, Result};
 use rustycut::render::{self, Encoder, ExportOptions, Format, Quality, Renderer};
 use rustycut::smart::{ReelOptions, SmartEditOptions};
@@ -153,6 +154,8 @@ enum Cmd {
         /// The instruction, which can start with /skill-name, or - to read a JSON request from standard input
         message: String,
     },
+    /// Ask the language model for a short answer to see whether the settings are right
+    CheckAssistant,
     /// Print the installed skills as JSON
     Skills,
     /// Print the details of a media file
@@ -313,6 +316,7 @@ fn run(command: Cmd) -> Result<()> {
             }
             print(json!(answer));
         }
+        Cmd::CheckAssistant => LlmConfig::from_env().check()?,
         Cmd::Skills => print(json!(rustycut::skills::installed())),
         Cmd::Probe { file, relative } => {
             let relative = relative.unwrap_or_else(|| {

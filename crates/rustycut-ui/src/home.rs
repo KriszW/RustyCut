@@ -32,6 +32,7 @@ pub fn Home() -> impl IntoView {
     let creating = RwSignal::new(false);
     let connecting = RwSignal::new(false);
     let settings = RwSignal::new(false);
+    let server_settings = RwSignal::new(false);
     let managing = RwSignal::new(false);
     let own_account = RwSignal::new(false);
     // A successful sign-in closes the window.
@@ -76,6 +77,13 @@ pub fn Home() -> impl IntoView {
                 />
             </Show>
             <Show when=is_admin>
+                <Show when=move || !app.local.get()>
+                    <IconButton
+                        icon=Icon::Settings
+                        label="Assistant settings"
+                        on_press=move |()| server_settings.set(true)
+                    />
+                </Show>
                 <button class="button quiet" on:click=move |_| managing.set(true)>
                     <IconView icon=Icon::People />
                     "People"
@@ -149,7 +157,11 @@ pub fn Home() -> impl IntoView {
         <Dialog open=connecting title="Connect to a server">
             <SignIn after=StoredValue::new(None) />
         </Dialog>
-        <AssistantSettings open=settings />
+        <AssistantSettings open=settings account=None />
+        {move || {
+            let account = app.account.get().filter(|a| a.user.is_admin);
+            account.map(|a| view! { <AssistantSettings open=server_settings account=Some(a) /> })
+        }}
         <People open=managing />
         <AccountSettings open=own_account />
     }

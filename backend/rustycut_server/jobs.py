@@ -13,6 +13,7 @@ from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .actors import ActorSystem, Apply, Snapshot
+from .assistant import assistant_environment, assistant_settings
 from .config import Settings
 from .engine import EngineError, run_cli
 from .models import Job, MediaFile
@@ -182,6 +183,8 @@ class JobRunner:
         self, job_id: str, project_id: str, kind: str, options: dict[str, Any]
     ) -> dict[str, Any] | None:
         document = await self._actors.ask(project_id, Snapshot())
+        async with self._sessions() as db:
+            assistant = await assistant_settings(self._settings, db)
         reports: asyncio.Queue[int | None] = asyncio.Queue()
 
         async def store_progress() -> None:
@@ -232,6 +235,7 @@ class JobRunner:
                     stdin=stdin,
                     progress=reports.put_nowait,
                     temp=Path(temp),
+                    environment=assistant_environment(assistant),
                 )
             finally:
                 reports.put_nowait(None)

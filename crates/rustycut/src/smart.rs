@@ -6,6 +6,8 @@
 use crate::analysis::{Analysis, Segment, Span, captions};
 use crate::command::Command;
 use crate::folder::Folder;
+use crate::highlights::{self, Highlight};
+use crate::llm::LlmConfig;
 use crate::media::{Cancel, Result, other};
 use crate::model::*;
 use crate::transcribe;
@@ -57,6 +59,9 @@ pub struct ReelOptions {
     pub max_ms: Ms,
     /// Adds captions if the speech model is installed.
     pub captions: bool,
+    /// Lets the language model choose by what is said, if there is one and the speech model is
+    /// installed.
+    pub judge_content: bool,
 }
 
 impl Default for ReelOptions {
@@ -67,6 +72,7 @@ impl Default for ReelOptions {
             min_ms: 12_000,
             max_ms: 60_000,
             captions: true,
+            judge_content: true,
         }
     }
 }
@@ -526,6 +532,7 @@ pub fn reels(
     folder: &Folder,
     project: &Project,
     options: &ReelOptions,
+    llm: &LlmConfig,
     mut progress: impl FnMut(f64),
 ) -> Result<Vec<Sequence>> {
     let asset = if options.asset_id.is_empty() {
@@ -545,8 +552,23 @@ pub fn reels(
     }
     progress(0.05);
     let analysis = folder.analysis(asset, transcribe::installed_model().as_deref())?;
+    progress(0.6);
+    let said = analysis.transcript.as_deref().unwrap_or_default();
+    let mut picks = Vec::new();
+    let mut problem = None;
+    if options.judge_content && llm.is_complete() && !said.is_empty() {
+        let length = (options.min_ms, options.max_ms);
+        let report = |p| progress(0.6 + 0.35 * p);
+        match highlights::find(llm, said, length, options.count, report) {
+            Ok(found) => picks = pick_highlights(asset, &analysis, found, options),
+            // The measurements alone are still useful.
+            Err(e) => problem = Some(format!("What is said was not judged: {e}")),
+        }
+    }
     progress(0.95);
-    let picks = pick_reels(asset, &analysis, options);
+    if picks.is_empty() {
+        picks = pick_reels(asset, &analysis, options);
+    }
     if picks.is_empty() {
         return other(format!(
             "{} is too short; it needs at least {} seconds",
@@ -557,8 +579,18 @@ pub fn reels(
     Ok(picks
         .into_iter()
         .enumerate()
-        .map(|(i, (span, score))| {
-            let mut seq = Sequence::new(reel_title(&analysis, span, i), ProjectKind::Vertical);
+        .map(|(i, pick)| {
+            let Pick {
+                span,
+                mut score,
+                title,
+            } = pick;
+            score.reasons.extend(problem.clone());
+            let title = match title.is_empty() {
+                true => reel_title(&analysis, span, i),
+                false => format!("Reel {}: {title}", i + 1),
+            };
+            let mut seq = Sequence::new(title, ProjectKind::Vertical);
             let clip = media_clip(asset, 0, span, Fit::Cover);
             if let Some(t) = analysis.transcript.as_ref().filter(|_| options.captions) {
                 let style = CaptionStyle::default_for(ProjectKind::Vertical);
@@ -591,12 +623,64 @@ fn reel_title(a: &Analysis, span: Span, index: usize) -> String {
     }
 }
 
-/// The best non-overlapping moments, strongest first.
-pub fn pick_reels(
+/// A part of a video for a reel.
+pub struct Pick {
+    pub span: Span,
+    pub score: ViralityScore,
+    /// Empty if nothing fitting is known.
+    pub title: String,
+}
+
+/// How much what is said counts, compared with how it sounds and looks.
+const CONTENT_SHARE: f64 = 0.6;
+
+/// Joins the opinion of the language model with the measurements.
+fn pick_highlights(
     asset: &Asset,
     a: &Analysis,
+    found: Vec<Highlight>,
     options: &ReelOptions,
-) -> Vec<(Span, ViralityScore)> {
+) -> Vec<Pick> {
+    let listener = Listener::new(a, asset.duration_ms);
+    let candidates = found.into_iter().map(|h| {
+        // Room for the first and the last sound, which Whisper often cuts off.
+        let span = Span {
+            start: (h.span.start - 80).max(0),
+            end: (h.span.end + 200).min(asset.duration_ms),
+        };
+        let mut score = listener.virality(span);
+        let total = CONTENT_SHARE * h.score as f64 + (1.0 - CONTENT_SHARE) * score.total as f64;
+        score.total = total.round() as u32;
+        score.content = Some(h.score);
+        if !h.reason.is_empty() {
+            score.reasons.insert(0, h.reason);
+        }
+        Pick {
+            span,
+            score,
+            title: h.title,
+        }
+    });
+    best_apart(candidates.collect(), options.count)
+}
+
+/// The best ones that do not overlap, strongest first.
+fn best_apart(mut candidates: Vec<Pick>, count: usize) -> Vec<Pick> {
+    candidates.sort_by_key(|p| (std::cmp::Reverse(p.score.total), p.span.start));
+    let mut picks: Vec<Pick> = Vec::new();
+    for c in candidates {
+        if picks.len() == count {
+            break;
+        }
+        if picks.iter().all(|p| p.span.overlap(&c.span) == 0) {
+            picks.push(c);
+        }
+    }
+    picks
+}
+
+/// The best non-overlapping moments by how they sound and look, strongest first.
+pub fn pick_reels(asset: &Asset, a: &Analysis, options: &ReelOptions) -> Vec<Pick> {
     let duration = asset.duration_ms;
     let listener = Listener::new(a, duration);
     let sounding = &listener.sounding;
@@ -631,20 +715,14 @@ pub fn pick_reels(
                 break;
             }
             let span = Span { start, end };
-            candidates.push((span, listener.virality(span)));
+            candidates.push(Pick {
+                span,
+                score: listener.virality(span),
+                title: String::new(),
+            });
         }
     }
-    candidates.sort_by(|a, b| b.1.total.cmp(&a.1.total).then(a.0.start.cmp(&b.0.start)));
-    let mut picks: Vec<(Span, ViralityScore)> = Vec::new();
-    for c in candidates {
-        if picks.len() == options.count {
-            break;
-        }
-        if picks.iter().all(|p| p.0.overlap(&c.0) == 0) {
-            picks.push(c);
-        }
-    }
-    picks
+    best_apart(candidates, options.count)
 }
 
 const HOOK_WORDS: &[&str] = &[
@@ -709,7 +787,7 @@ impl<'a> Listener<'a> {
             },
         );
         hook += 15.0 * quick_start;
-        if first_words.contains('?') {
+        if first_words.contains(['?', '？', '¿', '؟']) {
             hook += 15.0;
             reasons.push("Opens with a question".into());
         }
@@ -782,6 +860,7 @@ impl<'a> Listener<'a> {
             + 0.1 * length;
         ViralityScore {
             total: part(total),
+            content: None,
             hook: part(hook),
             energy: part(energy),
             pace: part(pace),
@@ -900,12 +979,16 @@ mod tests {
         let an = sound(180, &[(5, 40, -38.0), (60, 90, -12.0), (120, 150, -30.0)]);
         let picks = pick_reels(&a, &an, &ReelOptions::default());
         assert_eq!(picks.len(), 3);
-        let best = picks[0].0;
+        let best = picks[0].span;
         assert!(best.start >= 58_000 && best.end <= 92_000, "{best:?}");
-        assert!(picks.windows(2).all(|w| w[0].1.total >= w[1].1.total));
+        assert!(
+            picks
+                .windows(2)
+                .all(|w| w[0].score.total >= w[1].score.total)
+        );
         for (i, p) in picks.iter().enumerate() {
-            assert!(picks[i + 1..].iter().all(|q| p.0.overlap(&q.0) == 0));
-            assert!((12_000..=60_000).contains(&p.0.duration()));
+            assert!(picks[i + 1..].iter().all(|q| p.span.overlap(&q.span) == 0));
+            assert!((12_000..=60_000).contains(&p.span.duration()));
         }
     }
 

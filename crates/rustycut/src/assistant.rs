@@ -1,41 +1,19 @@
 //! Edits a project from natural language, using any server with an OpenAI-compatible chat API.
 
 use crate::command::Command;
+use crate::llm::{self, LlmConfig};
 use crate::media::{Error, Result, other};
 use crate::model::Ms;
 use crate::skills;
 use crate::workspace::{self, ToolOutput, Workspace};
+use resvg::tiny_skia::Pixmap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
 
 const MAX_ROUNDS: usize = 16;
-/// Tools that make no sense in a chat: the first returns a picture, the second takes too long.
-const NOT_IN_CHAT: &[&str] = &["preview_frame", "export_video"];
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LlmConfig {
-    /// For example `https://api.openai.com/v1` or `http://localhost:11434/v1` for Ollama.
-    pub base_url: String,
-    pub api_key: String,
-    pub model: String,
-}
-
-impl LlmConfig {
-    pub fn from_env() -> LlmConfig {
-        let get = |name| std::env::var(name).unwrap_or_default();
-        LlmConfig {
-            base_url: get("RUSTYCUT_LLM_BASE_URL"),
-            api_key: get("RUSTYCUT_LLM_API_KEY"),
-            model: get("RUSTYCUT_LLM_MODEL"),
-        }
-    }
-
-    pub fn is_complete(&self) -> bool {
-        !self.base_url.is_empty() && !self.model.is_empty()
-    }
-}
+/// Takes too long for a chat.
+const EXPORT: &str = "export_video";
+const LOOK: &str = "preview_frame";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatTurn {
@@ -77,6 +55,7 @@ pub fn run(
         return other("the assistant is not set up; enter the address and model of an LLM server");
     }
     let mut scratch = workspace.scratch();
+    scratch.llm = config.clone();
     let seq = scratch.sequence(&request.sequence_id)?;
     let available = scratch.skills();
     let (skill, message) = skills::split_invocation(&request.message, &available);
@@ -111,6 +90,14 @@ track.\n\nProject: {}\n\nCurrent sequence: {}\n\nPlayhead: {} ms. Selected clip:
             message = format!("Use the skill {} on the current sequence.", skill.name);
         }
     }
+    let mut can_look = config.pictures;
+    if can_look {
+        system.push_str(&format!(
+            "\n\nYou can look at the video with {LOOK}, which includes your changes. Look before \
+you decide anything that depends on what can be seen, and check the result of visual changes. A \
+few pictures are enough."
+        ));
+    }
     let mut messages = vec![json!({"role": "system", "content": system})];
     for turn in request.history.iter().rev().take(20).rev() {
         let role = if turn.role == "assistant" {
@@ -121,9 +108,9 @@ track.\n\nProject: {}\n\nCurrent sequence: {}\n\nPlayhead: {} ms. Selected clip:
         messages.push(json!({"role": role, "content": turn.content}));
     }
     messages.push(json!({"role": "user", "content": message}));
-    let tools: Vec<Value> = workspace::specs()
+    let mut tools: Vec<Value> = workspace::specs()
         .into_iter()
-        .filter(|t| !NOT_IN_CHAT.contains(&t.name.as_str()))
+        .filter(|t| t.name != EXPORT && (can_look || t.name != LOOK))
         .map(|t| {
             json!({"type": "function", "function": {
                 "name": t.name, "description": t.description, "parameters": t.input_schema,
@@ -132,7 +119,15 @@ track.\n\nProject: {}\n\nCurrent sequence: {}\n\nPlayhead: {} ms. Selected clip:
         .collect();
 
     for _ in 0..MAX_ROUNDS {
-        let answer = chat(config, &messages, &tools)?;
+        let answer = match config.chat(&messages, &tools) {
+            Err(_) if forget_pictures(&mut messages) => {
+                // Not every model understands pictures, and most servers then refuse to answer.
+                can_look = false;
+                tools.retain(|t| t["function"]["name"] != LOOK);
+                config.chat(&messages, &tools)?
+            }
+            answer => answer?,
+        };
         let calls = answer["tool_calls"].as_array().cloned().unwrap_or_default();
         if calls.is_empty() {
             let (mut edits, mut assets) = (Vec::new(), Vec::new());
@@ -153,6 +148,7 @@ track.\n\nProject: {}\n\nCurrent sequence: {}\n\nPlayhead: {} ms. Selected clip:
             });
         }
         messages.push(answer);
+        let mut pictures = Vec::new();
         for call in calls {
             let name = call["function"]["name"].as_str().unwrap_or_default();
             let args = match &call["function"]["arguments"] {
@@ -161,48 +157,53 @@ track.\n\nProject: {}\n\nCurrent sequence: {}\n\nPlayhead: {} ms. Selected clip:
                 v => Ok(v.clone()),
             };
             let outcome = match args {
-                Ok(_) if NOT_IN_CHAT.contains(&name) => other(format!("unknown tool: {name}")),
+                Ok(_) if name == EXPORT || name == LOOK && !can_look => {
+                    other(format!("unknown tool: {name}"))
+                }
                 Ok(args) => workspace::call(&mut scratch, name, args),
                 Err(e) => other(format!("the arguments are not valid JSON: {e}")),
             };
             let content = match outcome {
                 Ok(ToolOutput::Json(v)) => v.to_string(),
-                Ok(ToolOutput::Png(_)) => "picture".into(),
+                Ok(ToolOutput::Png(png)) => {
+                    let text = format!("Picture {}:", pictures.len() / 2 + 1);
+                    let note = format!("{text} see the next message.");
+                    pictures.push(json!({"type": "text", "text": text}));
+                    pictures.push(picture(&png)?);
+                    note
+                }
                 Err(e) => json!({"error": e.to_string()}).to_string(),
             };
             messages.push(json!({"role": "tool", "tool_call_id": call["id"], "content": content}));
+        }
+        // The answers of tools can only contain text.
+        if !pictures.is_empty() {
+            messages.push(json!({"role": "user", "content": pictures}));
         }
     }
     other("the assistant needed too many steps; try a smaller request")
 }
 
-fn chat(config: &LlmConfig, messages: &[Value], tools: &[Value]) -> Result<Value> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(180)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
-    let mut request = agent.post(&url);
-    if !config.api_key.is_empty() {
-        request = request.header("Authorization", &format!("Bearer {}", config.api_key));
+fn picture(png: &[u8]) -> Result<Value> {
+    let picture =
+        Pixmap::decode_png(png).map_err(|e| Error::Other(format!("cannot read a picture: {e}")))?;
+    // Exported pictures are always solid.
+    let pixels: Vec<u8> = picture
+        .pixels()
+        .iter()
+        .flat_map(|p| [p.red(), p.green(), p.blue()])
+        .collect();
+    llm::image(&pixels, picture.width() as u16, picture.height() as u16)
+}
+
+/// Replaces all pictures with a note. Returns false if there were none.
+fn forget_pictures(messages: &mut [Value]) -> bool {
+    let mut found = false;
+    for message in messages {
+        if message["content"].is_array() {
+            message["content"] = json!("(Pictures cannot be shown. Continue without them.)");
+            found = true;
+        }
     }
-    let mut response = request
-        .send_json(json!({"model": config.model, "messages": messages, "tools": tools}))
-        .map_err(|e| Error::Other(format!("cannot reach the LLM server: {e}")))?;
-    let status = response.status();
-    let body: Value = response
-        .body_mut()
-        .read_json()
-        .map_err(|e| Error::Other(format!("the LLM server sent an invalid answer: {e}")))?;
-    if !status.is_success() {
-        let message = body["error"]["message"].as_str().unwrap_or("unknown error");
-        return other(format!("the LLM server answered {status}: {message}"));
-    }
-    let message = body["choices"][0]["message"].clone();
-    if message.is_object() {
-        Ok(message)
-    } else {
-        other("the LLM server sent an answer without a message")
-    }
+    found
 }

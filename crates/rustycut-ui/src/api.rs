@@ -133,6 +133,10 @@ impl Account {
         self.call(Method::POST, path, Some(body)).await
     }
 
+    pub async fn put(&self, path: &str, body: Value) -> Result<(), String> {
+        self.call(Method::PUT, path, Some(body)).await
+    }
+
     pub async fn delete(&self, path: &str) -> Result<(), String> {
         self.call(Method::DELETE, path, None).await
     }

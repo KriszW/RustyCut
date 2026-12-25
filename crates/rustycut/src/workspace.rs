@@ -6,6 +6,7 @@
 use crate::clip_tools::{self, ClipTool};
 use crate::command::Command;
 use crate::folder::{Folder, PROJECT_FILE, parse_project};
+use crate::llm::LlmConfig;
 use crate::media::{Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::render::{self, ExportOptions};
@@ -20,6 +21,8 @@ use std::path::Path;
 #[derive(Clone)]
 pub struct Workspace {
     pub folder: Folder,
+    /// The language model for tools that use one. Read from the environment at first.
+    pub llm: LlmConfig,
     project: Project,
     /// Whether edits are written to the project file. Off for projects stored elsewhere.
     persistent: bool,
@@ -42,6 +45,7 @@ impl Workspace {
         let mut ws = Workspace {
             on_disk: read_file(&folder)?,
             folder,
+            llm: LlmConfig::from_env(),
             project,
             persistent: true,
             changed_outside: false,
@@ -58,6 +62,7 @@ impl Workspace {
     pub fn detached(folder: Folder, project: Project) -> Workspace {
         Workspace {
             folder,
+            llm: LlmConfig::from_env(),
             project,
             persistent: false,
             changed_outside: false,
@@ -85,7 +90,10 @@ impl Workspace {
 
     /// A copy for trying out edits. Collect them with [`Workspace::take_log`].
     pub fn scratch(&self) -> Workspace {
-        Workspace::detached(self.folder.clone(), self.project.clone())
+        Workspace {
+            llm: self.llm.clone(),
+            ..Workspace::detached(self.folder.clone(), self.project.clone())
+        }
     }
 
     pub fn project(&self) -> &Project {
@@ -278,7 +286,7 @@ impl Workspace {
     }
 
     pub fn reels(&mut self, options: &ReelOptions, progress: impl FnMut(f64)) -> Result<Command> {
-        let commands = smart::reels(&self.folder, &self.project, options, progress)?
+        let commands = smart::reels(&self.folder, &self.project, options, &self.llm, progress)?
             .into_iter()
             .map(|sequence| Command::AddSequence {
                 sequence,

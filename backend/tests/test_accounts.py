@@ -178,6 +178,32 @@ def test_an_invitation_can_include_a_project(anna: Person):
     assert [p["id"] for p in ben.request("GET", "/projects")] == [project]
 
 
+def test_the_administrator_sets_up_the_assistant(
+    client: TestClient, anna: Person, settings: Settings
+):
+    ben = anna.invite("Ben")
+    path = "/settings/assistant"
+    for method, address in (("GET", path), ("PUT", path), ("POST", f"{path}/check")):
+        ben.request(method, address, 403, json={"base_url": "", "model": ""})
+    settings.llm_base_url, settings.llm_model = "http://file/v1", "from-file"
+    assert client.get("/api/server").json()["assistant"] is True
+    assert anna.request("GET", path)["model"] == "from-file"
+
+    model = {"base_url": "http://127.0.0.1:9/v1", "model": "small", "pictures": True}
+    anna.request("PUT", path, 422, json={**model, "base_url": "file:///etc/passwd"})
+    anna.request("PUT", path, 204, json={**model, "api_key": "secret"})
+    assert anna.request("GET", path) == {**model, "has_key": True}
+    # Without a new key the old one stays, but only for the same provider.
+    anna.request("PUT", path, 204, json={**model, "model": "large"})
+    assert anna.request("GET", path)["has_key"] is True
+    assert "cannot reach" in anna.request("POST", f"{path}/check", 502)["detail"]
+    anna.request("PUT", path, 204, json={**model, "base_url": "http://127.0.0.1:8/v1"})
+    assert anna.request("GET", path)["has_key"] is False
+    # Empty fields switch it off, even if the settings file has a model.
+    anna.request("PUT", path, 204, json={"base_url": "", "model": ""})
+    assert client.get("/api/server").json()["assistant"] is False
+
+
 def test_the_website_is_served_with_a_strict_policy(settings: Settings, tmp_path: Path):
     web = tmp_path / "web"
     web.mkdir()

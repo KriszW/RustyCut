@@ -1,6 +1,7 @@
 //! Editing with natural language, and the skills that guide it.
 
 use crate::account::AssistantSettings;
+use crate::api::Account;
 use crate::desktop;
 use crate::session::Session;
 use crate::ui::*;
@@ -144,6 +145,9 @@ pub fn Assistant() -> impl IntoView {
         ev.prevent_default();
     };
     let not_set_up = move || session.installed.with(|i| !i.assistant);
+    // Projects on this computer have their own settings.
+    let account = session.account().map(|(_, account)| account);
+    let may_set_up = account.as_ref().is_none_or(|a| a.user.is_admin);
     view! {
         <div class="chat">
             <div class="panel-title">
@@ -190,15 +194,13 @@ pub fn Assistant() -> impl IntoView {
             <Show when=not_set_up>
                 <div class="hint">
                     <p>
-                        {if session.account().is_some() {
-                            "No language model is set up on this server yet. The administrator can add one in the settings file."
-                        } else {
+                        {if may_set_up {
                             "Choose a language model to use the assistant."
+                        } else {
+                            "No language model is set up on this server yet. The administrator can choose one on the start page."
                         }}
                     </p>
-                    {session
-                        .account()
-                        .is_none()
+                    {may_set_up
                         .then(|| {
                             view! {
                                 <button
@@ -271,12 +273,12 @@ pub fn Assistant() -> impl IntoView {
             </form>
         </div>
         <Skills open=managing all_skills />
-        {session.account().is_none().then(|| view! { <LocalSettings open=settings /> })}
+        {may_set_up.then(|| view! { <Settings open=settings account=account.clone() /> })}
     }
 }
 
 #[component]
-fn LocalSettings(open: RwSignal<bool>) -> impl IntoView {
+fn Settings(open: RwSignal<bool>, account: Option<Account>) -> impl IntoView {
     let session = expect_context::<Session>();
     Effect::new(move |was_open: Option<bool>| {
         if was_open == Some(true) && !open.get() {
@@ -284,7 +286,7 @@ fn LocalSettings(open: RwSignal<bool>) -> impl IntoView {
         }
         open.get()
     });
-    view! { <AssistantSettings open /> }
+    view! { <AssistantSettings open account /> }
 }
 
 #[component]

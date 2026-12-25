@@ -755,6 +755,9 @@ pub struct ReelInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct ViralityScore {
     pub total: u32,
+    /// What a language model thinks of the things that are said. Missing if none was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<u32>,
     /// How strongly the first three seconds start.
     pub hook: u32,
     pub energy: u32,

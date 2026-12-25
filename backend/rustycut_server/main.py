@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy import Connection, delete, event, select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
-from . import __version__, accounts, history, live, media, projects, versions
+from . import __version__, accounts, administration, history, live, media, projects, versions
 from .actors import ActorSystem
 from .config import Settings
 from .deps import App
@@ -156,7 +156,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 response.headers.setdefault(name, value)
         return response
 
-    routers = (accounts, projects, history, media, live)
+    routers = (accounts, administration, projects, history, media, live)
     for router in (module.router for module in routers):
         api.include_router(router, prefix="/api")
 

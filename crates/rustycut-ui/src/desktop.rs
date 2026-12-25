@@ -64,6 +64,7 @@ pub struct LlmSettings {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub pictures: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -186,6 +187,11 @@ pub async fn llm_settings() -> Result<LlmSettings, String> {
 
 pub async fn save_llm_settings(settings: &LlmSettings) -> Result<(), String> {
     invoke("save_llm_settings", json!({ "settings": settings })).await
+}
+
+/// Asks the model for a short answer to find wrong settings.
+pub async fn check_llm() -> Result<(), String> {
+    invoke("check_llm", json!({})).await
 }
 
 /// Opens a web address in the browser of the system.

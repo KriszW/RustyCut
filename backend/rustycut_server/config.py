@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     """Deleted projects can be restored for this long."""
     llm_base_url: str = ""
     llm_model: str = ""
+    llm_api_key: str = ""
+    llm_pictures: bool = False
+    """Whether the assistant may look at pictures from the videos."""
 
     @property
     def projects_dir(self) -> Path:

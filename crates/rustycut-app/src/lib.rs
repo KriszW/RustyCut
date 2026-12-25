@@ -53,6 +53,7 @@ pub fn run() {
             local::download_speech_model,
             local::llm_settings,
             local::save_llm_settings,
+            local::check_llm,
             local::publish,
         ]);
     #[cfg(mobile)]

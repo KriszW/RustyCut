@@ -25,6 +25,10 @@ pub mod folder;
 #[cfg(feature = "native")]
 mod gpu;
 #[cfg(feature = "native")]
+mod highlights;
+#[cfg(feature = "native")]
+pub mod llm;
+#[cfg(feature = "native")]
 pub mod mcp;
 #[cfg(feature = "native")]
 pub mod media;

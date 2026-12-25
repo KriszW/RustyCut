@@ -1,12 +1,13 @@
 //! Signing in, the own account, the people on a server and the language model.
 
-use crate::api::{self, User};
+use crate::api::{self, Account, User};
 use crate::desktop::{self, LlmSettings};
 use crate::editor::share::CopyField;
 use crate::ui::*;
 use crate::{App, Route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use serde::Deserialize;
 use serde_json::json;
 
 /// `new` is for choosing a password instead of entering the one that exists.
@@ -378,25 +379,57 @@ pub fn People(open: RwSignal<bool>) -> impl IntoView {
     }
 }
 
-/// The desktop app talks to the language model directly.
+/// The language model behind the assistant: of a server, or of this computer without an account.
 #[component]
-pub fn AssistantSettings(open: RwSignal<bool>) -> impl IntoView {
+pub fn AssistantSettings(open: RwSignal<bool>, account: Option<Account>) -> impl IntoView {
+    #[derive(Deserialize)]
+    struct Current {
+        base_url: String,
+        model: String,
+        pictures: bool,
+        has_key: bool,
+    }
     let toasts = expect_context::<Toasts>();
     let (address, model, key) = (
         RwSignal::new(String::new()),
         RwSignal::new(String::new()),
         RwSignal::new(String::new()),
     );
+    let pictures = RwSignal::new(false);
+    let has_key = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let on_server = account.is_some();
+    let account = StoredValue::new(account);
     Effect::new(move |_| {
-        if open.get() {
-            spawn_local(async move {
-                if let Ok(s) = desktop::llm_settings().await {
-                    address.set(s.base_url);
-                    model.set(s.model);
-                    key.set(s.api_key);
-                }
-            });
+        if !open.get() {
+            return;
         }
+        spawn_local(async move {
+            let current = match account.get_value() {
+                Some(account) => account.get::<Current>("/settings/assistant").await,
+                None => desktop::llm_settings().await.map(|s| {
+                    key.set(s.api_key);
+                    Current {
+                        base_url: s.base_url,
+                        model: s.model,
+                        pictures: s.pictures,
+                        has_key: false,
+                    }
+                }),
+            };
+            match current {
+                Ok(s) => {
+                    address.try_set(s.base_url);
+                    model.try_set(s.model);
+                    pictures.try_set(s.pictures);
+                    has_key.try_set(s.has_key);
+                    if on_server {
+                        key.try_set(String::new());
+                    }
+                }
+                Err(e) => toasts.error(e),
+            }
+        });
     });
     let save = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -404,35 +437,91 @@ pub fn AssistantSettings(open: RwSignal<bool>) -> impl IntoView {
             base_url: address.get_untracked().trim().to_string(),
             model: model.get_untracked().trim().to_string(),
             api_key: key.get_untracked().trim().to_string(),
+            pictures: pictures.get_untracked(),
         };
+        let removed = settings.base_url.is_empty() || settings.model.is_empty();
+        busy.set(true);
         spawn_local(async move {
-            match desktop::save_llm_settings(&settings).await {
-                Ok(()) => open.set(false),
-                Err(e) => toasts.error(e),
+            let account = account.get_value();
+            let saved = match &account {
+                Some(account) => {
+                    // An empty field keeps the key that is already there.
+                    let mut body = json!(settings);
+                    if settings.api_key.is_empty() {
+                        body["api_key"] = serde_json::Value::Null;
+                    }
+                    account.put("/settings/assistant", body).await
+                }
+                None => desktop::save_llm_settings(&settings).await,
+            };
+            let checked = match (&saved, &account) {
+                (Err(_), _) => Ok(()),
+                (Ok(()), _) if removed => Ok(()),
+                (Ok(()), Some(account)) => {
+                    account.post("/settings/assistant/check", json!({})).await
+                }
+                (Ok(()), None) => desktop::check_llm().await,
+            };
+            busy.try_set(false);
+            match (saved, checked) {
+                (Err(e), _) => toasts.error(e),
+                (_, Err(e)) => toasts.error(format!("Saved, but a test failed: {e}")),
+                _ => {
+                    open.try_set(false);
+                    toasts.info(if removed {
+                        "The assistant is switched off."
+                    } else {
+                        "The assistant is ready."
+                    });
+                }
             }
         });
+    };
+    let key_hint = move || match (on_server, has_key.get()) {
+        (true, true) => "A key is stored. Leave this empty to keep it.",
+        (true, false) => "Stored on the server and never shown again. Leave empty for Ollama.",
+        _ => "Stored in your user profile on this computer. Leave empty for Ollama.",
     };
     view! {
         <Dialog open title="Assistant settings">
             <form class="stack" on:submit=save>
                 <p class="muted">
                     "Works with every server that offers the OpenAI chat format, including OpenAI, OpenRouter and Ollama."
+                    {on_server.then_some(" It is used for everybody on this server.")}
                 </p>
                 <TextField
                     label="Server address"
                     value=address
-                    hint="https://api.openai.com/v1, or http://localhost:11434/v1 for Ollama"
+                    hint=if on_server {
+                        "https://api.openai.com/v1, or http://host.docker.internal:11434/v1 for Ollama on the computer that runs the server"
+                    } else {
+                        "https://api.openai.com/v1, or http://localhost:11434/v1 for Ollama"
+                    }
                 />
                 <TextField label="Model" value=model />
-                <TextField
-                    label="API key"
-                    value=key
-                    kind="password"
-                    autocomplete="off"
-                    hint="Stored in your user profile on this computer. Leave empty for Ollama."
-                />
-                <button class="button primary" type="submit">
-                    "Save"
+                <label class="field">
+                    <span>"API key"</span>
+                    <input
+                        type="password"
+                        autocomplete="off"
+                        prop:value=key
+                        on:input=move |ev| key.set(event_target_value(&ev))
+                    />
+                    <small>{key_hint}</small>
+                </label>
+                <label class="check">
+                    <input
+                        type="checkbox"
+                        prop:checked=pictures
+                        on:change=move |ev| pictures.set(event_target_checked(&ev))
+                    />
+                    "Let the assistant look at pictures from the video"
+                </label>
+                <p class="muted">
+                    "It then sees what it changes. Single pictures are sent to the model, which has to understand them. Otherwise it only gets names, texts and what is said."
+                </p>
+                <button class="button primary" type="submit" disabled=busy>
+                    {move || if busy.get() { "Testing…" } else { "Save and test" }}
                 </button>
             </form>
         </Dialog>
