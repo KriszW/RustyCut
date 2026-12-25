@@ -4,12 +4,47 @@
 use crate::analysis::Segment;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::Ms;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const MODEL_FILE: &str = "ggml-base.bin";
-const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
+/// Models that can be downloaded, from fast to accurate. All of them know about 100 languages, but
+/// the first one is only good at English and a few others.
+const MODELS: [Model; 3] = [
+    Model {
+        id: "base",
+        file: "ggml-base.bin",
+        megabytes: 148,
+    },
+    Model {
+        id: "small",
+        file: "ggml-small-q5_1.bin",
+        megabytes: 190,
+    },
+    Model {
+        id: "large-v3-turbo",
+        file: "ggml-large-v3-turbo-q5_0.bin",
+        megabytes: 574,
+    },
+];
+const SOURCE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+/// File with the name of the model that is used.
+const CHOICE: &str = "chosen";
+
+struct Model {
+    id: &'static str,
+    file: &'static str,
+    megabytes: u32,
+}
+
+/// A speech model as the interface shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ModelInfo {
+    pub id: &'static str,
+    pub megabytes: u32,
+    pub installed: bool,
+    pub used: bool,
+}
 
 /// Folder for things that are shared by all projects of a user.
 pub fn data_dir() -> PathBuf {
@@ -23,31 +58,79 @@ pub fn data_dir() -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join("rustycut")
 }
 
-/// Where the speech model is stored. `RUSTYCUT_WHISPER_MODEL` overrides it.
-pub fn model_path() -> PathBuf {
-    match std::env::var_os("RUSTYCUT_WHISPER_MODEL").filter(|p| !p.is_empty()) {
+fn models_dir() -> PathBuf {
+    match std::env::var_os("RUSTYCUT_MODELS_DIR").filter(|p| !p.is_empty()) {
         Some(path) => path.into(),
-        None => data_dir().join("models").join(MODEL_FILE),
+        None => data_dir().join("models"),
     }
 }
 
-/// The speech model, if it has been downloaded.
+/// A model that does not come from here. There is nothing to choose then.
+fn own_model() -> Option<PathBuf> {
+    let path = std::env::var_os("RUSTYCUT_WHISPER_MODEL").filter(|p| !p.is_empty())?;
+    Some(path.into())
+}
+
+/// The model to use from a folder: the chosen one, or any other that is there.
+fn model_in(dir: &Path) -> Option<&'static Model> {
+    let is_there = |m: &&Model| dir.join(m.file).is_file();
+    let chosen = std::fs::read_to_string(dir.join(CHOICE)).unwrap_or_default();
+    let mut installed = MODELS.iter().filter(is_there);
+    installed
+        .clone()
+        .find(|m| m.id == chosen.trim())
+        .or_else(|| installed.next())
+}
+
+/// The speech model, if one has been downloaded.
 pub fn installed_model() -> Option<PathBuf> {
-    Some(model_path()).filter(|p| p.is_file())
+    if let Some(path) = own_model() {
+        return Some(path).filter(|p| p.is_file());
+    }
+    let dir = models_dir();
+    model_in(&dir).map(|m| dir.join(m.file))
 }
 
-/// Downloads the multilingual base model, about 148 MB.
-pub fn download_model() -> Result<PathBuf> {
-    let target = model_path();
-    if target.is_file() {
-        return Ok(target);
+/// The models to choose from.
+pub fn models() -> Vec<ModelInfo> {
+    if own_model().is_some() {
+        return Vec::new();
     }
+    let dir = models_dir();
+    let used = model_in(&dir).map(|m| m.id);
+    let info = |m: &Model| ModelInfo {
+        id: m.id,
+        megabytes: m.megabytes,
+        installed: dir.join(m.file).is_file(),
+        used: used == Some(m.id),
+    };
+    MODELS.iter().map(info).collect()
+}
+
+/// Uses a model from now on, and downloads it if necessary.
+pub fn choose_model(id: &str) -> Result<PathBuf> {
+    if own_model().is_some() {
+        return other("the speech model is set by RUSTYCUT_WHISPER_MODEL");
+    }
+    let Some(model) = MODELS.iter().find(|m| m.id == id) else {
+        return other(format!("unknown speech model: {id}"));
+    };
     if engine().is_none() {
         return other(NO_ENGINE);
     }
-    let dir = target.parent().expect("the model path has a folder");
-    std::fs::create_dir_all(dir).map_err(io_err(dir.display()))?;
-    let mut response = ureq::get(MODEL_URL)
+    let dir = models_dir();
+    std::fs::create_dir_all(&dir).map_err(io_err(dir.display()))?;
+    let target = dir.join(model.file);
+    if !target.is_file() {
+        download(&format!("{SOURCE}/{}", model.file), &target)?;
+    }
+    let choice = dir.join(CHOICE);
+    std::fs::write(&choice, model.id).map_err(io_err(choice.display()))?;
+    Ok(target)
+}
+
+fn download(url: &str, target: &Path) -> Result<()> {
+    let mut response = ureq::get(url)
         .call()
         .map_err(|e| Error::Other(format!("cannot download the speech model: {e}")))?;
     let partial = target.with_extension("partial");
@@ -55,8 +138,7 @@ pub fn download_model() -> Result<PathBuf> {
     std::io::copy(&mut response.body_mut().as_reader(), &mut file)
         .map_err(io_err("downloading the speech model"))?;
     drop(file);
-    std::fs::rename(&partial, &target).map_err(io_err(target.display()))?;
-    Ok(target)
+    std::fs::rename(&partial, target).map_err(io_err(target.display()))
 }
 
 const NO_ENGINE: &str = "speech recognition needs an FFmpeg build with Whisper, or the program whisper-cli from whisper.cpp";
@@ -200,6 +282,19 @@ fn with_filter(source: &Path, model: &Path, temp: &Path) -> Result<Vec<Segment>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_model_is_used_if_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let used = || model_in(dir.path()).map(|m| m.id);
+        assert_eq!(used(), None);
+        std::fs::write(dir.path().join("ggml-base.bin"), "").unwrap();
+        assert_eq!(used(), Some("base"), "from before there was a choice");
+        std::fs::write(dir.path().join(CHOICE), "small").unwrap();
+        assert_eq!(used(), Some("base"));
+        std::fs::write(dir.path().join("ggml-small-q5_1.bin"), "").unwrap();
+        assert_eq!(used(), Some("small"));
+    }
 
     #[test]
     fn reads_the_output_of_whisper_cli() {

@@ -62,6 +62,17 @@ class ServerInfo(BaseModel):
     speech_model: bool
 
 
+class SpeechModel(BaseModel):
+    id: str
+    megabytes: int
+    installed: bool
+    used: bool
+
+
+class SpeechModelIn(BaseModel):
+    model: Annotated[str, StringConstraints(pattern=r"^[a-z0-9.-]{1,40}$")] = "small"
+
+
 WebAddress = Annotated[
     str,
     StringConstraints(strip_whitespace=True, max_length=500, pattern=r"^(https?://\S+)?$"),

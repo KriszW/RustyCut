@@ -98,7 +98,7 @@ async def run_cli(
         limit=_LINE_LIMIT,
         env={
             **os.environ,
-            "RUSTYCUT_WHISPER_MODEL": str(settings.speech_model),
+            "RUSTYCUT_MODELS_DIR": str(settings.models_dir),
             "RUSTYCUT_SKILLS_DIR": str(settings.skills_dir),
             "RUSTYCUT_TEMP_DIR": str(temp or settings.temp_dir),
             **(environment or {}),

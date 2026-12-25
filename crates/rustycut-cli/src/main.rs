@@ -175,8 +175,14 @@ enum Cmd {
         #[arg(long)]
         waveform: PathBuf,
     },
-    /// Download the speech model used for captions (148 MB)
-    DownloadModel,
+    /// Print the speech models for captions as JSON
+    SpeechModels,
+    /// Use a speech model from now on, and download it if necessary
+    DownloadModel {
+        /// base (148 MB, fast), small (190 MB) or large-v3-turbo (574 MB, the most accurate)
+        #[arg(default_value = "small")]
+        model: String,
+    },
     /// Start an MCP server on standard input and output
     Mcp {
         /// Project folder to open right away
@@ -344,7 +350,10 @@ fn run(command: Cmd) -> Result<()> {
                 media::waveform(&file, &waveform)?;
             }
         }
-        Cmd::DownloadModel => print(json!({"file": transcribe::download_model()?})),
+        Cmd::SpeechModels => print(json!(transcribe::models())),
+        Cmd::DownloadModel { model } => {
+            print(json!({"file": transcribe::choose_model(&model)?}));
+        }
         Cmd::Mcp { project } => {
             let mut server = mcp::Server::new(project.as_deref())?;
             server

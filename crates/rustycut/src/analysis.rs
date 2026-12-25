@@ -18,6 +18,9 @@ pub struct Analysis {
     pub beats: Vec<Ms>,
     /// Missing until a speech model has been run.
     pub transcript: Option<Vec<Segment>>,
+    /// File name of that model, so that a better one can do it again.
+    #[serde(default)]
+    pub transcript_by: String,
 }
 
 /// Something that was said.

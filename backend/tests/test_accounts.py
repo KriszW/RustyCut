@@ -204,6 +204,19 @@ def test_the_administrator_sets_up_the_assistant(
     assert client.get("/api/server").json()["assistant"] is False
 
 
+def test_speech_models_can_be_chosen_by_the_administrator(anna: Person, settings: Settings):
+    ben = anna.invite("Ben")
+    ben.request("GET", "/speech-models", 403)
+    ben.request("POST", "/speech-model", 403, json={"model": "small"})
+    assert not any(m["installed"] for m in anna.request("GET", "/speech-models"))
+    settings.models_dir.mkdir()
+    (settings.models_dir / "ggml-base.bin").touch()
+    used = [m["id"] for m in anna.request("GET", "/speech-models") if m["used"]]
+    assert used == ["base"]
+    assert anna.client.get("/api/server").json()["speech_model"] is True
+    anna.request("POST", "/speech-model", 422, json={"model": "../secret"})
+
+
 def test_the_website_is_served_with_a_strict_policy(settings: Settings, tmp_path: Path):
     web = tmp_path / "web"
     web.mkdir()

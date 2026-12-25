@@ -23,6 +23,8 @@ from .schemas import (
     ServerInfo,
     SignedIn,
     Skill,
+    SpeechModel,
+    SpeechModelIn,
     TokenOut,
     UserOut,
 )
@@ -47,7 +49,7 @@ async def server_info(app: AppState, db: Db) -> ServerInfo:
         version=__version__,
         needs_first_account=not await _has_users(db),
         assistant=(await assistant_settings(app.settings, db)).is_complete,
-        speech_model=app.settings.speech_model.is_file(),
+        speech_model=app.settings.has_speech_model,
     )
 
 
@@ -185,13 +187,18 @@ async def installed_skills(app: AppState, user: CurrentUser) -> list[Skill]:
     return [Skill(**s) for s in await run_cli(app.settings, "skills")]
 
 
+@router.get("/speech-models")
+async def list_speech_models(app: AppState, admin: Admin) -> list[SpeechModel]:
+    return [SpeechModel(**m) for m in await run_cli(app.settings, "speech-models")]
+
+
 @router.post("/speech-model", status_code=204)
-async def download_speech_model(app: AppState, db: Db, admin: Admin) -> None:
-    """Downloads the model for captions, about 148 MB."""
+async def choose_speech_model(body: SpeechModelIn, app: AppState, db: Db, admin: Admin) -> None:
+    """Uses a model for captions from now on. Up to 574 MB are downloaded for that."""
     # Do not keep a database connection during the download.
     await db.commit()
     async with _model_lock:
         try:
-            await run_cli(app.settings, "download-model")
+            await run_cli(app.settings, "download-model", body.model)
         except EngineError as e:
             raise HTTPException(502, str(e)) from e

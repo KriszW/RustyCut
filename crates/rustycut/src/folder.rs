@@ -310,7 +310,21 @@ impl Folder {
         let cached: Option<Analysis> = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
-        let complete = |a: &Analysis| a.transcript.is_some() || model.is_none();
+        let name = |m: &Path| {
+            m.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let model_name = model.map(name);
+        let complete = |a: &Analysis| match &model_name {
+            None => true,
+            // There was only this model before the name was stored.
+            Some(name) if a.transcript_by.is_empty() => {
+                a.transcript.is_some() && name == "ggml-base.bin"
+            }
+            Some(name) => a.transcript_by == *name,
+        };
         if let Some(a) = cached.as_ref().filter(|a| complete(a)) {
             return Ok(a.clone());
         }
@@ -322,6 +336,7 @@ impl Folder {
         if let Some(model) = model.filter(|_| asset.has_audio) {
             let temp = self.temp_dir()?;
             analysis.transcript = Some(crate::transcribe::transcribe(&source, model, temp.path())?);
+            analysis.transcript_by = name(model);
         }
         let json = serde_json::to_vec(&analysis).expect("analysis serialises");
         std::fs::write(&path, json).map_err(io_err(path.display()))?;

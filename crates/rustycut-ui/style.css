@@ -1052,6 +1052,12 @@ progress {
   gap: 8px;
 }
 
+.speech-model summary {
+  width: fit-content;
+  padding: 4px 0;
+  color: var(--color-muted-foreground);
+}
+
 .auto-section + .auto-section {
   margin-top: 20px;
   padding-top: 20px;

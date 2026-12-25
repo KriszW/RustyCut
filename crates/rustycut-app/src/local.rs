@@ -477,9 +477,14 @@ pub async fn installed(app: AppHandle) -> Reply<Value> {
 }
 
 #[tauri::command]
-pub async fn download_speech_model(app: AppHandle) -> Reply<()> {
-    in_background(app, |_, _| {
-        transcribe::download_model().map(|_| ()).map_err(text)
+pub async fn speech_models(app: AppHandle) -> Reply<Value> {
+    in_background(app, |_, _| Ok(json!(transcribe::models()))).await
+}
+
+#[tauri::command]
+pub async fn choose_speech_model(app: AppHandle, model: String) -> Reply<()> {
+    in_background(app, move |_, _| {
+        transcribe::choose_model(&model).map(|_| ()).map_err(text)
     })
     .await
 }

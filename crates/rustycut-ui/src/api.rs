@@ -45,6 +45,14 @@ pub struct Installed {
     pub speech_model: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
+pub struct SpeechModel {
+    pub id: String,
+    pub megabytes: u32,
+    pub installed: bool,
+    pub used: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ProjectSummary {
     pub id: String,

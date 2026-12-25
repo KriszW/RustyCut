@@ -56,9 +56,15 @@ class Settings(BaseSettings):
         return self.data_dir / "temp"
 
     @property
-    def speech_model(self) -> Path:
-        path = os.environ.get("RUSTYCUT_WHISPER_MODEL")
-        return Path(path) if path else self.data_dir / "models" / "ggml-base.bin"
+    def models_dir(self) -> Path:
+        return self.data_dir / "models"
+
+    @property
+    def has_speech_model(self) -> bool:
+        """The editing engine decides which one is used."""
+        if path := os.environ.get("RUSTYCUT_WHISPER_MODEL"):
+            return Path(path).is_file()
+        return any(self.models_dir.glob("ggml-*.bin"))
 
     @property
     def skills_dir(self) -> Path:

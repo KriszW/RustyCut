@@ -1,7 +1,7 @@
 //! Editing with natural language, and the skills that guide it.
 
 use crate::account::AssistantSettings;
-use crate::api::Account;
+use crate::api::{self, Account};
 use crate::desktop;
 use crate::session::Session;
 use crate::ui::*;
@@ -519,29 +519,108 @@ fn Skills(open: RwSignal<bool>, all_skills: Memo<Vec<Skill>>) -> impl IntoView {
     }
 }
 
-/// Offers to download the speech model where it is missing.
+/// What to expect from a speech model.
+fn describe(model: &api::SpeechModel) -> String {
+    let text = match model.id.as_str() {
+        "base" => "Fast, but only good at English",
+        "small" => "Balanced, for all languages",
+        "large-v3-turbo" => "Most accurate, takes the longest",
+        other => other,
+    };
+    if model.installed {
+        text.to_string()
+    } else {
+        format!("{text} ({} MB)", model.megabytes)
+    }
+}
+
+/// Offers to download a speech model where there is none, and lets people change it later.
 #[component]
 pub fn SpeechModel() -> impl IntoView {
     let session = expect_context::<Session>();
     let toasts = expect_context::<Toasts>();
     let busy = RwSignal::new(false);
+    let models = RwSignal::new(Vec::<api::SpeechModel>::new());
+    let chosen = RwSignal::new("small".to_string());
     let is_admin = session.account().is_none_or(|(_, a)| a.user.is_admin);
-    let download = move |_| {
+    let missing = move || session.installed.with(|i| !i.speech_model);
+    let load = move || {
+        spawn_local(async move {
+            let list = match session.account() {
+                Some((_, account)) => account.get("/speech-models").await,
+                None => desktop::speech_models().await,
+            };
+            let Ok(list): Result<Vec<api::SpeechModel>, _> = list else {
+                return;
+            };
+            if let Some(used) = list.iter().find(|m| m.used) {
+                chosen.try_set(used.id.clone());
+            }
+            models.try_set(list);
+        });
+    };
+    if is_admin {
+        load();
+    }
+    let used = move || models.with(|m| m.iter().find(|m| m.used).map(|m| m.id.clone()));
+    let use_it = move |_| {
         busy.set(true);
         spawn_local(async move {
+            let model = chosen.get_untracked();
             let result = match session.account() {
-                Some((_, account)) => account.post::<()>("/speech-model", json!({})).await,
-                None => desktop::download_speech_model().await,
+                Some((_, account)) => {
+                    let body = json!({ "model": model });
+                    account.post::<()>("/speech-model", body).await
+                }
+                None => desktop::choose_speech_model(&model).await,
             };
             busy.try_set(false);
             match result {
-                Ok(()) => session.refresh_installed(),
+                Ok(()) => {
+                    session.refresh_installed();
+                    load();
+                    toasts.info("The speech model is ready.");
+                }
                 Err(e) => toasts.error(e),
             }
         });
     };
+    let choice = move || {
+        view! {
+            <label class="field">
+                <span>"Speech model"</span>
+                <select on:change=move |ev| chosen.set(event_target_value(&ev)) disabled=busy>
+                    <For each=move || models.get() key=|m| m.clone() let:model>
+                        <option
+                            value=model.id.clone()
+                            selected={
+                                let id = model.id.clone();
+                                move || chosen.with(|c| *c == id)
+                            }
+                        >
+                            {describe(&model)}
+                        </option>
+                    </For>
+                </select>
+            </label>
+            <Show when=move || used() != Some(chosen.get())>
+                <button type="button" class="button small" disabled=busy on:click=use_it>
+                    <IconView icon=Icon::Download />
+                    {move || {
+                        let there = models
+                            .with(|m| m.iter().any(|m| m.installed && m.id == chosen.get()));
+                        match (busy.get(), there) {
+                            (true, _) => "Downloading…",
+                            (_, true) => "Use it",
+                            _ => "Download",
+                        }
+                    }}
+                </button>
+            </Show>
+        }
+    };
     view! {
-        <Show when=move || session.installed.with(|i| !i.speech_model)>
+        <Show when=missing>
             <div class="hint">
                 <p>
                     {if is_admin {
@@ -550,18 +629,14 @@ pub fn SpeechModel() -> impl IntoView {
                         "Captions need a speech model. Ask the administrator to download it."
                     }}
                 </p>
-                {is_admin
-                    .then(|| {
-                        view! {
-                            <button type="button" class="button small" disabled=busy on:click=download>
-                                <IconView icon=Icon::Download />
-                                {move || {
-                                    if busy.get() { "Downloading…" } else { "Download (148 MB)" }
-                                }}
-                            </button>
-                        }
-                    })}
+                <Show when=move || !models.with(Vec::is_empty)>{choice}</Show>
             </div>
+        </Show>
+        <Show when=move || !missing() && !models.with(Vec::is_empty)>
+            <details class="speech-model">
+                <summary>"Speech model"</summary>
+                <div class="stack">{choice}</div>
+            </details>
         </Show>
     }
 }

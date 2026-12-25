@@ -1,7 +1,7 @@
 //! Talks to the desktop app. In the browser and on phones there are no local projects, so nothing
 //! here is used.
 
-use crate::api::Installed;
+use crate::api::{Installed, SpeechModel};
 use rustycut::versions::Version;
 use rustycut::{Asset, Command, Project, ProjectKind};
 use serde::de::DeserializeOwned;
@@ -177,8 +177,13 @@ pub async fn installed() -> Result<Installed, String> {
     invoke("installed", json!({})).await
 }
 
-pub async fn download_speech_model() -> Result<(), String> {
-    invoke("download_speech_model", json!({})).await
+pub async fn speech_models() -> Result<Vec<SpeechModel>, String> {
+    invoke("speech_models", json!({})).await
+}
+
+/// Downloads the model if necessary.
+pub async fn choose_speech_model(model: &str) -> Result<(), String> {
+    invoke("choose_speech_model", json!({ "model": model })).await
 }
 
 pub async fn llm_settings() -> Result<LlmSettings, String> {
