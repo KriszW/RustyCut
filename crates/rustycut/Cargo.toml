@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["native"]
-native = ["dep:base64", "dep:resvg", "dep:tempfile", "dep:ureq"]
+native = ["dep:base64", "dep:pollster", "dep:resvg", "dep:tempfile", "dep:ureq", "dep:wgpu"]
 
 [dependencies]
 schemars.workspace = true
@@ -18,9 +18,11 @@ ttf-parser = "0.25"
 uuid = { version = "1", features = ["v4"] }
 
 base64 = { version = "0.23", optional = true }
+pollster = { version = "1", optional = true }
 resvg = { version = "0.51", optional = true, default-features = false, features = ["text", "system-fonts"] }
 tempfile = { version = "3", optional = true }
 ureq = { version = "3", optional = true, features = ["json"] }
+wgpu = { version = "31", optional = true, default-features = false, features = ["dx12", "metal", "std", "vulkan", "wgsl"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1", features = ["v4", "js"] }

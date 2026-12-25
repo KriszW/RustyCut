@@ -257,6 +257,95 @@ fn preview_and_export_agree_on_positions() {
     }
 }
 
+/// The graphics card and the filters of FFmpeg have to make the same video. Skipped if there is no
+/// graphics card, unless `RUSTYCUT_RENDERER=gpu` asks for one.
+#[test]
+fn both_renderers_make_the_same_video() {
+    use rustycut::render::{Encoder, PROCESSOR, Renderer};
+    let (_dir, folder, mut p) = project();
+    let source = "testsrc2=s=640x360:r=25:d=3,gblur=sigma=2";
+    let args = ["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p"];
+    ffmpeg(&args, &folder.root().join("moving.mp4"));
+    folder.rescan(&mut p).unwrap();
+    let asset = p.assets[0].id.clone();
+    let moving = |kind, duration_ms| Some(Transition { kind, duration_ms });
+    let changes: [fn(&mut Clip); 8] = [
+        |c| c.transform.rotation = 20.0,
+        |c| (c.effects.blur, c.transform.y) = (18.0, 0.1),
+        |c| c.key = Some(ChromaKey::default()),
+        |c| (c.effects.sharpen, c.effects.vignette, c.effects.temperature) = (0.5, 0.7, 0.5),
+        |c| {
+            c.mask = Some(Mask {
+                shape: ShapeKind::Heart,
+                feather: 0.2,
+                ..Default::default()
+            })
+        },
+        |c| (c.transform.crop_left, c.transform.flip_h, c.transform.x) = (0.3, true, -0.2),
+        |c| (c.effects.hue, c.effects.contrast, c.transform.opacity) = (90.0, 1.4, 0.7),
+        |c| (c.effects.blend, c.effects.blur) = (BlendMode::Screen, 3.0),
+    ];
+    let kinds = [
+        TransitionKind::SlideLeft,
+        TransitionKind::WipeUp,
+        TransitionKind::Circle,
+        TransitionKind::Pop,
+    ];
+    for (i, change) in changes.into_iter().enumerate() {
+        let start = i as Ms * 700;
+        add(&mut p, 0, media_clip(&asset, start, 700, 300, 1.0));
+        let mut clip = media_clip(&asset, start, 700, 1000, 1.5);
+        clip.transform.scale = 0.8;
+        clip.transition = moving(kinds[i % 4], 300);
+        clip.exit = moving(kinds[(i + 1) % 4], 200);
+        change(&mut clip);
+        add(&mut p, 1, clip);
+    }
+    let make = |renderer| {
+        let out = folder.export_path(&format!("{renderer:?}.mp4")).unwrap();
+        let options = ExportOptions {
+            renderer,
+            encoder: Encoder::X264,
+            ..Default::default()
+        };
+        let (seq, none) = (&p.sequences[0], Cancel::default());
+        let how = render::export(&folder, &p, seq, &options, &out, &none, |_| {}).unwrap();
+        (out, how)
+    };
+    let (drawn, how) = make(Renderer::Auto);
+    assert_eq!(how.gpu_error, None);
+    if how.renderer == PROCESSOR {
+        eprintln!("skipped, because there is no graphics card");
+        return;
+    }
+    let (filtered, _) = make(Renderer::Cpu);
+    let pixels = |file: &Path| {
+        let mut c = media::ffmpeg();
+        c.arg("-i").arg(file);
+        c.args(["-vf", "scale=80:45:flags=area,format=rgb24"]);
+        c.args(["-f", "rawvideo", "pipe:1"]);
+        media::output(&mut c).unwrap()
+    };
+    let (drawn, filtered) = (pixels(&drawn), pixels(&filtered));
+    assert_eq!(
+        (drawn.len(), filtered.len()),
+        (168 * 80 * 45 * 3, drawn.len())
+    );
+    for (n, (a, b)) in drawn
+        .chunks(80 * 45 * 3)
+        .zip(filtered.chunks(80 * 45 * 3))
+        .enumerate()
+    {
+        let differences = || a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64);
+        let mean = differences().sum::<f64>() / a.len() as f64;
+        let far = differences().filter(|d| *d > 60.0).count();
+        assert!(
+            mean < 6.0 && far < 150,
+            "frame {n}: {mean:.2}, {far} far off"
+        );
+    }
+}
+
 /// Only the part of a picture that can be seen is enlarged. A mask that hides nothing turns that
 /// off, and the video has to look the same.
 #[test]

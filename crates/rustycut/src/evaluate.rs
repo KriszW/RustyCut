@@ -169,6 +169,16 @@ pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
     previous.map_or(fallback, |k| k.value)
 }
 
+/// The largest scale that a clip has at any time, not counting transitions.
+pub fn largest_scale(clip: &Clip) -> f64 {
+    let scales = clip.keyframes.iter();
+    scales
+        .filter(|k| k.property == KeyframeProperty::Scale)
+        .map(|k| k.value)
+        .reduce(f64::max)
+        .unwrap_or(clip.transform.scale)
+}
+
 /// Places a clip as the user sees it at `local_ms`. A property that is animated gets a keyframe at
 /// that moment, so the animation keeps working. Other properties change for the whole clip.
 pub fn place(clip: &Clip, local_ms: Ms, patch: &TransformPatch) -> Command {
@@ -229,7 +239,7 @@ pub fn layers_at(seq: &Sequence, at_ms: Ms) -> Vec<Layer> {
         for (i, clip) in track.clips.iter().enumerate() {
             let end = clip.end_ms() + tail_ms(track, i);
             if at_ms >= clip.start_ms && at_ms < end {
-                layers.push(layer(&track.id, clip, at_ms - clip.start_ms));
+                layers.push(layer(&track.id, clip, (at_ms - clip.start_ms) as f64));
             }
         }
     }
@@ -237,8 +247,7 @@ pub fn layers_at(seq: &Sequence, at_ms: Ms) -> Vec<Layer> {
 }
 
 /// The placement of a clip `local` milliseconds after its start.
-pub(crate) fn layer(track_id: &str, clip: &Clip, local: Ms) -> Layer {
-    let t = local as f64;
+pub(crate) fn layer(track_id: &str, clip: &Clip, t: f64) -> Layer {
     let mut out = Layer {
         clip_id: clip.id.clone(),
         track_id: track_id.into(),
@@ -253,7 +262,7 @@ pub(crate) fn layer(track_id: &str, clip: &Clip, local: Ms) -> Layer {
     };
     let entering = effective_transition(clip).map(|(kind, d)| (movement(kind, false), t, d));
     let leaving = effective_exit(clip)
-        .map(|(kind, d)| (movement(kind, true), (clip.duration_ms - local) as f64, d));
+        .map(|(kind, d)| (movement(kind, true), clip.duration_ms as f64 - t, d));
     for (m, time, duration) in entering.into_iter().chain(leaving) {
         let p = (time / duration as f64).clamp(0.0, 1.0);
         let left = 1.0 - Easing::EaseInOut.at(p);
@@ -283,12 +292,12 @@ pub(crate) fn layer(track_id: &str, clip: &Clip, local: Ms) -> Layer {
         out.opacity *= (t / clip.fade_in_ms as f64).min(1.0);
     }
     if clip.fade_out_ms > 0 {
-        let remaining = (clip.duration_ms - local) as f64;
+        let remaining = clip.duration_ms as f64 - t;
         out.opacity *= (remaining / clip.fade_out_ms as f64).clamp(0.0, 1.0);
     }
     if let ClipContent::Media(m) = &clip.content {
-        let inside = local.min(clip.duration_ms - 1).max(0);
-        out.source_ms = m.source_in_ms + (inside as f64 * m.speed) as Ms;
+        let inside = t.min((clip.duration_ms - 1) as f64).max(0.0);
+        out.source_ms = m.source_in_ms + (inside * m.speed) as Ms;
     }
     out
 }

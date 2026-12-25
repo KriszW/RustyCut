@@ -7,26 +7,28 @@ use crate::evaluate::{
     self, effective_exit, effective_transition, movement, natural_size, tail_ms,
 };
 use crate::folder::Folder;
+use crate::gpu::{self, Gpu};
 use crate::look::{self, KeyPlan};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::svg;
+use resvg::{tiny_skia, usvg};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::Write;
-use std::panic::resume_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
 use std::thread::ScopedJoinHandle;
-use std::time::Duration;
 
 /// Every open video needs about 150 MB.
 const MAX_CLIPS_PER_PIECE: usize = 4;
 const AUDIO_RATE: u32 = 48_000;
 /// Every thread keeps some pictures in memory.
-const DECODER_THREADS: &str = "4";
+pub(crate) const DECODER_THREADS: &str = "4";
 /// Turns transparency into a grey picture.
 const ALPHA: &str = "format=rgba,alphaextract,format=gray";
 
@@ -43,11 +45,40 @@ pub enum Quality {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Encoder {
-    /// Runs on the processor and works everywhere.
+    /// The graphics card if it can do it, otherwise the processor.
     #[default]
+    Auto,
+    /// The processor. Works everywhere.
     X264,
-    /// Runs on an NVIDIA graphics card.
-    Nvenc,
+    /// The graphics card, or the processor if there is none that can do it.
+    #[serde(alias = "nvenc")]
+    Hardware,
+}
+
+/// What draws the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Renderer {
+    /// The graphics card if there is one and it works, otherwise the processor.
+    #[default]
+    Auto,
+    /// Only the graphics card. Also accepts a driver that imitates one.
+    Gpu,
+    /// Only the processor.
+    Cpu,
+}
+
+impl Renderer {
+    /// The environment variable `RUSTYCUT_RENDERER` replaces `auto`, for tests and for servers with
+    /// a graphics card that should not be used.
+    fn chosen(self) -> Renderer {
+        let wanted = std::env::var("RUSTYCUT_RENDERER").unwrap_or_default();
+        match (self, wanted.as_str()) {
+            (Renderer::Auto, "gpu") => Renderer::Gpu,
+            (Renderer::Auto, "cpu") => Renderer::Cpu,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -87,6 +118,7 @@ impl Format {
 pub struct ExportOptions {
     pub quality: Quality,
     pub encoder: Encoder,
+    pub renderer: Renderer,
     pub format: Format,
     /// Length of the shorter side in pixels, for example 720. Leave out to keep the size of the
     /// sequence.
@@ -96,6 +128,27 @@ pub struct ExportOptions {
 }
 
 impl ExportOptions {
+    /// The type of the files that contain only a part of the video.
+    fn piece_extension(&self) -> &'static str {
+        if self.format == Format::Webm {
+            "webm"
+        } else {
+            "mp4"
+        }
+    }
+
+    /// Decides which encoder is used on this computer for pictures of this size.
+    fn with_working_encoder(&self, size: (u32, u32)) -> ExportOptions {
+        let mut options = self.clone();
+        let on_processor = self.encoder == Encoder::X264 || self.format == Format::Webm;
+        options.encoder = if on_processor || hardware_encoder(size).is_none() {
+            Encoder::X264
+        } else {
+            Encoder::Hardware
+        };
+        options
+    }
+
     /// The sequence with the wanted frame rate, and output pixels per canvas pixel.
     fn prepare(&self, seq: &Sequence) -> Result<(Sequence, f64)> {
         let gif = self.format == Format::Gif;
@@ -120,12 +173,12 @@ impl ExportOptions {
 
 /// A half-open range of output frames.
 #[derive(Clone, Copy, Debug)]
-struct Frames {
-    from: i64,
-    to: i64,
+pub(crate) struct Frames {
+    pub from: i64,
+    pub to: i64,
 }
 
-fn frame_at(ms: Ms, fps: u32) -> i64 {
+pub(crate) fn frame_at(ms: Ms, fps: u32) -> i64 {
     (ms as f64 * fps as f64 / 1000.0).round() as i64
 }
 
@@ -192,13 +245,36 @@ impl Layer<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct Builder<'a> {
-    folder: &'a Folder,
-    project: &'a Project,
-    seq: &'a Sequence,
-    temp: &'a Path,
+pub(crate) struct Builder<'a> {
+    pub folder: &'a Folder,
+    pub project: &'a Project,
+    pub seq: &'a Sequence,
+    pub temp: &'a Path,
     /// Output pixels per canvas pixel.
-    scale: f64,
+    pub scale: f64,
+}
+
+/// Where to begin reading a video, in seconds of the file.
+pub(crate) struct VideoStart {
+    /// The position that belongs to the first picture.
+    pub source: f64,
+    /// How much earlier to begin, because the picture that is visible at that moment can have
+    /// started before it.
+    pub early: f64,
+    pub length: f64,
+}
+
+/// `local` is the time since the beginning of the clip in seconds.
+pub(crate) fn video_start(clip: &Clip, media: &MediaProps, local: f64, fps: f64) -> VideoStart {
+    let clip_end = clip.duration_ms as f64 / 1000.0;
+    // Under a transition only the last frame is needed.
+    let from = local.min(clip_end - 1.0 / fps).max(0.0);
+    let source = media.source_in_ms as f64 / 1000.0 + from * media.speed;
+    VideoStart {
+        source,
+        early: source.min(0.5),
+        length: (clip_end - from + 1.0 / fps) * media.speed,
+    }
 }
 
 /// Writes a number without exponent notation, which FFmpeg expressions do not accept.
@@ -277,7 +353,7 @@ fn choose(parts: &[(f64, String)], t: &str) -> String {
 }
 
 impl Builder<'_> {
-    fn output_size(&self) -> (u32, u32) {
+    pub fn output_size(&self) -> (u32, u32) {
         let even = |v: u32| (((v as f64 * self.scale) / 2.0).round() as u32 * 2).max(2);
         (even(self.seq.width), even(self.seq.height))
     }
@@ -337,13 +413,7 @@ impl Builder<'_> {
         let (nw, nh) = natural_size(self.project, self.seq, clip);
         let t = &clip.transform;
 
-        let max_scale = clip
-            .keyframes
-            .iter()
-            .filter(|k| k.property == KeyframeProperty::Scale)
-            .map(|k| k.value)
-            .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
-            .unwrap_or(t.scale);
+        let max_scale = evaluate::largest_scale(clip);
         let k = self.scale * max_scale;
 
         let mut l = Layer {
@@ -370,16 +440,14 @@ impl Builder<'_> {
                 if asset.kind == AssetKind::Image {
                     l.graph.inputs.push(still_input(path, fps));
                 } else {
-                    let clip_end = clip.duration_ms as f64 / 1000.0;
-                    // Under a transition only the last frame is needed.
-                    let from = local_start.min(clip_end - 1.0 / fps).max(0.0);
-                    let source = m.source_in_ms as f64 / 1000.0 + from * m.speed;
-                    // The picture that is visible at that moment can have begun a little earlier.
-                    let early = source.min(0.5);
+                    let VideoStart {
+                        source,
+                        early,
+                        length,
+                    } = video_start(clip, m, local_start, fps);
                     // Without an offset, FFmpeg decodes all clips at once and keeps the pictures
                     // until it is their turn.
                     let offset = (shown.from - range.from) as f64 / fps;
-                    let length = (clip_end - from + 1.0 / fps) * m.speed;
                     l.graph.inputs.push(vec![
                         "-threads".into(),
                         DECODER_THREADS.into(),
@@ -422,7 +490,7 @@ impl Builder<'_> {
                 };
                 let path = self.temp.join(format!("{}.png", clip.id));
                 if !path.exists() {
-                    rasterise(&drawing, k, &path)?;
+                    save(&rasterise(&drawing, k)?, &path)?;
                 }
                 l.graph
                     .inputs
@@ -523,7 +591,7 @@ impl Builder<'_> {
                     width: nw * cw,
                     height: nh * ch,
                 };
-                rasterise(&drawing, k, &path)?;
+                save(&rasterise(&drawing, k)?, &path)?;
             }
             let input = format!("[{}:v:0]", l.graph.inputs.len());
             let path = path.to_string_lossy().into_owned();
@@ -776,7 +844,7 @@ impl Builder<'_> {
         let mut half = (0.0f64, 0.0f64);
         for n in shown.from..shown.to {
             let local = (n - first) as f64 * 1000.0 / self.seq.fps as f64;
-            let l = evaluate::layer("", clip, local.round() as Ms);
+            let l = evaluate::layer("", clip, local);
             let (sin, cos) = l.rotation.to_radians().sin_cos();
             // The canvas as seen from the centre of the picture.
             let (x, y) = (-l.x * w, -l.y * h);
@@ -808,7 +876,7 @@ impl Builder<'_> {
             let drawing = svg::text_at(text, at, clip.duration_ms);
             if drawing.markup != last {
                 let name = format!("{}-{n}.png", clip.id);
-                rasterise(&drawing, scale, &self.temp.join(&name))?;
+                save(&rasterise(&drawing, scale)?, &self.temp.join(&name))?;
                 pictures.push((name, 0));
                 last = drawing.markup;
             }
@@ -868,32 +936,10 @@ impl Builder<'_> {
             chain.push(format!("lutrgb=r={f}:g={f}:b={f}"));
         }
         if e.saturation != 1.0 {
-            let s = e.saturation;
-            chain.push(matrix([
-                [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s],
-                [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s],
-                [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s],
-            ]));
+            chain.push(matrix(look::saturation(e.saturation)));
         }
         if e.hue != 0.0 {
-            let (s, c) = e.hue.to_radians().sin_cos();
-            chain.push(matrix([
-                [
-                    0.213 + c * 0.787 - s * 0.213,
-                    0.715 - c * 0.715 - s * 0.715,
-                    0.072 - c * 0.072 + s * 0.928,
-                ],
-                [
-                    0.213 - c * 0.213 + s * 0.143,
-                    0.715 + c * 0.285 + s * 0.140,
-                    0.072 - c * 0.072 - s * 0.283,
-                ],
-                [
-                    0.213 - c * 0.213 - s * 0.787,
-                    0.715 - c * 0.715 + s * 0.715,
-                    0.072 + c * 0.928 + s * 0.072,
-                ],
-            ]));
+            chain.push(matrix(look::hue(e.hue)));
         }
         if e.blur > 0.0 {
             chain.push(format!(
@@ -1147,8 +1193,8 @@ fn fonts() -> &'static resvg::usvg::FontdbResolver {
         })
     })
 }
-fn rasterise(drawing: &svg::Drawing, scale: f64, target: &Path) -> Result<()> {
-    use resvg::{tiny_skia, usvg};
+/// Draws a picture. `scale` is the number of pixels per canvas pixel.
+pub(crate) fn rasterise(drawing: &svg::Drawing, scale: f64) -> Result<tiny_skia::Pixmap> {
     let resolvers = usvg::Resolvers {
         font: fonts(),
         ..Default::default()
@@ -1163,9 +1209,12 @@ fn rasterise(drawing: &svg::Drawing, scale: f64, target: &Path) -> Result<()> {
         pixels.height() as f32 / drawing.height as f32,
     );
     resvg::render(&tree, transform, &mut pixels.as_mut());
-    pixels
-        .save_png(target)
-        .map_err(|e| Error::Other(format!("cannot write {}: {e}", target.display())))
+    Ok(pixels)
+}
+
+fn save(pixels: &tiny_skia::Pixmap, target: &Path) -> Result<()> {
+    let saved = pixels.save_png(target);
+    saved.map_err(|e| Error::Other(format!("cannot write {}: {e}", target.display())))
 }
 
 fn ffmpeg_with_graph(g: &Graph, script: &Path) -> Result<std::process::Command> {
@@ -1197,6 +1246,10 @@ pub fn frame(
         scale: (max_side as f64 / longest).min(1.0),
     };
     let from = (at_ms.max(0) as f64 * seq.fps as f64 / 1000.0).floor() as i64;
+    // Starting the graphics card takes longer than drawing one picture without it.
+    if Renderer::Auto.chosen() == Renderer::Gpu {
+        return save(&gpu::picture(&Gpu::open(true)?, &builder, from)?, target);
+    }
     let graph = builder.video(Frames { from, to: from + 1 })?;
     let mut c = ffmpeg_with_graph(&graph, &temp.path().join("frame.txt"))?;
     c.args([
@@ -1215,39 +1268,40 @@ pub fn frame(
     media::run(&mut c, &Cancel::default())
 }
 
+/// Neither the encoder of a graphics card nor x264 gets faster with more than this.
+const GPU_PARTS: i64 = 2;
+/// Parts of a video that are shorter are not worth the time it takes to start FFmpeg.
+const SHORTEST_PART_MS: i64 = 4000;
+
 /// One FFmpeg can only keep about five cores busy.
 fn pieces_at_once() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 5).clamp(1, 4))
 }
 
-/// The sound and the picture of a piece.
-type PieceFiles = (PathBuf, Option<PathBuf>);
-
-/// Renders all pieces, several at once on a large computer. `progress` receives the number of
-/// finished frames.
-fn render_pieces(
-    builder: &Builder,
-    options: &ExportOptions,
+/// Runs `work` for all pieces, several at once. `progress` receives the number of finished frames.
+fn for_all_pieces(
     pieces: &[Frames],
+    at_once: usize,
     cancel: &Cancel,
+    work: impl Fn(usize, Frames, &Cancel, &mut dyn FnMut(f64)) -> Result<PathBuf> + Sync,
     mut progress: impl FnMut(f64),
-) -> Result<Vec<PieceFiles>> {
+) -> Result<Vec<PathBuf>> {
     let next = AtomicUsize::new(0);
     // Also stops the others when one fails.
-    let stop = Cancel::default();
+    let stop = cancel.part();
     let (sender, reports) = mpsc::channel();
-    let work = |sender: mpsc::Sender<(usize, f64)>| -> Result<Vec<(usize, PieceFiles)>> {
+    let work = |sender: mpsc::Sender<(usize, f64)>| -> Result<Vec<(usize, PathBuf)>> {
         let mut finished = Vec::new();
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(piece) = pieces.get(i) else {
                 return Ok(finished);
             };
-            let report = |frames| {
+            let mut report = |frames| {
                 let _ = sender.send((i, frames));
             };
-            match render_piece(builder, options, i, *piece, &stop, report) {
-                Ok(files) => finished.push((i, files)),
+            match work(i, *piece, &stop, &mut report) {
+                Ok(file) => finished.push((i, file)),
                 Err(e) => {
                     stop.cancel();
                     return Err(e);
@@ -1256,7 +1310,7 @@ fn render_pieces(
         }
     };
     let results: Vec<_> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..pieces_at_once().min(pieces.len()))
+        let workers: Vec<_> = (0..at_once.min(pieces.len()))
             .map(|_| {
                 let sender = sender.clone();
                 scope.spawn(|| work(sender))
@@ -1264,18 +1318,9 @@ fn render_pieces(
             .collect();
         drop(sender);
         let mut done = vec![0.0; pieces.len()];
-        loop {
-            match reports.recv_timeout(Duration::from_millis(200)) {
-                Ok((i, frames)) => {
-                    done[i] = f64::max(done[i], frames);
-                    progress(done.iter().sum());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            if cancel.is_cancelled() {
-                stop.cancel();
-            }
+        for (i, frames) in reports {
+            done[i] = f64::max(done[i], frames);
+            progress(done.iter().sum());
         }
         let join = |w: ScopedJoinHandle<_>| w.join().unwrap_or_else(|e| resume_unwind(e));
         workers.into_iter().map(join).collect()
@@ -1294,17 +1339,69 @@ fn render_pieces(
         return Err(e);
     }
     files.sort_by_key(|(i, _)| *i);
-    Ok(files.into_iter().map(|(_, files)| files).collect())
+    Ok(files.into_iter().map(|(_, file)| file).collect())
 }
 
-fn render_piece(
+fn render_sound(
+    builder: &Builder,
+    number: usize,
+    piece: Frames,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(f64),
+) -> Result<PathBuf> {
+    let sound = builder.temp.join(format!("{number}.wav"));
+    let script = builder.temp.join(format!("{number}-audio.txt"));
+    let mut c = ffmpeg_with_graph(&builder.audio(piece)?, &script)?;
+    c.args(["-map", "[audio]", "-c:a", "pcm_f32le"]).arg(&sound);
+    media::run(&mut c, cancel)?;
+    progress((piece.to - piece.from) as f64);
+    Ok(sound)
+}
+
+/// Mixes all sounds into one file that is ready for the video, or is the result itself.
+fn render_sounds(
+    builder: &Builder,
+    options: &ExportOptions,
+    pieces: &[Frames],
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(f64),
+) -> Result<PathBuf> {
+    let work = |i, piece, stop: &Cancel, progress: &mut dyn FnMut(f64)| {
+        render_sound(builder, i, piece, stop, progress)
+    };
+    let files = for_all_pieces(pieces, pieces_at_once(), cancel, work, progress)?;
+    let list = builder.temp.join("sounds.txt");
+    write_concat_list(&list, &files, pieces, builder.seq.fps)?;
+    let sound = builder.temp.join(match options.format {
+        Format::Mp4 | Format::Gif => "sound.m4a",
+        Format::Webm => "sound.webm",
+        Format::Mp3 => "sound.mp3",
+        Format::Wav => "sound.wav",
+    });
+    let mut c = media::ffmpeg();
+    c.args(["-f", "concat", "-safe", "0", "-i"])
+        .arg(list)
+        .args(["-af", "alimiter=limit=0.97:level=false:latency=true"])
+        .args(match options.format {
+            Format::Mp4 | Format::Gif => &["-c:a", "aac", "-b:a", "192k"][..],
+            Format::Webm => &["-c:a", "libopus", "-b:a", "160k"],
+            Format::Mp3 => &["-c:a", "libmp3lame", "-q:a", "2"],
+            Format::Wav => &["-c:a", "pcm_s16le"],
+        })
+        .arg(&sound);
+    media::run(&mut c, cancel)?;
+    Ok(sound)
+}
+
+/// Draws the picture of a piece with the filters of FFmpeg.
+fn render_picture(
     builder: &Builder,
     options: &ExportOptions,
     number: usize,
     piece: Frames,
     cancel: &Cancel,
-    mut progress: impl FnMut(f64),
-) -> Result<PieceFiles> {
+    progress: &mut dyn FnMut(f64),
+) -> Result<PathBuf> {
     cancel.check()?;
     // Pieces can contain the same clip, so each one draws its pictures into its own folder.
     let temp = builder.temp.join(number.to_string());
@@ -1313,30 +1410,147 @@ fn render_piece(
         temp: &temp,
         ..*builder
     };
-    let sound = temp.with_extension("wav");
-    let graph = builder.audio(piece)?;
-    let mut c = ffmpeg_with_graph(&graph, &temp.join("audio.txt"))?;
-    c.args(["-map", "[audio]", "-c:a", "pcm_f32le"]).arg(&sound);
-    media::run(&mut c, cancel)?;
-    let frames = (piece.to - piece.from) as f64;
-    if !options.format.has_video() {
-        progress(frames);
-        return Ok((sound, None));
-    }
-
-    let webm = options.format == Format::Webm;
-    let video = temp.with_extension(if webm { "webm" } else { "mp4" });
-    let graph = builder.video(piece)?;
-    let mut c = ffmpeg_with_graph(&graph, &temp.join("video.txt"))?;
+    let video = temp.with_extension(options.piece_extension());
+    let mut c = ffmpeg_with_graph(&builder.video(piece)?, &temp.join("video.txt"))?;
     c.args(["-map", "[video]"]);
-    encoder_args(&mut c, options, builder.seq.fps);
+    encoder_args(
+        &mut c,
+        options,
+        builder.output_size(),
+        builder.seq.fps,
+        "yuv420p",
+    );
     c.arg(&video);
+    let frames = (piece.to - piece.from) as f64;
     media::run_with_progress(&mut c, cancel, |seconds| {
         progress((seconds * builder.seq.fps as f64).clamp(0.0, frames));
     })?;
     // The drawn pictures are no longer needed, and there can be many.
     let _ = std::fs::remove_dir_all(&temp);
-    Ok((sound, Some(video)))
+    Ok(video)
+}
+
+/// Draws the picture of a part with the graphics card.
+fn render_on_gpu(
+    gpu: &Gpu,
+    builder: &Builder,
+    options: &ExportOptions,
+    number: usize,
+    part: Frames,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(f64),
+) -> Result<PathBuf> {
+    let name = format!("gpu-{number}.{}", options.piece_extension());
+    let video = builder.temp.join(name);
+    let (width, height) = builder.output_size();
+    let mut c = media::ffmpeg();
+    c.args(["-f", "rawvideo", "-pix_fmt", "nv12"])
+        .args(["-video_size", &format!("{width}x{height}")])
+        .args(["-framerate", &builder.seq.fps.to_string()])
+        .args(["-color_range", "tv", "-colorspace", "bt709"])
+        .args(["-i", "pipe:0"]);
+    // The usual encoders take these pictures as they are.
+    let pixels = if options.format == Format::Webm {
+        "yuv420p"
+    } else {
+        "nv12"
+    };
+    encoder_args(&mut c, options, (width, height), builder.seq.fps, pixels);
+    c.arg(&video);
+    // Drivers can fail in many ways, and none of them should stop an export.
+    let draw = || gpu::render(gpu, builder, part, &mut c, cancel, progress);
+    catch_unwind(AssertUnwindSafe(draw))
+        .unwrap_or_else(|_| other("the graphics card failed"))
+        .map(|()| video)
+}
+
+/// See [`Rendered`].
+pub const PROCESSOR: &str = "processor";
+
+/// How a video was made.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Rendered {
+    /// Name of the graphics card, or [`PROCESSOR`].
+    pub renderer: String,
+    /// Why the graphics card was not used although there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_error: Option<String>,
+}
+
+/// The picture of a video in one or more files.
+struct Videos {
+    files: Vec<PathBuf>,
+    /// The part that each file contains.
+    parts: Vec<Frames>,
+    rendered: Rendered,
+}
+
+/// Tries the graphics card first. If there is none or something goes wrong, FFmpeg does everything.
+fn render_videos(
+    builder: &Builder,
+    options: &ExportOptions,
+    pieces: &[Frames],
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(f64),
+) -> Result<Videos> {
+    let wanted = options.renderer.chosen();
+    // Both take a moment.
+    let (gpu, mut options) = std::thread::scope(|scope| {
+        let options = scope.spawn(|| options.with_working_encoder(builder.output_size()));
+        let gpu = (wanted != Renderer::Cpu).then(|| Gpu::open(wanted == Renderer::Gpu));
+        let options = options.join().unwrap_or_else(|e| resume_unwind(e));
+        (gpu, options)
+    });
+    let mut gpu_error = None;
+    match gpu {
+        Some(Ok(gpu)) => {
+            let total = pieces.last().map_or(0, |p| p.to);
+            let shortest = frame_at(SHORTEST_PART_MS, builder.seq.fps);
+            let count = (total / shortest).clamp(1, GPU_PARTS);
+            let border = |i| total * i / count;
+            let part = |i| Frames {
+                from: border(i),
+                to: border(i + 1),
+            };
+            let parts: Vec<Frames> = (0..count).map(part).collect();
+            let work = |i, part, stop: &Cancel, progress: &mut dyn FnMut(f64)| {
+                render_on_gpu(&gpu, builder, &options, i, part, stop, progress)
+            };
+            match for_all_pieces(&parts, parts.len(), cancel, work, &mut *progress) {
+                Ok(files) => {
+                    return Ok(Videos {
+                        files,
+                        parts,
+                        rendered: Rendered {
+                            renderer: gpu.name,
+                            gpu_error: None,
+                        },
+                    });
+                }
+                Err(e) if wanted == Renderer::Gpu || matches!(e, Error::Cancelled) => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    // It may have been the encoder.
+                    options.encoder = Encoder::X264;
+                    gpu_error = Some(e.to_string());
+                }
+            }
+        }
+        Some(Err(e)) if wanted == Renderer::Gpu => return Err(e),
+        _ => {}
+    }
+    let work = |i, piece, stop: &Cancel, progress: &mut dyn FnMut(f64)| {
+        render_picture(builder, &options, i, piece, stop, progress)
+    };
+    Ok(Videos {
+        files: for_all_pieces(pieces, pieces_at_once(), cancel, work, progress)?,
+        parts: pieces.to_vec(),
+        rendered: Rendered {
+            renderer: PROCESSOR.into(),
+            gpu_error,
+        },
+    })
 }
 
 /// Renders a sequence to a file. `progress` receives values from 0 to 1.
@@ -1348,7 +1562,7 @@ pub fn export(
     target: &Path,
     cancel: &Cancel,
     mut progress: impl FnMut(f64),
-) -> Result<()> {
+) -> Result<Rendered> {
     let (seq, scale) = options.prepare(seq)?;
     let seq = &seq;
     let total = frame_at(seq.duration_ms(), seq.fps);
@@ -1364,56 +1578,106 @@ pub fn export(
         scale,
     };
     let pieces = builder.pieces(total);
-    let files = render_pieces(&builder, options, &pieces, cancel, |frames| {
-        progress((frames / total as f64 * 0.97).clamp(0.0, 0.97));
-    })?;
-    let sounds: Vec<PathBuf> = files.iter().map(|f| f.0.clone()).collect();
-    let videos: Vec<PathBuf> = files.into_iter().filter_map(|f| f.1).collect();
-
-    let partial = temp
-        .path()
-        .join(format!("final.{}", options.format.extension()));
-    let mut c = media::ffmpeg();
-    for (name, files) in [("sounds.txt", &sounds), ("videos.txt", &videos)] {
-        if !files.is_empty() {
-            let list = temp.path().join(name);
-            write_concat_list(&list, files, &pieces, seq.fps)?;
-            c.args(["-f", "concat", "-safe", "0", "-i"]).arg(list);
-        }
-    }
-    if options.format == Format::Gif {
-        c.args(["-an", "-filter_complex"]).arg(
-            "[1:v]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
-        );
-    } else {
-        c.args(["-map", "0:a"])
-            .args(["-af", "alimiter=limit=0.97:level=false:latency=true"]);
-        if options.format.has_video() {
-            c.args(["-map", "1:v", "-c:v", "copy"]);
-        }
-    }
-    match options.format {
-        Format::Mp4 => c.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]),
-        Format::Webm => c.args(["-c:a", "libopus", "-b:a", "160k"]),
-        Format::Mp3 => c.args(["-c:a", "libmp3lame", "-q:a", "2"]),
-        Format::Wav => c.args(["-c:a", "pcm_s16le"]),
-        Format::Gif => &mut c,
+    let mut best = 0.0;
+    let mut report = |frames: f64| {
+        // The processor may have to start again after the graphics card.
+        best = f64::max(best, (frames / total as f64 * 0.97).clamp(0.0, 0.97));
+        progress(best);
     };
-    c.arg(&partial);
-    media::run(&mut c, cancel)?;
-    if std::fs::rename(&partial, target).is_err() {
+    let (result, rendered) = if options.format.has_video() {
+        let sound_only = cancel.part();
+        let (sound, videos) = std::thread::scope(|scope| {
+            let sound = (options.format != Format::Gif).then(|| {
+                scope.spawn(|| render_sounds(&builder, options, &pieces, &sound_only, &mut |_| {}))
+            });
+            let videos = render_videos(&builder, options, &pieces, cancel, &mut report);
+            if videos.is_err() {
+                sound_only.cancel();
+            }
+            let sound = sound.map(|s| s.join().unwrap_or_else(|e| resume_unwind(e)));
+            videos.and_then(|videos| Ok((sound.transpose()?, videos)))
+        })?;
+        let file = join(&builder, options, sound, &videos, cancel)?;
+        (file, videos.rendered)
+    } else {
+        let sound = render_sounds(&builder, options, &pieces, cancel, &mut report)?;
+        let rendered = Rendered {
+            renderer: PROCESSOR.into(),
+            gpu_error: None,
+        };
+        (sound, rendered)
+    };
+    if std::fs::rename(&result, target).is_err() {
         // The target may be on another disk.
-        std::fs::copy(&partial, target).map_err(io_err(target.display()))?;
+        std::fs::copy(&result, target).map_err(io_err(target.display()))?;
     }
     progress(1.0);
-    Ok(())
+    Ok(rendered)
 }
 
-fn encoder_args(c: &mut std::process::Command, options: &ExportOptions, fps: u32) {
-    let (preset, quality) = match options.quality {
-        Quality::Draft => ("veryfast", "28"),
-        Quality::Standard => ("medium", "20"),
-        Quality::High => ("slow", "16"),
+/// Puts the parts of the picture one after the other and adds the sound.
+fn join(
+    builder: &Builder,
+    options: &ExportOptions,
+    sound: Option<PathBuf>,
+    videos: &Videos,
+    cancel: &Cancel,
+) -> Result<PathBuf> {
+    let list = builder.temp.join("videos.txt");
+    write_concat_list(&list, &videos.files, &videos.parts, builder.seq.fps)?;
+    let mut c = media::ffmpeg();
+    c.args(["-f", "concat", "-safe", "0", "-i"]).arg(list);
+    if let Some(sound) = sound {
+        c.arg("-i").arg(sound).args(["-map", "1:a", "-map", "0:v"]);
+        c.args(["-c", "copy"]);
+    }
+    match options.format {
+        Format::Mp4 => c.args(["-movflags", "+faststart"]),
+        Format::Gif => c.args(["-an", "-filter_complex"]).arg(
+            "[0:v]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
+        ),
+        _ => &mut c,
+    };
+    let file = format!("final.{}", options.format.extension());
+    let file = builder.temp.join(file);
+    c.arg(&file);
+    media::run(&mut c, cancel)?;
+    Ok(file)
+}
+
+/// Encoders for the hardware of NVIDIA, AMD, Intel and Apple. The first one that works is used.
+const HARDWARE_ENCODERS: [&str; 4] = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox"];
+
+/// Finds an encoder that works on this computer for pictures of this size. FFmpeg also lists those
+/// that do not.
+fn hardware_encoder((width, height): (u32, u32)) -> Option<&'static str> {
+    type Known = HashMap<(u32, u32), Option<&'static str>>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let find = || {
+        HARDWARE_ENCODERS.into_iter().find(|name| {
+            let mut c = media::ffmpeg();
+            let source = format!("color=s={width}x{height}:r=30:d=0.2");
+            c.args(["-f", "lavfi", "-i", &source])
+                .args(["-pix_fmt", "yuv420p", "-c:v", name, "-f", "null", "-"]);
+            media::run(&mut c, &Cancel::default()).is_ok()
+        })
+    };
+    let known = known.get_or_insert_default();
+    *known.entry((width, height)).or_insert_with(find)
+}
+
+fn encoder_args(
+    c: &mut std::process::Command,
+    options: &ExportOptions,
+    size: (u32, u32),
+    fps: u32,
+    pixels: &str,
+) {
+    let (preset, quality, apple_quality) = match options.quality {
+        Quality::Draft => ("veryfast", "28", "45"),
+        Quality::Standard => ("medium", "20", "65"),
+        Quality::High => ("slow", "16", "80"),
     };
     if options.format == Format::Webm {
         let (speed, quality) = match options.quality {
@@ -1429,37 +1693,38 @@ fn encoder_args(c: &mut std::process::Command, options: &ExportOptions, fps: u32
         return;
     }
     match options.encoder {
-        Encoder::X264 => c.args(["-c:v", "libx264", "-preset", preset, "-crf", quality]),
-        Encoder::Nvenc => c.args([
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p5",
-            "-rc",
-            "vbr",
-            "-cq",
-            quality,
-            "-b:v",
-            "0",
-        ]),
+        Encoder::Auto | Encoder::X264 => {
+            c.args(["-c:v", "libx264", "-preset", preset, "-crf", quality])
+        }
+        Encoder::Hardware => {
+            let name = hardware_encoder(size).unwrap_or("libx264");
+            c.args(["-c:v", name]);
+            match name {
+                // Without a maximum, the driver limits the bitrate so much that it is visible. Then
+                // the quality and the size are about those of x264.
+                "h264_nvenc" => c
+                    .args(["-preset", "p4", "-rc", "vbr", "-cq", quality, "-b:v", "0"])
+                    .args(["-maxrate", "200M", "-bufsize", "400M"]),
+                "h264_amf" => c
+                    .args(["-quality", "quality", "-rc", "cqp", "-qp_i", quality])
+                    .args(["-qp_p", quality, "-qp_b", quality]),
+                "h264_qsv" => c.args(["-preset", "slow", "-global_quality", quality]),
+                // From 1 to 100, where more is better.
+                "h264_videotoolbox" => c.args(["-q:v", apple_quality]),
+                _ => c.args(["-crf", quality]),
+            }
+        }
     };
-    c.args([
-        "-g",
-        &(fps * 2).to_string(),
-        "-bf",
-        "2",
-        "-pix_fmt",
-        "yuv420p",
-    ])
-    .args([
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-    ])
-    .args(["-video_track_timescale", &(fps * 1000).to_string()]);
+    c.args(["-g", &(fps * 2).to_string(), "-bf", "2", "-pix_fmt", pixels])
+        .args([
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+        ])
+        .args(["-video_track_timescale", &(fps * 1000).to_string()]);
 }
 
 /// The length of every piece is given as well, because FFmpeg 7 forgets the last picture when it

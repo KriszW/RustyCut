@@ -562,7 +562,7 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 return other(format!("the file name must end in {ending}"));
             }
             let target = ws.folder.export_path(&name)?;
-            render::export(
+            let how = render::export(
                 &ws.folder,
                 &ws.project,
                 seq,
@@ -571,7 +571,7 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 &Cancel::default(),
                 |_| {},
             )?;
-            done(json!({"file": target}))
+            done(json!({"file": target, "renderer": how.renderer, "gpu_error": how.gpu_error}))
         }
         _ if name == "batch" || !INTERNAL.contains(&name) => {
             let mut args = if args.is_null() { json!({}) } else { args };

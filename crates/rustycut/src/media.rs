@@ -3,7 +3,7 @@
 use crate::model::*;
 use serde_json::Value;
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -38,14 +38,24 @@ pub(crate) fn other<T>(message: impl Into<String>) -> Result<T> {
 
 /// Shared flag that stops a running job.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel {
+    flag: Arc<AtomicBool>,
+    whole: Option<Arc<Cancel>>,
+}
 
 impl Cancel {
+    /// For a part of the job. It stops with the job, but the job does not stop with it.
+    pub fn part(&self) -> Cancel {
+        Cancel {
+            flag: Arc::default(),
+            whole: Some(Arc::new(self.clone())),
+        }
+    }
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.flag.store(true, Ordering::Relaxed);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.flag.load(Ordering::Relaxed) || self.whole.as_ref().is_some_and(|w| w.is_cancelled())
     }
     pub fn check(&self) -> Result<()> {
         if self.is_cancelled() {
@@ -83,8 +93,9 @@ pub(crate) fn command(name: &str, env: &'static str) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
+        // No console window, and no helper process for one either.
+        const DETACHED_PROCESS: u32 = 0x8;
+        c.creation_flags(DETACHED_PROCESS);
     }
     c
 }
@@ -110,7 +121,7 @@ pub fn input(path: &Path) -> [std::ffi::OsString; 4] {
 }
 
 fn spawn(c: &mut Command) -> Result<KillOnDrop> {
-    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.stderr(Stdio::piped());
     c.spawn().map(KillOnDrop).map_err(|e| {
         let name = c.get_program().to_string_lossy().into_owned();
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -126,13 +137,9 @@ fn spawn(c: &mut Command) -> Result<KillOnDrop> {
     })
 }
 
-/// Runs a program and hands its standard output to `read`. Standard error is collected so it can
-/// be shown if the program fails.
-pub fn stream(
-    c: &mut Command,
-    cancel: &Cancel,
-    mut read: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
+/// Runs a program while `talk` uses its input or output. Standard error is collected so it can be
+/// shown if the program fails.
+fn attend(c: &mut Command, talk: impl FnOnce(&mut Child) -> Result<()>) -> Result<()> {
     let mut child = spawn(c)?;
     let stderr = child.0.stderr.take().expect("stderr is piped");
     let errors = std::thread::spawn(move || {
@@ -145,15 +152,10 @@ pub fn stream(
         }
         tail.join("\n")
     });
-    let mut stdout = child.0.stdout.take().expect("stdout is piped");
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        cancel.check()?;
-        let n = stdout.read(&mut buffer).map_err(io_err("reading output"))?;
-        if n == 0 {
-            break;
-        }
-        read(&buffer[..n])?;
+    match talk(&mut child.0) {
+        // The program closed the connection, and will say why.
+        Err(Error::Io(_, e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        other => other?,
     }
     let status = child.0.wait().map_err(io_err("waiting for FFmpeg"))?;
     let message = errors.join().unwrap_or_default();
@@ -166,6 +168,50 @@ pub fn stream(
             message
         }))
     }
+}
+
+/// Runs a program and lets `read` take what it needs from its standard output.
+pub(crate) fn read_from(
+    c: &mut Command,
+    read: impl FnOnce(&mut dyn Read) -> Result<()>,
+) -> Result<()> {
+    attend(c.stdout(Stdio::piped()), |child| {
+        let mut stdout = child.stdout.take().expect("stdout is piped");
+        read(&mut stdout)?;
+        // Whatever is left has to go somewhere, or the program would wait forever.
+        std::io::copy(&mut stdout, &mut std::io::sink()).map_err(io_err("reading output"))?;
+        Ok(())
+    })
+}
+
+/// Runs a program and lets `write` send something to its standard input.
+pub(crate) fn write_to(
+    c: &mut Command,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    attend(c.stdin(Stdio::piped()).stdout(Stdio::null()), |child| {
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        write(&mut stdin)
+    })
+}
+
+/// Runs a program and hands its standard output to `read`, piece by piece.
+pub fn stream(
+    c: &mut Command,
+    cancel: &Cancel,
+    mut read: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    read_from(c, |stdout| {
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            cancel.check()?;
+            let n = stdout.read(&mut buffer).map_err(io_err("reading output"))?;
+            if n == 0 {
+                return Ok(());
+            }
+            read(&buffer[..n])?;
+        }
+    })
 }
 
 pub fn run(c: &mut Command, cancel: &Cancel) -> Result<()> {

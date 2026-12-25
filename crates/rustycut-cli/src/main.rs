@@ -7,7 +7,7 @@ use rustycut::assistant::{self, AssistantRequest, LlmConfig};
 use rustycut::clip_tools::ClipTool;
 use rustycut::folder::{Folder, parse_project};
 use rustycut::media::{Cancel, Error, Result};
-use rustycut::render::{self, Encoder, ExportOptions, Format, Quality};
+use rustycut::render::{self, Encoder, ExportOptions, Format, Quality, Renderer};
 use rustycut::smart::{ReelOptions, SmartEditOptions};
 use rustycut::workspace::Workspace;
 use rustycut::{Asset, Command as Edit, Ms, ProjectKind, mcp, media, transcribe};
@@ -106,9 +106,12 @@ enum Cmd {
         /// draft, standard or high
         #[arg(long, default_value = "standard", value_parser = from_json::<Quality>)]
         quality: Quality,
-        /// x264 or nvenc
-        #[arg(long, default_value = "x264", value_parser = from_json::<Encoder>)]
+        /// auto and hardware use the graphics card if it can do it, x264 only the processor
+        #[arg(long, default_value = "auto", value_parser = from_json::<Encoder>)]
         encoder: Encoder,
+        /// auto uses the graphics card if there is one, gpu and cpu force one of them
+        #[arg(long, default_value = "auto", value_parser = from_json::<Renderer>)]
+        renderer: Renderer,
         /// mp4, webm, gif, mp3 or wav
         #[arg(long, default_value = "mp4", value_parser = from_json::<Format>)]
         format: Format,
@@ -249,19 +252,21 @@ fn run(command: Cmd) -> Result<()> {
             sequence,
             quality,
             encoder,
+            renderer,
             format,
             size,
             fps,
             output,
         } => {
             let ws = target.open()?;
-            render::export(
+            let how = render::export(
                 &ws.folder,
                 ws.project(),
                 ws.sequence(&sequence)?,
                 &ExportOptions {
                     quality,
                     encoder,
+                    renderer,
                     format,
                     size,
                     fps,
@@ -270,7 +275,11 @@ fn run(command: Cmd) -> Result<()> {
                 &Cancel::default(),
                 progress(),
             )?;
-            print(json!({"file": output}));
+            print(json!({
+                "file": output,
+                "renderer": how.renderer,
+                "gpu_error": how.gpu_error,
+            }));
         }
         Cmd::SmartEdit { target, options } => {
             let options: SmartEditOptions = parse("options", &options)?;

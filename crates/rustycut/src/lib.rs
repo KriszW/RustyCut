@@ -22,6 +22,8 @@ pub mod clip_tools;
 #[cfg(feature = "native")]
 pub mod folder;
 #[cfg(feature = "native")]
+mod gpu;
+#[cfg(feature = "native")]
 pub mod mcp;
 #[cfg(feature = "native")]
 pub mod media;
