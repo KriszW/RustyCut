@@ -1679,6 +1679,8 @@ fn encoder_args(
         Quality::Standard => ("medium", "20", "65"),
         Quality::High => ("slow", "16", "80"),
     };
+    // `setpts` makes FFmpeg 7.0 forget the rate, and it would then assume 25.
+    c.args(["-r", &fps.to_string()]);
     if options.format == Format::Webm {
         let (speed, quality) = match options.quality {
             Quality::Draft => ("8", "40"),

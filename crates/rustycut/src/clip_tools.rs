@@ -357,6 +357,7 @@ impl Subject<'_> {
                     "fps={fps}:start_time=0,tpad=stop=-1:stop_mode=clone,trim=end_frame={},reverse,setpts=N/{fps}/TB",
                     end - start
                 ))
+                .args(["-r", &fps.to_string()])
                 .args(["-c:v", "libx264", "-preset", "fast", "-crf", "16"])
                 .args(["-pix_fmt", "yuv420p"])
                 .arg(temp.path().join(&name));
