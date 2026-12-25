@@ -152,6 +152,7 @@ rustycut frame trip --at 1500 -o frame.png
 rustycut clip-tool trip '{"tool": "remove_silences", "clip_id": "clip_1"}'
 rustycut export trip -o trip.mp4
 rustycut export trip --format gif --size 360 -o trip.gif
+rustycut export trip --renderer cpu --encoder x264 -o trip.mp4   # without the graphics card
 ```
 
 `rustycut --help` lists everything. The assistant needs `RUSTYCUT_LLM_BASE_URL`,
@@ -174,13 +175,18 @@ rustycut export trip --format gif --size 360 -o trip.gif
   process check them, stores each one in the database and then sends it to everybody. If anything
   fails, the actor is replaced by a new one that continues from the database.
 - **Preview and export use the same maths.** Tests compare the two.
+- **Two renderers make the same video.** One draws on the graphics card with its own shaders
+  (`gpu.rs`, `gpu.wgsl`; Vulkan, DirectX 12 or Metal through wgpu). The other one uses the filters of
+  FFmpeg. It takes over if there is no graphics card, or if anything goes wrong with it. FFmpeg
+  always reads the files and compresses the result, on the graphics card if that can do it.
 
 ### Tests
 
 They need FFmpeg.
 
 ```sh
-cargo test
+cargo test                            # also compares both renderers if there is a graphics card
+RUSTYCUT_RENDERER=gpu cargo test      # everything with the graphics card, or cpu for the other one
 cargo build -p rustycut-cli
 cd backend && pip install -e . --group dev && pytest
 ```
@@ -216,17 +222,19 @@ Every open project needs about 8 MB of memory.
 | 1,000 | 0.3 s | 12 ms | 6 ms |
 | 5,000 | 0.6 s | 15 ms | 6 ms |
 
-**Export** (`loadtest/export.py`) of 16:9 footage as a vertical video. 2x means that one minute of
-video takes half a minute.
+**Export** (`loadtest/export.py`) of 16:9 footage as a vertical video. 6x means that one minute of
+video takes ten seconds.
 
-| 1080 ? 1920, 30 frames per second | Processor | NVIDIA card |
-|---|---|---|
-| Only cuts | 3.3x | 4.3x |
-| Titles, zooms and fades | 1.5x | 1.5x |
-| The same with a look | 1.1x | 1.1x |
-| Only cuts, in 4K | 1.1x | 1.7x |
+| 1080 ? 1920, 30 frames per second | With graphics card | Processor draws | Processor only, 4 cores |
+|---|---|---|---|
+| 30 seconds, only cuts | 6.1x | 4.0x | 1.3x |
+| 30 seconds with titles, zooms and fades | 6.1x | 1.5x | 0.6x |
+| The same with a look | 6.1x | 1.1x | |
+| 30 seconds, only cuts, in 4K | 3.5x | 1.5x | |
+| 3 minutes, 60 cuts | 10.8x | 5.3x | |
 
-On only 4 cores, the first two reach 1.3x and 0.65x. An export then needs 1.6 GB of memory.
+In the second column the graphics card only compresses. The last one is the server in Docker, where
+an export needs 1.6 GB of memory.
 
 `cargo bench -p rustycut` measures the editing library alone. A single edit takes less than 0.1 ms,
 even with 10,000 clips.
@@ -236,6 +244,8 @@ even with 10,000 clips.
 - The virality score is a rule of thumb: it compares moments of one video by loudness, pace, first
   words and natural breaks. It cannot predict views.
 - HDR footage is not converted, so its colours look flat.
+- The graphics card is tested with NVIDIA on Windows and with a software driver on Linux, but not yet
+  with cards from AMD, Intel or Apple. In Docker, the processor draws.
 - The server runs as a single process, which is enough for about 300 people at the same time. It is
   not made for a public service.
 - Sharpness looks a little stronger in the preview than in the export, because the preview is smaller.
