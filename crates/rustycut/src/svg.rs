@@ -10,6 +10,16 @@ pub struct Drawing {
     pub height: f64,
 }
 
+// As statics, because the files would otherwise be in the program once for every place that uses them.
+static POPPINS: &[u8] = include_bytes!("../fonts/Poppins-SemiBold.ttf");
+static ANTON: &[u8] = include_bytes!("../fonts/Anton-Regular.ttf");
+static BEBAS_NEUE: &[u8] = include_bytes!("../fonts/BebasNeue-Regular.ttf");
+static PACIFICO: &[u8] = include_bytes!("../fonts/Pacifico-Regular.ttf");
+static BANGERS: &[u8] = include_bytes!("../fonts/Bangers-Regular.ttf");
+static ARCHIVO_BLACK: &[u8] = include_bytes!("../fonts/ArchivoBlack-Regular.ttf");
+static DM_SERIF_DISPLAY: &[u8] = include_bytes!("../fonts/DMSerifDisplay-Regular.ttf");
+static SPACE_MONO: &[u8] = include_bytes!("../fonts/SpaceMono-Bold.ttf");
+
 impl Font {
     pub const ALL: [Font; 8] = [
         Font::Poppins,
@@ -45,14 +55,14 @@ impl Font {
 
     pub fn data(self) -> &'static [u8] {
         match self {
-            Font::Poppins => include_bytes!("../fonts/Poppins-SemiBold.ttf"),
-            Font::Anton => include_bytes!("../fonts/Anton-Regular.ttf"),
-            Font::BebasNeue => include_bytes!("../fonts/BebasNeue-Regular.ttf"),
-            Font::Pacifico => include_bytes!("../fonts/Pacifico-Regular.ttf"),
-            Font::Bangers => include_bytes!("../fonts/Bangers-Regular.ttf"),
-            Font::ArchivoBlack => include_bytes!("../fonts/ArchivoBlack-Regular.ttf"),
-            Font::DmSerifDisplay => include_bytes!("../fonts/DMSerifDisplay-Regular.ttf"),
-            Font::SpaceMono => include_bytes!("../fonts/SpaceMono-Bold.ttf"),
+            Font::Poppins => POPPINS,
+            Font::Anton => ANTON,
+            Font::BebasNeue => BEBAS_NEUE,
+            Font::Pacifico => PACIFICO,
+            Font::Bangers => BANGERS,
+            Font::ArchivoBlack => ARCHIVO_BLACK,
+            Font::DmSerifDisplay => DM_SERIF_DISPLAY,
+            Font::SpaceMono => SPACE_MONO,
         }
     }
 }
