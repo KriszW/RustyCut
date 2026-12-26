@@ -1,6 +1,7 @@
 //! The canvas. Objects are placed with the same maths as the export and can be moved, scaled and
 //! rotated directly.
 
+use super::cameras::Cameras;
 use super::follow::{ObjectPicker, PickerBar};
 use super::painter::{Painter, Shown};
 use super::scopes::Scopes;
@@ -83,6 +84,8 @@ pub fn Stage() -> impl IntoView {
     let guides = RwSignal::new((false, false));
     let lines = RwSignal::new(false);
     let scopes = RwSignal::new(false);
+    let cameras = RwSignal::new(true);
+    let has_cameras = Memo::new(move |_| session.has_cameras());
     let upright = Memo::new(move |_| size.with(|(w, h)| h > w));
     let mounted = Memo::new(move |_| {
         let at = session.playhead.get();
@@ -177,12 +180,15 @@ pub fn Stage() -> impl IntoView {
                     <ObjectPicker />
                 </div>
             </div>
+            <Show when=move || cameras.get() && has_cameras.get()>
+                <Cameras />
+            </Show>
             <Show when=move || scopes.get()>
                 <Scopes layers />
             </Show>
             <Show
                 when=move || session.picking.get()
-                fallback=move || view! { <Transport lines scopes /> }
+                fallback=move || view! { <Transport lines scopes cameras has_cameras /> }
             >
                 <PickerBar />
             </Show>
@@ -323,6 +329,9 @@ fn Transport(
     /// Whether lines for composing the picture are shown.
     lines: RwSignal<bool>,
     scopes: RwSignal<bool>,
+    /// Whether all cameras are shown next to each other.
+    cameras: RwSignal<bool>,
+    has_cameras: Memo<bool>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let full_screen = |()| {
@@ -370,6 +379,14 @@ fn Transport(
                 pressed=Signal::from(scopes)
                 on_press=move |()| scopes.update(|s| *s = !*s)
             />
+            <Show when=move || has_cameras.get()>
+                <IconButton
+                    icon=Icon::Cameras
+                    label="Show all cameras"
+                    pressed=Signal::from(cameras)
+                    on_press=move |()| cameras.update(|c| *c = !*c)
+                />
+            </Show>
             <IconButton icon=Icon::FullScreen label="Full screen" on_press=full_screen />
         </div>
     }
@@ -717,7 +734,7 @@ fn AudioClip(id: String) -> impl IntoView {
 
 /// A video or audio element that follows the playhead.
 #[component]
-fn MediaElement(
+pub fn MediaElement(
     clip: Memo<Option<Clip>>,
     asset: String,
     /// Position in the file while the clip is visible.

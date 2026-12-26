@@ -32,6 +32,7 @@ icons! {
     Audio = "music-notes",
     Back = "caret-left",
     Check = "check",
+    Cameras = "video-camera",
     Close = "x",
     Cloud = "cloud",
     Copy = "copy",

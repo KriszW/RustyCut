@@ -3,6 +3,7 @@
 mod actions;
 mod assistant;
 mod auto;
+mod cameras;
 mod export;
 mod follow;
 mod grade;
@@ -361,6 +362,11 @@ fn handle_keys(session: Session) {
             (false, "q") => session.trim_to_playhead(true),
             (false, "w") => session.trim_to_playhead(false),
             (false, "m") => session.add_marker(),
+            (false, key @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+                if untrack(|| session.has_cameras()) =>
+            {
+                session.switch_camera(key.parse().unwrap_or(1));
+            }
             (false, "arrowup") => session.jump(false),
             (false, "arrowdown") => session.jump(true),
             (false, "delete" | "backspace") => session.delete(ev.shift_key()),

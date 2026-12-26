@@ -717,6 +717,32 @@ fn ClipFields(kind: Kind) -> impl IntoView {
             <p class="muted inspector-note">
                 {move || format!("{} clips are selected. Changes apply to all of the same type.", several())}
             </p>
+            <Show when=move || session.can_match_sound()>
+                <Section title="Recorded together">
+                    <div class="tools">
+                        <button
+                            type="button"
+                            class="tool"
+                            title="Moves the clips to where they sound the same"
+                            disabled=move || session.working.get().is_some()
+                            on:click=move |_| session.match_sound()
+                        >
+                            "Match by sound"
+                        </button>
+                        <Show when=move || session.can_make_multicam()>
+                            <button
+                                type="button"
+                                class="tool"
+                                title="Matches them and lets you switch between them"
+                                disabled=move || session.working.get().is_some()
+                                on:click=move |_| session.make_multicam()
+                            >
+                                "Multi-camera"
+                            </button>
+                        </Show>
+                    </div>
+                </Section>
+            </Show>
         </Show>
         {(kind == Kind::Text).then(|| view! { <TextFields /> })}
         {(kind == Kind::Shape).then(|| view! { <ShapeFields /> })}

@@ -6,9 +6,11 @@ use crate::session::Session;
 use crate::ui::*;
 use leptos::html;
 use leptos::prelude::*;
+use rustycut::cameras::{camera_of, cameras};
 use rustycut::evaluate::{local_at, played};
 use rustycut::{
-    AssetKind, Clip, ClipContent, Command, Marker, Ms, Project, Sequence, Track, TrackKind, arrange,
+    AssetKind, Clip, ClipContent, Command, Marker, Ms, Project, Sequence, Track, TrackKind,
+    TrackRole, arrange,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -510,7 +512,12 @@ fn TrackRow(id: String, zoom: RwSignal<f64>) -> impl IntoView {
         super::library::add_asset_to_track(session, &asset, &id.get_value(), at);
     };
     view! {
-        <div class="track" class:audio=is_audio class:locked=flag(|t| t.locked)>
+        <div
+            class="track"
+            class:audio=is_audio
+            class:locked=flag(|t| t.locked)
+            class:camera-source=flag(|t| t.role == TrackRole::Camera)
+        >
             <div class="track-head">
                 <button
                     type="button"
@@ -575,7 +582,16 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
     });
     let label = Memo::new(move |_| {
         let project = session.project.get();
-        clip.with(|c| c.as_ref().map(|c| c.label(&project)).unwrap_or_default())
+        let camera = |c: &Clip| {
+            track.with(|t| t.role == TrackRole::Cut).then_some(())?;
+            let name = |s: &Arc<Sequence>| Some(cameras(s)[camera_of(s, c)?].name.clone());
+            session.sequence.with(name)
+        };
+        clip.with(|c| {
+            c.as_ref()
+                .map(|c| camera(c).unwrap_or_else(|| c.label(&project)))
+                .unwrap_or_default()
+        })
     });
     let kind = move || {
         clip.with(|c| match c.as_ref().map(|c| &c.content) {

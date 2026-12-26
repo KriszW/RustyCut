@@ -21,7 +21,8 @@ fn cut_track(seq: &Sequence) -> Option<&Track> {
     seq.tracks.iter().find(|t| t.role == TrackRole::Cut)
 }
 
-fn clip_at(track: &Track, at: Ms) -> Option<&Clip> {
+/// What is on a track at a moment.
+pub fn clip_at(track: &Track, at: Ms) -> Option<&Clip> {
     let mut clips = track.clips.iter();
     clips.find(|c| (c.start_ms..c.end_ms()).contains(&at))
 }
@@ -32,9 +33,14 @@ fn file_of(clip: &Clip) -> Option<&str> {
 
 /// Which of the [`cameras`] is visible at a moment.
 pub fn shown(seq: &Sequence, at: Ms) -> Option<usize> {
-    let visible = file_of(clip_at(cut_track(seq)?, at)?)?;
-    let shows = |t: &&Track| clip_at(t, at).and_then(file_of) == Some(visible);
-    cameras(seq).iter().position(shows)
+    camera_of(seq, clip_at(cut_track(seq)?, at)?)
+}
+
+/// From which of the [`cameras`] a piece on the visible track comes.
+pub fn camera_of(seq: &Sequence, clip: &Clip) -> Option<usize> {
+    let file = file_of(clip)?;
+    let has_it = |t: &&Track| t.clips.iter().any(|c| file_of(c) == Some(file));
+    cameras(seq).iter().position(has_it)
 }
 
 /// A part of a clip as if everything else had been cut off.

@@ -111,6 +111,13 @@ fn clip_items(session: Session) -> Vec<Vec<Item>> {
             groups.push(tools);
         }
     }
+    if session.can_match_sound() {
+        let mut tools = vec![item("Match by sound", "", true, |s| s.match_sound())];
+        if session.can_make_multicam() {
+            tools.push(item("Multi-camera", "", true, |s| s.make_multicam()));
+        }
+        groups.push(tools);
+    }
     groups.push(vec![
         item("Delete", "Del", some, |s| s.delete(false)),
         item("Delete and close gap", "Shift+Del", some, |s| {
