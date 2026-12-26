@@ -2,6 +2,7 @@
 //! can be dragged elsewhere can also be typed here.
 
 use super::actions::{Needs, TOOLS};
+use super::follow::FollowButton;
 use super::grade::GradeFields;
 use super::ramp::{RampField, has_ramp};
 use super::stage::set_text;
@@ -725,6 +726,7 @@ fn ClipFields(kind: Kind) -> impl IntoView {
                     <Section title="Position">
                         {numbers(&POSITION)} <EasingField />
                         <PositionButtons media=matches!(kind, Kind::Picture { .. }) />
+                        <FollowButton />
                     </Section>
                 }
             })}

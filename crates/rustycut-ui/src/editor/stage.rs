@@ -1,6 +1,7 @@
 //! The canvas. Objects are placed with the same maths as the export and can be moved, scaled and
 //! rotated directly.
 
+use super::follow::{ObjectPicker, PickerBar};
 use super::painter::{Painter, Shown};
 use super::scopes::Scopes;
 use crate::session::Session;
@@ -103,7 +104,14 @@ pub fn Stage() -> impl IntoView {
         session.sequence.with(|s| {
             // At the very end the last frame stays visible.
             let last = (s.duration_ms() - 1).max(0);
-            layers_at(s, at.min(last))
+            let mut layers = layers_at(s, at.min(last));
+            if session.picking.get() {
+                // It could hide what it should follow.
+                session
+                    .selected
+                    .with(|id| layers.retain(|l| l.clip_id != *id));
+            }
+            layers
         })
     });
     let track_pointer = move |ev: PointerEvent| {
@@ -166,12 +174,18 @@ pub fn Stage() -> impl IntoView {
                     </Show>
                     <Handles layers size zoom space guides />
                     <OtherPeople layers size zoom />
+                    <ObjectPicker />
                 </div>
             </div>
             <Show when=move || scopes.get()>
                 <Scopes layers />
             </Show>
-            <Transport lines scopes />
+            <Show
+                when=move || session.picking.get()
+                fallback=move || view! { <Transport lines scopes /> }
+            >
+                <PickerBar />
+            </Show>
         </main>
     }
 }

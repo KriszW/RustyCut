@@ -2368,6 +2368,46 @@ button.track-name:hover {
   color: #fff;
 }
 
+/* Choosing what a clip should follow */
+
+.picker {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  cursor: crosshair;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.picker-own,
+.picker-box {
+  position: absolute;
+  pointer-events: none;
+}
+
+.picker-own[style] {
+  border: 2px dashed #fff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.6);
+}
+
+/* What is outside the box gets darker. */
+.picker-box[style] {
+  border: 2px solid var(--color-primary);
+  box-shadow: 0 0 0 100vmax rgb(0 0 0 / 0.45);
+}
+
+/* As high as the controls that are there otherwise, so that the picture does not move. */
+.picker-bar {
+  min-height: calc(var(--control) + 12px);
+  padding: 0 12px;
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+.picker-bar .button {
+  flex: none;
+}
+
 /* Lines for composing the picture: thirds, and the area that apps leave free on upright videos. */
 
 .grid-lines {

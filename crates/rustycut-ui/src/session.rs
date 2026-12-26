@@ -83,6 +83,8 @@ pub struct Session {
     pub pointer: RwSignal<Option<(f64, f64)>>,
     pub media: RwSignal<HashMap<String, MediaLinks>>,
     pub waveforms: RwSignal<HashMap<String, Arc<Vec<u8>>>>,
+    /// Whether something in the picture is being chosen for the selected clip to follow.
+    pub picking: RwSignal<bool>,
     /// Name of the clip tool that is running, and how far it is.
     pub working: RwSignal<Option<&'static str>>,
     pub work_progress: RwSignal<Option<u32>>,
@@ -161,6 +163,7 @@ impl Session {
             pointer: RwSignal::new(None),
             media: RwSignal::new(HashMap::new()),
             waveforms: RwSignal::new(HashMap::new()),
+            picking: RwSignal::new(false),
             working: RwSignal::new(None),
             work_progress: RwSignal::new(None),
             installed: RwSignal::new(Installed::default()),

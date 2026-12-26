@@ -44,6 +44,7 @@ icons! {
     FlipH = "flip-horizontal",
     FlipV = "flip-vertical",
     Folder = "folder-open",
+    Follow = "crosshair-simple",
     FullScreen = "corners-out",
     Grid = "grid-four",
     Hidden = "eye-slash",
