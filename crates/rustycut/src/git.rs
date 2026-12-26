@@ -1,4 +1,5 @@
-//! Keeps project folders in Git: sets a folder up for it, and merges project files when Git asks.
+//! For people who keep their projects in Git, which nobody has to: sets a folder up for it, and
+//! merges project files when Git asks.
 
 use crate::document;
 use crate::folder::{Folder, PROJECT_FILE, parse_project};
@@ -20,6 +21,12 @@ pub fn is_pointer(file: &Path, size: u64) -> bool {
     size <= LARGEST_POINTER && std::fs::read(file).is_ok_and(|bytes| bytes.starts_with(POINTER))
 }
 
+/// Whether somebody put this folder into a repository. This does not start Git, because it may not
+/// be installed, and a Mac would then offer to do that.
+pub fn is_in_repository(folder: &Path) -> bool {
+    folder.ancestors().any(|dir| dir.join(".git").exists())
+}
+
 /// Prepares a project folder for Git. It can be used again at any time, for example after cloning.
 /// `program` is what Git starts to merge projects. Returns what somebody should know.
 pub fn set_up(folder: &Path, program: &Path) -> Result<Vec<String>> {
@@ -34,11 +41,6 @@ pub fn set_up(folder: &Path, program: &Path) -> Result<Vec<String>> {
         let names = EXTENSIONS.iter().map(|e| any_case(&format!("*.{e}")));
         let lfs = "filter=lfs diff=lfs merge=lfs -text";
         wanted.extend(names.map(|name| (name, lfs.to_string())));
-    } else {
-        notes.push(
-            "Git LFS is not installed, so videos would go into the repository itself. GitHub refuses files over 100 MB. Get it from https://git-lfs.com and do this again."
-                .to_string(),
-        );
     }
     add_attributes(&root.join(ATTRIBUTES), &wanted)?;
 
@@ -66,7 +68,12 @@ pub fn set_up(folder: &Path, program: &Path) -> Result<Vec<String>> {
             return other("Git did not accept the settings for merging");
         }
     }
-    if has_lfs && git(root, &["lfs", "install", "--local"]).is_none() {
+    if !has_lfs {
+        notes.push(
+            "Done. Without Git LFS, videos go into the repository itself, and GitHub refuses files over 100 MB. If you want to avoid that, get it from https://git-lfs.com and do this again."
+                .into(),
+        );
+    } else if git(root, &["lfs", "install", "--local"]).is_none() {
         notes.push("Git LFS could not be switched on. Run \"git lfs install\" yourself.".into());
     }
     Ok(notes)
@@ -163,6 +170,17 @@ pub fn this_program() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_folders_in_a_repository_are_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("videos/trip");
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(!is_in_repository(&project));
+        // In a worktree or submodule it is a file.
+        std::fs::write(dir.path().join(".git"), "gitdir: elsewhere").unwrap();
+        assert!(is_in_repository(&project));
+    }
 
     #[test]
     fn own_attributes_stay_and_nothing_is_added_twice() {

@@ -57,6 +57,7 @@ pub fn run() {
             local::versions,
             local::version,
             local::keep_version,
+            local::is_in_git,
             local::use_git,
             local::changes,
             local::import_media,

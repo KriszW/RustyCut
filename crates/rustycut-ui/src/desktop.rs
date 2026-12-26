@@ -127,6 +127,11 @@ pub async fn keep_version(name: Option<&str>) -> Result<(), String> {
     invoke("keep_version", json!({ "name": name })).await
 }
 
+/// Whether the project folder is in a Git repository.
+pub async fn is_in_git() -> Result<bool, String> {
+    invoke("is_in_git", json!({})).await
+}
+
 /// Prepares the project folder for Git and returns what is still missing.
 pub async fn use_git() -> Result<Vec<String>, String> {
     invoke("use_git", json!({})).await

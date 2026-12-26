@@ -192,7 +192,7 @@ enum Cmd {
     },
     /// Validate edits for a server over standard input and output
     Engine,
-    /// Prepare a project folder for Git, and print what is still missing
+    /// Only if you use Git: let it merge projects with RustyCut, and print what is still missing
     Git { folder: PathBuf },
     /// Merge two versions of a project file into the second one. Git uses this
     Merge {

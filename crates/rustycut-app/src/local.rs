@@ -268,6 +268,15 @@ pub async fn keep_version(app: AppHandle, name: Option<String>) -> Reply<()> {
     .await
 }
 
+/// Whether the open project is in a Git repository. Nobody else has to hear about Git.
+#[tauri::command]
+pub async fn is_in_git(app: AppHandle) -> Reply<bool> {
+    in_background(app, |_, state| {
+        state.with(|ws| Ok(git::is_in_repository(ws.folder.root())))
+    })
+    .await
+}
+
 /// Prepares the open project for Git and returns what is still missing.
 #[tauri::command]
 pub async fn use_git(app: AppHandle) -> Reply<Vec<String>> {

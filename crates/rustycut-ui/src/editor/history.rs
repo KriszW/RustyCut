@@ -179,7 +179,7 @@ pub fn History(open: RwSignal<bool>) -> impl IntoView {
                     <p>"There are no earlier versions yet."</p>
                 </Show>
             </Show>
-            // Only folders on this computer can be in a repository.
+            // Only a folder on this computer can be in a repository.
             <Show when=move || session.account().is_none()>
                 <UseGit />
             </Show>
@@ -187,9 +187,14 @@ pub fn History(open: RwSignal<bool>) -> impl IntoView {
     }
 }
 
+/// Only there if the project is already in a Git repository, because nobody needs one.
 #[component]
 fn UseGit() -> impl IntoView {
     let toasts = expect_context::<Toasts>();
+    let is_in_git = RwSignal::new(false);
+    spawn_local(async move {
+        is_in_git.try_set(desktop::is_in_git().await.unwrap_or(false));
+    });
     let busy = RwSignal::new(false);
     let notes = RwSignal::new(Vec::<String>::new());
     let set_up = move |_| {
@@ -210,16 +215,18 @@ fn UseGit() -> impl IntoView {
         });
     };
     view! {
-        <div class="use-git">
-            <p class="muted">
-                "The project folder can also be in a Git repository. RustyCut then merges the edits of different branches."
-            </p>
-            <button type="button" class="button small" disabled=busy on:click=set_up>
-                "Set up for Git"
-            </button>
-        </div>
-        <div role="status">
-            {move || notes.get().into_iter().map(|n| view! { <p>{n}</p> }).collect_view()}
-        </div>
+        <Show when=move || is_in_git.get()>
+            <div class="use-git">
+                <p class="muted">
+                    "This folder is in a Git repository. If you like, RustyCut can merge the edits of different branches."
+                </p>
+                <button type="button" class="button small" disabled=busy on:click=set_up>
+                    "Set up for Git"
+                </button>
+            </div>
+            <div role="status">
+                {move || notes.get().into_iter().map(|n| view! { <p>{n}</p> }).collect_view()}
+            </div>
+        </Show>
     }
 }
