@@ -459,6 +459,7 @@ fn shorten(tool: &str, schema: &mut Value) {
                 ("audio", "patch of set_audio"),
                 ("key", "key of set_key"),
                 ("mask", "mask of set_mask"),
+                ("look_area", "area of set_look_area"),
                 ("transition", "transition of set_transition"),
                 ("exit", "exit of set_exit"),
                 ("keyframes", "keyframes of set_keyframes"),

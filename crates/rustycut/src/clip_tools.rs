@@ -5,13 +5,14 @@
 use crate::analysis::Span;
 use crate::arrange;
 use crate::command::Command;
-use crate::evaluate::{animated, effects_at, local_at, natural_size, played, speed_at};
+use crate::evaluate::{Mapping, animated, effects_at, local_at, natural_size, played, speed_at};
 use crate::folder::Folder;
 use crate::hdr::Hdr;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
+use crate::render::{retimed, video_start};
 use crate::smart::{self, CaptionOptions};
-use crate::speaker;
+use crate::{speaker, track};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,29 @@ pub enum ClipTool {
     /// Move a clip that is wider than the canvas so that the person who speaks stays in the
     /// picture. Useful for horizontal footage in a vertical video. Replaces keyframes for x.
     FollowSpeaker { clip_id: String },
+    /// Let a text, shape, picture or adjustment layer follow something that moves in a video, such as
+    /// a face or a car. With the blur of an adjustment layer this hides faces and number plates.
+    /// Replaces its keyframes for x and y.
+    FollowObject {
+        /// What should follow. It keeps its distance to the object.
+        clip_id: String,
+        /// The video with the object. Empty for the topmost one at this place.
+        #[serde(default)]
+        target_id: String,
+        /// A moment on the timeline when the object can be seen well.
+        at_ms: Ms,
+        /// Centre of the object at that moment, as an offset from the centre of the canvas like in a
+        /// transform.
+        x: f64,
+        y: f64,
+        /// Size of the object as a fraction of the canvas.
+        width: f64,
+        height: f64,
+        /// Whether the clip also gets larger and smaller with the object. Leave out for what suits
+        /// the clip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resize: Option<bool>,
+    },
     /// Calm down shaky footage. The edges are cropped a little.
     Stabilize { clip_id: String },
     /// Reduce constant background noise such as wind, hum or a fan.
@@ -97,6 +121,7 @@ impl ClipTool {
             ClipTool::Reverse { clip_id }
             | ClipTool::FreezeFrame { clip_id, .. }
             | ClipTool::FollowSpeaker { clip_id }
+            | ClipTool::FollowObject { clip_id, .. }
             | ClipTool::Stabilize { clip_id }
             | ClipTool::RemoveNoise { clip_id }
             | ClipTool::EnhanceVoice { clip_id }
@@ -173,6 +198,9 @@ pub fn run(
         // Otherwise this would only come up after all the work.
         return other(format!("track \"{}\" is locked", track.name));
     }
+    if let ClipTool::FollowObject { .. } = tool {
+        return follow_object(folder, project, (seq, clip), tool, cancel, &mut progress);
+    }
     let media = clip
         .media()
         .ok_or_else(|| Error::Other("this only works with video and sound".into()))?;
@@ -197,6 +225,7 @@ pub fn run(
             at_ms, duration_ms, ..
         } => s.freeze(*at_ms, *duration_ms),
         ClipTool::FollowSpeaker { .. } => s.follow_speaker(&mut progress),
+        ClipTool::FollowObject { .. } => unreachable!("handled above"),
         ClipTool::Stabilize { .. } => s.stabilize(&mut progress),
         ClipTool::RemoveNoise { .. } => s.sound(
             "without noise",
@@ -751,6 +780,186 @@ impl Subject<'_> {
         }
         Ok(Command::batch("Mark beats", commands).into())
     }
+}
+
+/// Longer side of the pictures in which objects are searched.
+const SEARCH_SIDE: f64 = 400.0;
+/// They are all in memory at the same time.
+const SEARCH_FRAMES: f64 = 1500.0;
+/// The most that a clip may be beside the object it follows, as a fraction of the canvas.
+const FOLLOW_TOLERANCE: f64 = 0.0008;
+
+fn follow_object(
+    folder: &Folder,
+    project: &Project,
+    (seq, clip): (&Sequence, &Clip),
+    tool: &ClipTool,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(f64),
+) -> Result<Outcome> {
+    let ClipTool::FollowObject {
+        target_id,
+        at_ms,
+        x,
+        y,
+        width,
+        height,
+        resize,
+        ..
+    } = tool
+    else {
+        unreachable!("only called for this tool");
+    };
+    if !(0.005..=1.0).contains(width) || !(0.005..=1.0).contains(height) {
+        return other("the area of the object must be between 0.005 and 1 of the canvas");
+    }
+    let is_video = |c: &Clip| {
+        let asset = c.media().and_then(|m| project.asset(&m.asset_id));
+        asset.is_some_and(|a| a.kind == AssetKind::Video)
+    };
+    let shows = |c: &&Clip| {
+        let within = c.start_ms <= *at_ms && *at_ms < c.end_ms();
+        let (u, v) = Mapping::new(project, seq, c, (*at_ms - c.start_ms) as f64).in_picture(*x, *y);
+        within
+            && c.id != clip.id
+            && is_video(c)
+            && (0.0..=1.0).contains(&u)
+            && (0.0..=1.0).contains(&v)
+    };
+    let tracks = seq.tracks.iter().rev();
+    let tracks = tracks.filter(|t| t.kind == TrackKind::Visual && !t.hidden);
+    let mut videos = tracks.flat_map(|t| &t.clips).filter(shows);
+    let target = videos.find(|c| target_id.is_empty() || c.id == *target_id);
+    let Some(target) = target else {
+        return other("there is no video at this place and moment");
+    };
+    let (Some(media), Some(asset)) = (
+        target.media(),
+        target.media().and_then(|m| project.asset(&m.asset_id)),
+    ) else {
+        return other("there is no video at this place and moment");
+    };
+    let (start, end) = (
+        clip.start_ms.max(target.start_ms),
+        clip.end_ms().min(target.end_ms()),
+    );
+    if !(start..end).contains(at_ms) {
+        return other("both clips have to be visible at this moment");
+    }
+
+    // The pictures of the video at the same moments as in the export.
+    let seconds = (end - start) as f64 / 1000.0;
+    let fps = (seq.fps as f64)
+        .min(30.0)
+        .min(SEARCH_FRAMES / seconds)
+        .max(1.0);
+    let k = SEARCH_SIDE / asset.width.max(asset.height).max(1) as f64;
+    let side = |v: u32| ((v as f64 * k.min(1.0)).round() as usize).max(16);
+    let (w, h) = (side(asset.width), side(asset.height));
+    let local = (start - target.start_ms) as f64 / 1000.0;
+    let from = video_start(target, media, local, fps);
+    let filter = format!(
+        "setpts={},fps={fps:.4}:start_time=0,scale={w}:{h}:flags=area,format=rgb24",
+        retimed(target, local, from.early)
+    );
+    let mut c = media::ffmpeg();
+    c.args(["-ss", &format!("{:.6}", from.source - from.early)])
+        .args(["-t", &format!("{:.6}", from.early + from.length)])
+        .args(media::input(&folder.asset_path(asset)?))
+        .args(["-map", "0:v:0", "-an", "-vf", &filter])
+        .args(["-frames:v", &((seconds * fps).ceil() as i64).to_string()])
+        .args(["-f", "rawvideo", "pipe:1"]);
+    let mut pixels = media::output(&mut c)?;
+    pixels.truncate(pixels.len() / (w * h * 3) * (w * h * 3));
+    let frames = track::Frames {
+        width: w,
+        height: h,
+        pixels,
+    };
+    progress(0.2);
+
+    let mapping = |ms: f64| Mapping::new(project, seq, target, ms - target.start_ms as f64);
+    let chosen = mapping(*at_ms as f64);
+    let (u, v) = chosen.in_picture(*x, *y);
+    let (across, down) = chosen.scale();
+    let object = (
+        width * seq.width as f64 / across * w as f64,
+        height * seq.height as f64 / down * h as f64,
+    );
+    let first = ((*at_ms - start) as f64 / 1000.0 * fps).round() as usize;
+    let first = first.min(frames.count().saturating_sub(1));
+    let places = track::follow(
+        &frames,
+        first,
+        (u * w as f64, v * h as f64),
+        object,
+        cancel,
+        |p| progress(0.2 + 0.8 * p),
+    )?;
+
+    // From the pictures back to the canvas, where the video itself can move.
+    let moment = |n: usize| start as f64 + n as f64 * 1000.0 / fps;
+    let path: Vec<(f64, f64, f64)> = places
+        .iter()
+        .enumerate()
+        .map(|(n, p)| {
+            let map = mapping(moment(n));
+            let (x, y) = map.on_canvas(p.x / w as f64, p.y / h as f64);
+            (x, y, p.scale * map.scale().0 / across)
+        })
+        .collect();
+    let chosen = path[first];
+    let own = (*at_ms - clip.start_ms) as f64;
+    let resize =
+        resize.unwrap_or(clip.is_adjustment() || matches!(clip.content, ClipContent::Shape(_)));
+    let now = |property| animated(clip, property, own);
+    let mut lines = vec![
+        (
+            KeyframeProperty::X,
+            now(KeyframeProperty::X) - chosen.0,
+            1.0,
+        ),
+        (
+            KeyframeProperty::Y,
+            now(KeyframeProperty::Y) - chosen.1,
+            1.0,
+        ),
+    ];
+    if resize {
+        lines.push((
+            KeyframeProperty::Scale,
+            0.0,
+            now(KeyframeProperty::Scale) / chosen.2,
+        ));
+    }
+    let mut keyframes: Vec<Keyframe> = clip.keyframes.clone();
+    keyframes.retain(|k| lines.iter().all(|(property, ..)| *property != k.property));
+    let room = 480usize.saturating_sub(keyframes.len()) / lines.len();
+    for (property, add, times) in lines {
+        let values = path.iter().map(|p| match property {
+            KeyframeProperty::X => (p.0 + add).clamp(-10.0, 10.0),
+            KeyframeProperty::Y => (p.1 + add).clamp(-10.0, 10.0),
+            _ => (p.2 * times).clamp(0.01, 20.0),
+        });
+        let values: Vec<f64> = values.collect();
+        let mut tolerance = FOLLOW_TOLERANCE;
+        let mut needed = track::needed(&values, tolerance);
+        while needed.len() > room {
+            tolerance *= 1.5;
+            needed = track::needed(&values, tolerance);
+        }
+        keyframes.extend(needed.into_iter().map(|n| Keyframe {
+            property,
+            at_ms: moment(n).round() as Ms - clip.start_ms,
+            value: (values[n] * 100_000.0).round() / 100_000.0,
+            easing: Easing::Linear,
+        }));
+    }
+    Ok(Command::SetKeyframes {
+        clip_id: clip.id.clone(),
+        keyframes,
+    }
+    .into())
 }
 
 fn to_timeline(clip: &Clip, media: &MediaProps, source_ms: Ms) -> Ms {

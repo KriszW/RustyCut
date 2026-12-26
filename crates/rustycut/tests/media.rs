@@ -1432,6 +1432,72 @@ fn the_speed_can_change_within_a_clip() {
     }
 }
 
+/// A picture moves in a circle over a detailed background, and the video itself is small, turned and
+/// speeds up. A text that was put beside the picture has to keep its distance.
+#[test]
+fn a_clip_follows_an_object_in_a_video() {
+    let (_dir, folder, mut p) = project();
+    let source = "testsrc2=s=640x360:r=30:d=4,gblur=sigma=3,eq=saturation=0.4[b];\
+                  mandelbrot=s=60x60:r=30:start_scale=0.8:end_scale=0.8,trim=duration=4[o];\
+                  [b][o]overlay=x='290+180*cos(t*1.6)':y='150+90*sin(t*1.6)':shortest=1";
+    let args = ["-filter_complex", source, "-c:v", "libx264", "-crf", "12"];
+    ffmpeg(&args, &folder.root().join("circle.mp4"));
+    folder.rescan(&mut p).unwrap();
+    let asset = p.assets[0].id.clone();
+    let mut video = media_clip(&asset, 0, 3600, 0, 1.0);
+    video.transform.scale = 0.8;
+    video.transform.rotation = 10.0;
+    add(&mut p, 0, video);
+    let id = p.sequences[0].tracks[0].clips[0].id.clone();
+    p.apply(&arrange::set_ramp(&p, &id, arrange::Ramp::SpeedUp.points()).unwrap())
+        .unwrap();
+    let video = p.sequences[0].tracks[0].clips[0].clone();
+    // Where the middle of the picture is on the canvas.
+    let object = |p: &Project, ms: Ms| {
+        let source = layers_at(&p.sequences[0], ms)[0].source_ms as f64 / 1000.0;
+        let (x, y) = (
+            320.0 + 180.0 * (source * 1.6).cos(),
+            180.0 + 90.0 * (source * 1.6).sin(),
+        );
+        let map = evaluate::Mapping::new(p, &p.sequences[0], &video, ms as f64);
+        map.on_canvas(x / 640.0, y / 360.0)
+    };
+    let mut text = Clip::new(300, 1500, ClipContent::Text(TextProps::default()));
+    let at_ms = 900;
+    let (x, y) = object(&p, at_ms);
+    (text.transform.x, text.transform.y) = (x + 0.1, y - 0.15);
+    text.keyframes = vec![key(KeyframeProperty::Opacity, 0, 0.5)];
+    let clip_id = text.id.clone();
+    add(&mut p, 1, text);
+    let tool = ClipTool::FollowObject {
+        clip_id,
+        target_id: String::new(),
+        at_ms,
+        x,
+        y,
+        width: 0.07,
+        height: 0.13,
+        resize: None,
+    };
+    let result = clip_tools::run(&folder, &p, &tool, &Cancel::default(), |_| {}).unwrap();
+    p.apply(&result.command).unwrap();
+    let text = &p.sequences[0].tracks[1].clips[0];
+    assert_eq!(
+        evaluate::animated(text, KeyframeProperty::Opacity, 0.0),
+        0.5
+    );
+    assert!(text.keyframes.len() < 80, "{}", text.keyframes.len());
+    for ms in (300..1800).step_by(100) {
+        let (x, y) = object(&p, ms);
+        let local = (ms - 300) as f64;
+        let got =
+            [KeyframeProperty::X, KeyframeProperty::Y].map(|k| evaluate::animated(text, k, local));
+        let off = ((got[0] - 0.1 - x) * 320.0).hypot((got[1] + 0.15 - y) * 180.0);
+        // The object moves up to 5 pixels from one frame to the next.
+        assert!(off < 6.0, "{ms} ms: {off:.1} pixels beside the object");
+    }
+}
+
 #[test]
 fn blend_modes_follow_the_css_formulas() {
     let (_dir, folder, mut p) = project();

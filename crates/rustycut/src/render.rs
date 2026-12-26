@@ -1083,7 +1083,9 @@ impl Builder<'_> {
         } else {
             self.still_colors(clip, chain)?;
         }
-        let sigma = |blur: f64| num(blur * self.scale * max_scale);
+        // It grows with a picture, but not with an area in which something else is blurred.
+        let grown = if clip.is_adjustment() { 1.0 } else { max_scale };
+        let sigma = |blur: f64| num(blur * self.scale * grown);
         let blurs = |k: &Keyframe| k.property == KeyframeProperty::Blur;
         if clip.keyframes.iter().any(blurs) {
             let name = format!("blur{}", chain.index);

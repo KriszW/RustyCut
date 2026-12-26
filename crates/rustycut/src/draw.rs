@@ -318,7 +318,8 @@ pub fn layer(
     };
 
     // A blur is calculated with a smaller picture if possible, and needs what is around it.
-    let sigma = e.blur * board.scale * l.scale;
+    // It grows with a picture, but not with an area in which something else is blurred.
+    let sigma = e.blur * board.scale * if adjusting { 1.0 } else { l.scale };
     let mut coarse = 1.0;
     while sigma / coarse > MAX_SIGMA {
         coarse *= 2.0;

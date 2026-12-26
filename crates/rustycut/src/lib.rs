@@ -55,6 +55,8 @@ mod speaker;
 #[cfg(feature = "native")]
 mod stretch;
 #[cfg(feature = "native")]
+mod track;
+#[cfg(feature = "native")]
 pub mod transcribe;
 #[cfg(feature = "native")]
 pub mod workspace;

@@ -484,6 +484,85 @@ pub fn natural_size(project: &Project, seq: &Sequence, clip: &Clip) -> (f64, f64
     }
 }
 
+/// Turns places on the canvas into places in the picture of a clip and back.
+pub struct Mapping {
+    /// The canvas in its own pixels.
+    canvas: (f64, f64),
+    /// The visible part of the picture at scale 1.
+    size: (f64, f64),
+    layer: Layer,
+    transform: Transform,
+}
+
+impl Mapping {
+    /// `local_ms` after the start of the clip.
+    pub fn new(project: &Project, seq: &Sequence, clip: &Clip, local_ms: f64) -> Mapping {
+        let (width, height) = natural_size(project, seq, clip);
+        let t = clip.transform.clone();
+        Mapping {
+            canvas: (seq.width as f64, seq.height as f64),
+            size: (
+                width * (1.0 - t.crop_left - t.crop_right),
+                height * (1.0 - t.crop_top - t.crop_bottom),
+            ),
+            layer: layer("", clip, local_ms),
+            transform: t,
+        }
+    }
+
+    /// `x` and `y` are offsets from the centre of the canvas like those of a clip. The result goes
+    /// from 0 to 1 within the whole picture, before it is cropped.
+    pub fn in_picture(&self, x: f64, y: f64) -> (f64, f64) {
+        let (l, t) = (&self.layer, &self.transform);
+        let (dx, dy) = ((x - l.x) * self.canvas.0, (y - l.y) * self.canvas.1);
+        let (sin, cos) = l.rotation.to_radians().sin_cos();
+        let side = |v: f64, size: f64, flip: bool, from: f64, to: f64| {
+            let v = v / (size * l.scale) * if flip { -1.0 } else { 1.0 } + 0.5;
+            from + v * (1.0 - from - to)
+        };
+        (
+            side(
+                dx * cos + dy * sin,
+                self.size.0,
+                t.flip_h,
+                t.crop_left,
+                t.crop_right,
+            ),
+            side(
+                dy * cos - dx * sin,
+                self.size.1,
+                t.flip_v,
+                t.crop_top,
+                t.crop_bottom,
+            ),
+        )
+    }
+
+    pub fn on_canvas(&self, u: f64, v: f64) -> (f64, f64) {
+        let (l, t) = (&self.layer, &self.transform);
+        let side = |v: f64, size: f64, flip: bool, from: f64, to: f64| {
+            let v = (v - from) / (1.0 - from - to) - 0.5;
+            v * size * l.scale * if flip { -1.0 } else { 1.0 }
+        };
+        let dx = side(u, self.size.0, t.flip_h, t.crop_left, t.crop_right);
+        let dy = side(v, self.size.1, t.flip_v, t.crop_top, t.crop_bottom);
+        let (sin, cos) = l.rotation.to_radians().sin_cos();
+        (
+            l.x + (dx * cos - dy * sin) / self.canvas.0,
+            l.y + (dx * sin + dy * cos) / self.canvas.1,
+        )
+    }
+
+    /// Canvas pixels per width and height of the whole picture.
+    pub fn scale(&self) -> (f64, f64) {
+        let t = &self.transform;
+        (
+            self.size.0 * self.layer.scale / (1.0 - t.crop_left - t.crop_right),
+            self.size.1 * self.layer.scale / (1.0 - t.crop_top - t.crop_bottom),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,6 +603,34 @@ mod tests {
         assert_eq!(animated(moved, KeyframeProperty::X, 0.0), 0.0);
         assert_eq!(animated(moved, KeyframeProperty::X, 1000.0), 0.4);
         assert_eq!((moved.transform.x, moved.transform.y), (0.0, 0.1));
+    }
+
+    #[test]
+    fn places_on_the_canvas_and_in_the_picture_belong_together() {
+        let project = Project::new("p", ProjectKind::Horizontal);
+        let seq = &project.sequences[0];
+        let mut clip = Clip::new(0, 1000, ClipContent::Adjustment);
+        let centre = Mapping::new(&project, seq, &clip, 0.0);
+        assert_eq!(centre.in_picture(0.25, -0.5), (0.75, 0.0));
+        clip.transform = Transform {
+            x: 0.1,
+            y: -0.2,
+            scale: 0.7,
+            rotation: 35.0,
+            flip_h: true,
+            crop_left: 0.2,
+            crop_bottom: 0.1,
+            ..Default::default()
+        };
+        let map = Mapping::new(&project, seq, &clip, 0.0);
+        // The centre of what is left after cropping.
+        let (u, v) = map.in_picture(0.1, -0.2);
+        assert!((u - 0.6).abs() < 1e-9 && (v - 0.45).abs() < 1e-9, "{u} {v}");
+        for (x, y) in [(0.3, 0.1), (-0.4, 0.45)] {
+            let (u, v) = map.in_picture(x, y);
+            let back = map.on_canvas(u, v);
+            assert!((back.0 - x).hypot(back.1 - y) < 1e-9, "{back:?}");
+        }
     }
 
     #[test]
