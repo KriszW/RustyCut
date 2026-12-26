@@ -148,6 +148,7 @@ impl Gpu {
                 },
                 texture(6, false),
                 texture(7, false),
+                texture(8, true),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -363,7 +364,7 @@ enum Step<'a> {
     Draw {
         pipeline: &'a wgpu::RenderPipeline,
         target: TextureView,
-        textures: [TextureView; 6],
+        textures: [TextureView; 7],
         params: Box<Params>,
         area: Option<Area>,
         clear: Option<wgpu::Color>,
@@ -423,6 +424,7 @@ fn staged_sizes(p: &Planes) -> [usize; 3] {
 /// more.
 enum Message {
     Mask(Pixmap),
+    LookArea(Pixmap),
     Vignette(Pixmap),
     /// See [`look::tables`].
     Tables(Vec<[f32; 4]>),
@@ -468,6 +470,17 @@ impl Preparation<'_> {
             };
             send(to, Message::Mask(rasterise(&drawing, within(MASK_SIZE))?))?;
         }
+        if let Some(area) = &self.clip.look_area {
+            let drawing = svg::Drawing {
+                markup: svg::mask(area, width, height),
+                width,
+                height,
+            };
+            send(
+                to,
+                Message::LookArea(rasterise(&drawing, within(MASK_SIZE))?),
+            )?;
+        }
         let strength = self.clip.effects.vignette;
         if strength > 0.0 {
             let drawing = svg::Drawing {
@@ -497,6 +510,7 @@ impl Preparation<'_> {
             (ClipContent::Text(text), _) if text.is_animated() => self.animate(text, to),
             (ClipContent::Text(text), _) => self.draw_once(svg::text(text), to),
             (ClipContent::Shape(shape), _) => self.draw_once(svg::shape(shape), to),
+            (ClipContent::Adjustment, _) => Ok(()),
         }
     }
 
@@ -705,6 +719,7 @@ struct Stream {
     ended: bool,
     picture: Option<Picture>,
     mask: Option<TextureView>,
+    look_area: Option<TextureView>,
     vignette: Option<TextureView>,
     tables: Option<TextureView>,
     /// With the steps per colour and the slices per row.
@@ -732,6 +747,7 @@ impl Stream {
                 Err(_) => self.ended = true,
                 Ok(Err(e)) => return Err(e),
                 Ok(Ok(Message::Mask(p))) => self.mask = Some(load(&p)?),
+                Ok(Ok(Message::LookArea(p))) => self.look_area = Some(load(&p)?),
                 Ok(Ok(Message::Vignette(p))) => self.vignette = Some(load(&p)?),
                 Ok(Ok(Message::Tables(pixels))) => {
                     self.tables = Some(gpu.numbers((look::TABLE as u32, 1), &pixels));
@@ -815,7 +831,7 @@ struct Scene<'scope, 'env> {
     canvas: Texture,
     /// A copy of the canvas for blend modes that need to know what is underneath.
     below: Option<Texture>,
-    scratch: Option<[Texture; 2]>,
+    scratch: Option<[Texture; 3]>,
     params: wgpu::Buffer,
     /// Shared memory that the current frame uses, and who wants it back.
     loaded: Vec<(wgpu::Buffer, Sender<wgpu::Buffer>)>,
@@ -935,6 +951,7 @@ impl<'scope, 'env> Scene<'scope, 'env> {
                 ended: false,
                 picture: None,
                 mask: None,
+                look_area: None,
                 vignette: None,
                 tables: None,
                 lut: None,
@@ -971,7 +988,7 @@ impl<'scope, 'env> Scene<'scope, 'env> {
         let mut steps = vec![Step::Draw {
             pipeline: &self.gpu.picture,
             target: view(&self.canvas),
-            textures: [(); 6].map(|()| self.gpu.empty.clone()),
+            textures: [(); 7].map(|()| self.gpu.empty.clone()),
             params: Box::default(),
             area: Some([0; 4]),
             clear: Some(wgpu::Color {
@@ -994,13 +1011,24 @@ impl<'scope, 'env> Scene<'scope, 'env> {
             return Ok(());
         };
         stream.advance(gpu, steps, &mut self.loaded)?;
-        let Some(picture) = &mut stream.picture else {
-            return Ok(());
-        };
         let clip = item.clip;
+        let mut nothing = Source {
+            width: 1,
+            height: 1,
+            planes: None,
+            weights: BT709,
+            levels: [0; 3],
+        };
+        let picture = match &mut stream.picture {
+            None if !clip.is_adjustment() => return Ok(()),
+            picture => picture,
+        };
         let local = (n - item.first) as f64 * 1000.0 / self.builder.seq.fps as f64;
         let lut = stream.lut.as_ref().map(|(_, layout)| *layout);
-        let source = &mut picture.source;
+        let source = match picture {
+            Some(picture) => &mut picture.source,
+            None => &mut nothing,
+        };
         let plan = draw::layer(&mut self.board, clip, &item.frame, local, source, lut);
         let (w, h) = self.board.scratch;
         if !self
@@ -1010,8 +1038,9 @@ impl<'scope, 'env> Scene<'scope, 'env> {
             && w > 0
         {
             gpu.check_size(w, h)?;
-            self.scratch = Some([gpu.texture(w, h, CANVAS), gpu.texture(w, h, CANVAS)]);
+            self.scratch = Some([(); 3].map(|()| gpu.texture(w, h, CANVAS)));
         }
+        let from_video = picture.as_ref().is_some_and(|p| p.source.planes.is_some());
         for step in plan {
             let (pipeline, target, inputs, params, area) = match step {
                 draw::Step::Draw {
@@ -1039,9 +1068,13 @@ impl<'scope, 'env> Scene<'scope, 'env> {
                 Image::Canvas => Some(view(&self.canvas)),
                 Image::Below => self.below.as_ref().map(view),
                 Image::Scratch(i) => self.scratch.as_ref().map(|s| view(&s[i])),
-                Image::Picture(i) => picture.views.get(i).cloned(),
-                Image::Level(i, level) => picture.textures.get(i).map(|t| level_view(t, level)),
+                Image::Picture(i) => picture.as_ref()?.views.get(i).cloned(),
+                Image::Level(i, level) => {
+                    let texture = picture.as_ref()?.textures.get(i);
+                    texture.map(|t| level_view(t, level))
+                }
                 Image::Mask => stream.mask.clone(),
+                Image::LookArea => stream.look_area.clone(),
                 Image::Vignette => stream.vignette.clone(),
                 Image::Tables => stream.tables.clone(),
                 Image::Lut => stream.lut.as_ref().map(|(view, _)| view.clone()),
@@ -1055,7 +1088,7 @@ impl<'scope, 'env> Scene<'scope, 'env> {
                     Pipeline::Over => &gpu.over,
                     Pipeline::Add => &gpu.add,
                     Pipeline::Mix => &gpu.mix,
-                    Pipeline::Halve if picture.source.planes.is_some() => &gpu.halve_plane,
+                    Pipeline::Halve if from_video => &gpu.halve_plane,
                     Pipeline::Halve => &gpu.halve_colors,
                 },
                 target: find(target),
@@ -1139,6 +1172,7 @@ impl<'scope, 'env> Scene<'scope, 'env> {
                     texture(3, 4),
                     texture(4, 6),
                     texture(5, 7),
+                    texture(6, 8),
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::Sampler(&gpu.sampler),
@@ -1194,7 +1228,7 @@ fn finish<'a>(
     canvas: &TextureView,
     target: &TextureView,
 ) -> Step<'a> {
-    let mut textures = [(); 6].map(|()| gpu.empty.clone());
+    let mut textures = [(); 7].map(|()| gpu.empty.clone());
     textures[0] = canvas.clone();
     Step::Draw {
         pipeline,

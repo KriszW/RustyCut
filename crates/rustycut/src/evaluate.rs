@@ -4,6 +4,7 @@
 use crate::command::Command;
 use crate::model::*;
 use crate::svg;
+use serde_json::json;
 
 /// A clip as it should be drawn at one moment.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,6 +155,7 @@ pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
         KeyframeProperty::Rotation => clip.transform.rotation,
         KeyframeProperty::Opacity => clip.transform.opacity,
         KeyframeProperty::Volume => clip.audio.volume,
+        other => other.effect(&mut clip.effects.clone()).map_or(0.0, |v| *v),
     };
     let mut previous: Option<&Keyframe> = None;
     for key in clip.keyframes.iter().filter(|k| k.property == property) {
@@ -167,6 +169,35 @@ pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
         previous = Some(key);
     }
     previous.map_or(fallback, |k| k.value)
+}
+
+/// Whether the colours or the blur of a clip change while it is shown.
+pub fn has_moving_look(clip: &Clip) -> bool {
+    let mut e = Effects::default();
+    clip.keyframes
+        .iter()
+        .any(|k| k.property.effect(&mut e).is_some())
+}
+
+/// The effects of a clip `local_ms` after its start.
+pub fn effects_at(clip: &Clip, local_ms: f64) -> Effects {
+    let mut effects = clip.effects.clone();
+    for key in &clip.keyframes {
+        if let Some(value) = key.property.effect(&mut effects) {
+            *value = animated(clip, key.property, local_ms);
+        }
+    }
+    effects
+}
+
+/// The strongest blur that a clip has at any time.
+pub fn largest_blur(clip: &Clip) -> f64 {
+    let blurs = clip.keyframes.iter();
+    blurs
+        .filter(|k| k.property == KeyframeProperty::Blur)
+        .map(|k| k.value)
+        .reduce(f64::max)
+        .unwrap_or(clip.effects.blur)
 }
 
 /// The largest scale that a clip has at any time, not counting transitions.
@@ -211,6 +242,22 @@ pub fn place(clip: &Clip, local_ms: Ms, patch: &TransformPatch) -> Command {
     } else {
         Command::batch("Move", vec![transform, animate])
     }
+}
+
+/// The same for effects as [`place`] for the position.
+pub fn restyle(clip: &Clip, local_ms: Ms, property: KeyframeProperty, value: f64) -> Command {
+    let clip_id = clip.id.clone();
+    if clip.keyframes.iter().any(|k| k.property == property) {
+        let mut keyframes = clip.keyframes.clone();
+        set_keyframe(&mut keyframes, property, local_ms, value);
+        return Command::SetKeyframes { clip_id, keyframes };
+    }
+    // They have the same names as the effects.
+    let patch = serde_json::to_value(property)
+        .ok()
+        .and_then(|name| serde_json::from_value(json!({ name.as_str()?: value })).ok())
+        .unwrap_or_default();
+    Command::SetEffects { clip_id, patch }
 }
 
 /// Adds a keyframe or changes the value of the one that is already there.
@@ -344,6 +391,7 @@ pub fn natural_size(project: &Project, seq: &Sequence, clip: &Clip) -> (f64, f64
             let d = svg::shape(s);
             (d.width, d.height)
         }
+        ClipContent::Adjustment => (seq.width as f64, seq.height as f64),
     }
 }
 

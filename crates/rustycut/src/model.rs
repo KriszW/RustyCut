@@ -665,6 +665,9 @@ pub enum ClipContent {
     Media(MediaProps),
     Text(TextProps),
     Shape(ShapeProps),
+    /// Has no picture. Its colours, blur and sharpness change everything underneath it while it is
+    /// visible. Its position, mask, opacity and transitions say where and how strongly.
+    Adjustment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -707,6 +710,38 @@ pub enum KeyframeProperty {
     Opacity,
     /// 0 to 2. Loudness of a clip with sound.
     Volume,
+    // Colours and blur, with the same values as in the effects.
+    Brightness,
+    Contrast,
+    Saturation,
+    Hue,
+    Blur,
+    Temperature,
+    Tint,
+    Shadows,
+    Highlights,
+    Fade,
+    LutStrength,
+}
+
+impl KeyframeProperty {
+    /// The setting of the effects that it changes.
+    pub fn effect(self, e: &mut Effects) -> Option<&mut f64> {
+        Some(match self {
+            KeyframeProperty::Brightness => &mut e.brightness,
+            KeyframeProperty::Contrast => &mut e.contrast,
+            KeyframeProperty::Saturation => &mut e.saturation,
+            KeyframeProperty::Hue => &mut e.hue,
+            KeyframeProperty::Blur => &mut e.blur,
+            KeyframeProperty::Temperature => &mut e.temperature,
+            KeyframeProperty::Tint => &mut e.tint,
+            KeyframeProperty::Shadows => &mut e.shadows,
+            KeyframeProperty::Highlights => &mut e.highlights,
+            KeyframeProperty::Fade => &mut e.fade,
+            KeyframeProperty::LutStrength => &mut e.lut_strength,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -753,6 +788,9 @@ pub struct Clip {
     pub key: Option<ChromaKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Mask>,
+    /// Limits colours, blur and sharpness to a part of the picture. The rest stays as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_area: Option<Mask>,
     #[serde(default)]
     pub audio: AudioProps,
     #[serde(default)]
@@ -779,6 +817,7 @@ impl Clip {
             effects: Effects::default(),
             key: None,
             mask: None,
+            look_area: None,
             audio: AudioProps::default(),
             fade_in_ms: 0,
             fade_out_ms: 0,
@@ -790,6 +829,10 @@ impl Clip {
 
     pub fn end_ms(&self) -> Ms {
         self.start_ms + self.duration_ms
+    }
+
+    pub fn is_adjustment(&self) -> bool {
+        matches!(self.content, ClipContent::Adjustment)
     }
 
     /// Whether the clip shows a file or gets its look from it.
@@ -812,6 +855,7 @@ impl Clip {
                 .unwrap_or_else(|| "Missing media".into()),
             ClipContent::Text(t) => t.text.lines().next().unwrap_or("Text").to_string(),
             ClipContent::Shape(s) => s.shape.label().into(),
+            ClipContent::Adjustment => "Adjustment".into(),
         }
     }
 }

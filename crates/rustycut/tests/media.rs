@@ -392,7 +392,7 @@ fn both_renderers_make_the_same_video() {
     let asset = p.assets[0].id.clone();
     let moving = |kind, duration_ms| Some(Transition { kind, duration_ms });
     let (look, _) = add_look(&folder, &mut p);
-    let changes: [&dyn Fn(&mut Clip); 10] = [
+    let changes: [&dyn Fn(&mut Clip); 13] = [
         &|c| c.transform.rotation = 20.0,
         &|c| (c.effects.blur, c.transform.y) = (18.0, 0.1),
         &|c| c.key = Some(ChromaKey::default()),
@@ -412,6 +412,31 @@ fn both_renderers_make_the_same_video() {
             c.effects.wheels.gamma = [0.4, 0.0, -0.3];
         },
         &|c| (c.effects.lut, c.effects.lut_strength) = (look.clone(), 0.7),
+        &|c| {
+            (c.effects.blur, c.effects.saturation) = (12.0, 0.0);
+            c.look_area = Some(Mask {
+                shape: ShapeKind::Ellipse,
+                width: 0.6,
+                height: 0.6,
+                feather: 0.3,
+                ..Default::default()
+            });
+        },
+        &|c| {
+            let keys = [
+                (KeyframeProperty::Hue, 0, 0.0),
+                (KeyframeProperty::Hue, 600, 120.0),
+                (KeyframeProperty::Contrast, 100, 0.6),
+                (KeyframeProperty::Contrast, 500, 1.5),
+            ];
+            c.keyframes = keys.map(|(p, at, v)| key(p, at, v)).to_vec();
+        },
+        &|c| {
+            let keys = [(0, 20.0), (400, 0.0)];
+            c.keyframes = keys
+                .map(|(at, v)| key(KeyframeProperty::Blur, at, v))
+                .to_vec();
+        },
     ];
     let kinds = [
         TransitionKind::SlideLeft,
@@ -428,6 +453,36 @@ fn both_renderers_make_the_same_video() {
         clip.exit = moving(kinds[(i + 1) % 4], 200);
         change(&mut clip);
         add(&mut p, 1, clip);
+    }
+    // Over some of them, something changes everything underneath.
+    p.sequences[0]
+        .tracks
+        .insert(2, Track::new("Above", TrackKind::Visual));
+    for (i, start) in [300, 2500, 6000].into_iter().enumerate() {
+        let mut clip = Clip::new(start, 1200, ClipContent::Adjustment);
+        clip.effects.temperature = 0.8;
+        clip.transition = moving(kinds[i], 400);
+        match i {
+            0 => (clip.effects.blur, clip.effects.vignette) = (6.0, 0.6),
+            1 => {
+                (
+                    clip.transform.scale,
+                    clip.transform.x,
+                    clip.transform.rotation,
+                ) = (0.5, 0.2, 30.0);
+                clip.effects.saturation = 0.0;
+                clip.transform.opacity = 0.6;
+            }
+            _ => {
+                clip.effects.blend = BlendMode::Multiply;
+                clip.mask = Some(Mask {
+                    shape: ShapeKind::Star,
+                    feather: 0.2,
+                    ..Default::default()
+                });
+            }
+        }
+        add(&mut p, 2, clip);
     }
     let make = |renderer| {
         let out = folder.export_path(&format!("{renderer:?}.mp4")).unwrap();
@@ -457,7 +512,7 @@ fn both_renderers_make_the_same_video() {
     let (drawn, filtered) = (pixels(&drawn), pixels(&filtered));
     assert_eq!(
         (drawn.len(), filtered.len()),
-        (210 * 80 * 45 * 3, drawn.len())
+        (13 * 21 * 80 * 45 * 3, drawn.len())
     );
     for (n, (a, b)) in drawn
         .chunks(80 * 45 * 3)
@@ -1151,6 +1206,140 @@ fn colours_change_as_calculated() {
                 "case {n}, {color}: {got:?}, expected {want:?}"
             );
         }
+    }
+}
+
+fn key(property: KeyframeProperty, at_ms: Ms, value: f64) -> Keyframe {
+    Keyframe {
+        property,
+        at_ms,
+        value,
+        easing: Easing::Linear,
+    }
+}
+
+/// What the effects make of a colour, in whole numbers.
+fn graded(effects: &Effects, color: &str) -> [i32; 3] {
+    let color = look::Grade::new(effects).at(look::rgb(color).unwrap());
+    color.map(|v| (v * 255.0).round() as i32)
+}
+
+#[test]
+fn an_adjustment_changes_what_is_underneath_it_and_nothing_else() {
+    let (_dir, folder, mut p) = project();
+    add(&mut p, 0, rect(0, 3000, "#c86432", 320.0, 180.0));
+    let mut layer = Clip::new(1000, 1000, ClipContent::Adjustment);
+    layer.effects.hue = 120.0;
+    layer.effects.brightness = 0.8;
+    // It covers the right half.
+    (layer.transform.scale, layer.transform.x) = (0.5, 0.25);
+    layer.mask = Some(Mask {
+        shape: ShapeKind::Ellipse,
+        ..Default::default()
+    });
+    let effects = layer.effects.clone();
+    add(&mut p, 1, layer);
+    let sequence_id = p.sequences[0].id.clone();
+    let track = Track::new("Above", TrackKind::Visual);
+    p.apply(&Command::AddTrack {
+        sequence_id,
+        track,
+        index: Some(2),
+    })
+    .unwrap();
+    let mut above = rect(0, 3000, "#5ab43c", 20.0, 20.0);
+    above.transform.x = 0.25;
+    add(&mut p, 2, above);
+
+    let (plain, changed) = ([200, 100, 50], graded(&effects, "#c86432"));
+    for at in [500, 1500, 2500] {
+        let picture = frame(&folder, &p, at);
+        let inside = if at == 1500 { changed } else { plain };
+        for (x, y, want) in [
+            (210, 90, inside),
+            (240, 90, [90, 180, 60]),
+            (80, 90, plain),
+            // Outside of the ellipse, but within its rectangle.
+            (165, 50, plain),
+            (240, 20, plain),
+        ] {
+            let got = rgb(&picture, x, y);
+            assert!(
+                close(got, want, 4),
+                "{at} ms, {x} {y}: {got:?}, expected {want:?}"
+            );
+        }
+    }
+    // Half of it is half of the change.
+    p.sequences[0].tracks[1].clips[0].transform.opacity = 0.5;
+    let got = rgb(&frame(&folder, &p, 1500), 210, 90);
+    let want = [0, 1, 2].map(|i| (plain[i] + changed[i]) / 2);
+    assert!(close(got, want, 4), "{got:?}, expected {want:?}");
+}
+
+#[test]
+fn a_look_can_be_limited_to_a_part_of_the_picture() {
+    let (_dir, folder, mut p) = project();
+    let mut clip = rect(0, 1000, "#c86432", 320.0, 180.0);
+    clip.effects.saturation = 0.0;
+    clip.effects.blur = 5.0;
+    clip.look_area = Some(Mask {
+        x: -0.25,
+        width: 0.5,
+        ..Default::default()
+    });
+    let grey = graded(&clip.effects, "#c86432");
+    add(&mut p, 0, clip);
+    let picture = frame(&folder, &p, 100);
+    for (x, want) in [
+        (20, grey),
+        (140, grey),
+        (180, [200, 100, 50]),
+        (300, [200, 100, 50]),
+    ] {
+        let got = rgb(&picture, x, 90);
+        assert!(close(got, want, 4), "{x}: {got:?}, expected {want:?}");
+    }
+}
+
+#[test]
+fn colours_change_over_time() {
+    let (_dir, folder, mut p) = project();
+    let (look, lut) = add_look(&folder, &mut p);
+    let mut clip = rect(500, 2000, "#c86432", 320.0, 180.0);
+    clip.effects.lut = look;
+    clip.effects.contrast = 1.2;
+    clip.keyframes = vec![
+        key(KeyframeProperty::Saturation, 200, 1.5),
+        key(KeyframeProperty::Saturation, 1200, 0.0),
+        key(KeyframeProperty::LutStrength, 1000, 0.0),
+        key(KeyframeProperty::LutStrength, 1800, 1.0),
+    ];
+    add(&mut p, 0, clip.clone());
+    let want = |n: usize| {
+        let local = n as f64 * 1000.0 / 30.0;
+        let e = evaluate::effects_at(&clip, local);
+        let c = look::Grade::new(&e).at(look::rgb("#c86432").unwrap());
+        let full = lut.at(c.map(|v| v as f32));
+        [0, 1, 2].map(|i| {
+            let v = c[i] + (full[i] as f64 - c[i]) * e.lut_strength;
+            (v * 255.0).round() as i32
+        })
+    };
+    let picture = rgb(&frame(&folder, &p, 500 + 1500), 160, 90);
+    assert!(
+        close(picture, want(45), 5),
+        "{picture:?}, expected {:?}",
+        want(45)
+    );
+    let frames = frame_colors(&export(&folder, &p));
+    for n in [0, 3, 10, 20, 30, 40, 50, 59] {
+        let got = frames[15 + n];
+        assert!(
+            close(got, want(n), 8),
+            "frame {n}: {got:?}, expected {:?}",
+            want(n)
+        );
     }
 }
 

@@ -127,12 +127,15 @@ pub enum Image {
     Canvas,
     /// A copy of the canvas.
     Below,
+    /// Two for the steps of a layer, and one for its picture without colour changes.
     Scratch(usize),
     /// What the clip shows: one image, or brightness and two for the colour.
     Picture(usize),
     /// Only one of its smaller versions.
     Level(usize, u32),
     Mask,
+    /// Where the colour changes are visible, see [`Clip::look_area`].
+    LookArea,
     Vignette,
     /// See [`look::tables`]: one row with [`look::TABLE`] pixels.
     Tables,
@@ -144,7 +147,7 @@ pub enum Step {
     Draw {
         pipeline: Pipeline,
         target: Image,
-        inputs: [Image; 6],
+        inputs: [Image; 7],
         params: Box<Params>,
         area: Option<Area>,
     },
@@ -158,7 +161,7 @@ pub struct Board {
     pub size: (u32, u32),
     /// Output pixels per canvas pixel.
     pub scale: f64,
-    /// Size of the two scratch images. They have to be made again if it is different afterwards.
+    /// Size of the scratch images. They have to be made again if it is different afterwards.
     pub scratch: (u32, u32),
 }
 
@@ -178,7 +181,7 @@ impl Source {
     /// Makes sure that an image has the smaller version `level`.
     fn shrink(&mut self, index: usize, level: u32, steps: &mut Vec<Step>) {
         for next in self.levels[index] + 1..=level {
-            let mut inputs = [Image::Empty; 6];
+            let mut inputs = [Image::Empty; 7];
             inputs[0] = Image::Level(index, next - 1);
             steps.push(Step::Draw {
                 pipeline: Pipeline::Halve,
@@ -239,12 +242,13 @@ pub fn layer(
 ) -> Vec<Step> {
     let mut steps = Vec::new();
     let l = evaluate::layer("", clip, local);
-    let (t, e) = (&clip.transform, &clip.effects);
+    let (t, e) = (&clip.transform, &evaluate::effects_at(clip, local));
+    let adjusting = clip.is_adjustment();
 
     // Size of the picture on the canvas in output pixels.
     let whole = |v: f64| (v * board.scale * frame.largest).round().max(1.0);
     let (texture_width, texture_height) = (picture.width as f64, picture.height as f64);
-    let (rest_width, rest_height) = if clip.media().is_some() {
+    let (rest_width, rest_height) = if clip.media().is_some() || adjusting {
         (whole(frame.size.0), whole(frame.size.1))
     } else {
         // Text is drawn in exactly the size in which it is shown.
@@ -296,8 +300,22 @@ pub fn layer(
         let k = (1.0 - from - to) * size;
         [v[0] * k, v[1] * k, v[2] * k + from * size]
     };
-    let source_x = source(picture_x, t.crop_left, t.crop_right, texture_width);
-    let source_y = source(picture_y, t.crop_top, t.crop_bottom, texture_height);
+    let (source_x, source_y, bounds) = if adjusting {
+        // What is underneath stays where it is.
+        let whole = [0.0, 0.0, canvas_width, canvas_height];
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], whole)
+    } else {
+        (
+            source(picture_x, t.crop_left, t.crop_right, texture_width),
+            source(picture_y, t.crop_top, t.crop_bottom, texture_height),
+            [
+                t.crop_left * texture_width,
+                t.crop_top * texture_height,
+                (1.0 - t.crop_right) * texture_width,
+                (1.0 - t.crop_bottom) * texture_height,
+            ],
+        )
+    };
 
     // A blur is calculated with a smaller picture if possible, and needs what is around it.
     let sigma = e.blur * board.scale * l.scale;
@@ -330,16 +348,15 @@ pub fn layer(
         picture.shrink(i, level, steps);
         (level as f64, covers)
     };
-    let (level, covers_main) = choose(picture, 0, covers, &mut steps);
+    let (level, covers_main) = if adjusting {
+        (0.0, covers)
+    } else {
+        choose(picture, 0, covers, &mut steps)
+    };
     let mut params = Params {
         source_x: row([source_x[0], source_x[1], source_x[2], covers_main.0]),
         source_y: row([source_y[0], source_y[1], source_y[2], covers_main.1]),
-        bounds: row([
-            t.crop_left * texture_width,
-            t.crop_top * texture_height,
-            (1.0 - t.crop_right) * texture_width,
-            (1.0 - t.crop_bottom) * texture_height,
-        ]),
+        bounds: row(bounds),
         levels: row([level, 0.0, 1.0, 1.0]),
         picture_x: row([picture_x[0], picture_x[1], picture_x[2], 0.0]),
         picture_y: row([picture_y[0], picture_y[1], picture_y[2], 0.0]),
@@ -349,7 +366,7 @@ pub fn layer(
         scratch: row([margin, coarse, 1.0 / w, 1.0 / h]),
         ..Default::default()
     };
-    if let Some(planes) = picture.planes {
+    if let Some(planes) = picture.planes.filter(|_| !adjusting) {
         let part = |small: u32, full: u32| if small < full { 0.5 } else { 1.0 };
         let part_x = part(planes.chroma_width, planes.width);
         let part_y = part(planes.chroma_height, planes.height);
@@ -376,7 +393,8 @@ pub fn layer(
         BlendMode::Lighten => (Pipeline::Mix, 6.0),
         BlendMode::Difference => (Pipeline::Mix, 7.0),
     };
-    params.shape = row([radius, l.opacity, mode, 0.0]);
+    let limited = clip.look_area.is_some();
+    params.shape = row([radius, l.opacity, mode, limited as u8 as f64]);
 
     // The part of the scratch images that is needed.
     let within = {
@@ -396,14 +414,40 @@ pub fn layer(
     } else {
         none
     };
-    let colors = match picture.planes {
-        Some(_) => [Image::Picture(1), Image::Picture(2)],
-        None => [none; 2],
+    let shown = match picture.planes {
+        _ if adjusting => [Image::Below, none, none],
+        Some(_) => [Image::Picture(0), Image::Picture(1), Image::Picture(2)],
+        None => [Image::Picture(0), none, none],
     };
+    if adjusting {
+        // A blur also needs what is around it.
+        let from = |v: f64| (v - margin).floor().max(0.0);
+        let to = |v: f64, most: f64| (v + margin).ceil().min(most);
+        let (x, y) = (from(left), from(top));
+        let (w, h) = (to(right, canvas_width) - x, to(bottom, canvas_height) - y);
+        steps.push(Step::Copy([x, y, w, h].map(|v| v as u32)));
+    }
+    if limited {
+        let mut plain = params.clone();
+        colors(clip, &Effects::default(), None, &mut plain);
+        // Not blurred, so it is always drawn exactly.
+        plain.scratch = row([0.0, 1.0, 1.0 / w, 1.0 / h]);
+        plain.source_x[3] = (covers_main.0 / coarse) as f32;
+        plain.source_y[3] = (covers_main.1 / coarse) as f32;
+        plain.levels[2] /= coarse as f32;
+        plain.levels[3] /= coarse as f32;
+        steps.push(Step::Draw {
+            pipeline: Pipeline::Picture,
+            target: Image::Scratch(2),
+            inputs: [shown[0], shown[1], shown[2], none, none, none, none],
+            params: Box::new(plain),
+            area: Some([left, top, right - left, bottom - top].map(|v| v as u32)),
+        });
+    }
     steps.push(Step::Draw {
         pipeline: Pipeline::Picture,
         target: Image::Scratch(0),
-        inputs: [Image::Picture(0), colors[0], colors[1], none, tables, lut],
+        inputs: [shown[0], shown[1], shown[2], none, tables, lut, none],
         params: Box::new(params.clone()),
         area: within,
     });
@@ -412,7 +456,7 @@ pub fn layer(
         steps.push(Step::Draw {
             pipeline,
             target: Image::Scratch(1 - current),
-            inputs: [Image::Scratch(current), none, none, none, tables, lut],
+            inputs: [Image::Scratch(current), none, none, none, tables, lut, none],
             params: Box::new(params),
             area: within,
         });
@@ -440,6 +484,11 @@ pub fn layer(
     } else {
         Image::Solid
     };
+    let (plain, look_area) = if limited {
+        (Image::Scratch(2), Image::LookArea)
+    } else {
+        (none, none)
+    };
     let vignette = if e.vignette > 0.0 {
         Image::Vignette
     } else {
@@ -448,7 +497,15 @@ pub fn layer(
     steps.push(Step::Draw {
         pipeline,
         target: Image::Canvas,
-        inputs: [Image::Scratch(current), mask, vignette, below, none, none],
+        inputs: [
+            Image::Scratch(current),
+            mask,
+            vignette,
+            below,
+            plain,
+            none,
+            look_area,
+        ],
         params: Box::new(params),
         area: Some(area),
     });

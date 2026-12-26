@@ -78,6 +78,7 @@ pub(crate) fn short_clip(clip: &Clip) -> Value {
             ClipContent::Text(_) => &TEXT_CLIP,
             ClipContent::Shape(_) => &SHAPE_CLIP,
             ClipContent::Media(_) => &MEDIA_CLIP,
+            ClipContent::Adjustment => &ADJUSTMENT_CLIP,
         },
     );
     for keyframe in list(&mut value, "keyframes") {
@@ -107,6 +108,7 @@ static MEDIA_CLIP: LazyLock<Value> =
     LazyLock::new(|| usual_clip(ClipContent::Media(MediaProps::default())));
 static SHAPE_CLIP: LazyLock<Value> =
     LazyLock::new(|| usual_clip(ClipContent::Shape(ShapeProps::default())));
+static ADJUSTMENT_CLIP: LazyLock<Value> = LazyLock::new(|| usual_clip(ClipContent::Adjustment));
 static TEXT_CLIP: LazyLock<Value> =
     LazyLock::new(|| usual_clip(ClipContent::Text(TextProps::default())));
 
@@ -364,7 +366,8 @@ mod tests {
             *KEYFRAME,
             *MEDIA_CLIP,
             *SHAPE_CLIP,
-            *TEXT_CLIP
+            *TEXT_CLIP,
+            *ADJUSTMENT_CLIP
         ]);
         let mut text = String::new();
         print(&usual, 0, &mut text);

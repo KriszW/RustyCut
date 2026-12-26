@@ -170,6 +170,9 @@ pub enum Command {
     },
     /// Show only the part of a clip inside a shape, or everything again with null.
     SetMask { clip_id: String, mask: Option<Mask> },
+    /// Use the colours, blur and sharpness of a clip only inside a shape, or everywhere again with
+    /// null. The rest of the picture stays visible without them.
+    SetLookArea { clip_id: String, area: Option<Mask> },
     /// Change volume, mute or audio fades.
     SetAudio { clip_id: String, patch: AudioPatch },
     /// Change the wording or style of a text clip.
@@ -712,6 +715,12 @@ impl Project {
                     key: std::mem::replace(&mut clip.key, key.clone()),
                 })
             }),
+            Command::SetLookArea { clip_id, area } => self.edit_clip(clip_id, |clip| {
+                Ok(Command::SetLookArea {
+                    clip_id: clip_id.clone(),
+                    area: std::mem::replace(&mut clip.look_area, area.clone()),
+                })
+            }),
             Command::SetMask { clip_id, mask } => self.edit_clip(clip_id, |clip| {
                 Ok(Command::SetMask {
                     clip_id: clip_id.clone(),
@@ -1017,7 +1026,10 @@ impl Project {
                 return invalid("grey, black and white cannot be keyed; choose a colour");
             }
         }
-        if let Some(mask) = &clip.mask {
+        if clip.is_adjustment() && clip.look_area.is_some() {
+            return invalid("an adjustment layer is limited with its mask");
+        }
+        for mask in [&clip.mask, &clip.look_area].into_iter().flatten() {
             range("mask position", mask.x, -5.0, 5.0)?;
             range("mask position", mask.y, -5.0, 5.0)?;
             range("mask width", mask.width, 0.01, 3.0)?;
@@ -1059,13 +1071,26 @@ impl Project {
                 }
                 KeyframeProperty::Opacity => range("keyframe opacity", k.value, 0.0, 1.0)?,
                 KeyframeProperty::Volume => range("keyframe volume", k.value, 0.0, 2.0)?,
+                KeyframeProperty::Brightness
+                | KeyframeProperty::Contrast
+                | KeyframeProperty::Saturation => range("keyframe colour", k.value, 0.0, 2.0)?,
+                KeyframeProperty::Hue => range("keyframe hue", k.value, -180.0, 180.0)?,
+                KeyframeProperty::Blur => range("keyframe blur", k.value, 0.0, 100.0)?,
+                KeyframeProperty::Temperature
+                | KeyframeProperty::Tint
+                | KeyframeProperty::Shadows
+                | KeyframeProperty::Highlights => range("keyframe colour", k.value, -1.0, 1.0)?,
+                KeyframeProperty::Fade | KeyframeProperty::LutStrength => {
+                    range("keyframe colour", k.value, 0.0, 1.0)?
+                }
             }
         }
         match &clip.content {
             ClipContent::Media(m) => self.check_media(clip, m, track, source),
             _ if track == TrackKind::Audio => {
-                invalid("text and shapes cannot be placed on an audio track")
+                invalid("text, shapes and adjustments cannot be placed on an audio track")
             }
+            ClipContent::Adjustment => Ok(()),
             ClipContent::Text(t) => {
                 if t.text.chars().count() > MAX_TEXT {
                     return invalid(format!("text can have at most {MAX_TEXT} characters"));

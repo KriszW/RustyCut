@@ -32,6 +32,11 @@ const AUDIO_RATE: u32 = 48_000;
 pub(crate) const DECODER_THREADS: &str = "4";
 /// The filters for colour tables round down, so they get values that are half a step higher.
 const HALF: f64 = 0.5 / 255.0;
+/// Steps per colour in the tables for colours that change over time. It has to be a square number,
+/// because the tables are square pictures.
+const TABLE_STEPS: u32 = 36;
+/// How many of these tables a clip gets.
+const MOST_TABLES: i64 = 600;
 /// Turns transparency into a grey picture.
 const ALPHA: &str = "format=rgba,alphaextract,format=gray";
 
@@ -245,6 +250,12 @@ impl Layer<'_> {
         let alpha = self.step(&[&alpha, mask], "blend=all_mode=multiply:shortest=1");
         self.step(&[&picture, &alpha], "alphamerge");
     }
+}
+
+/// An input for FFmpeg and what has to be done with it.
+struct Tables {
+    arguments: Vec<String>,
+    filter: String,
 }
 
 #[derive(Clone, Copy)]
@@ -487,11 +498,17 @@ impl Builder<'_> {
                     list.to_string_lossy().into_owned(),
                 ]);
             }
+            ClipContent::Adjustment => {
+                // Only says where the picture underneath changes.
+                let white = format!("color=c=white:s=2x2:r={fps}:d={}", num(1.0 / fps));
+                let input = ["-f", "lavfi", "-i", &white].map(String::from);
+                l.graph.inputs.push(input.to_vec());
+            }
             ClipContent::Text(_) | ClipContent::Shape(_) => {
                 let drawing = match &clip.content {
                     ClipContent::Text(text) => svg::text(text),
                     ClipContent::Shape(shape) => svg::shape(shape),
-                    ClipContent::Media(_) => unreachable!(),
+                    ClipContent::Media(_) | ClipContent::Adjustment => unreachable!(),
                 };
                 let path = self.temp.join(format!("{}.png", clip.id));
                 if !path.exists() {
@@ -589,7 +606,6 @@ impl Builder<'_> {
                 chroma_key(&mut l, &plan);
             }
         }
-        self.effects(clip, max_scale, &mut l)?;
         // Pictures that belong to this layer repeat like every other still.
         let clock = format!("trim=end_frame={count},setpts=N+{}", shown.from - first);
         let still = |l: &mut Layer, name: &str, markup: String| -> Result<String> {
@@ -610,6 +626,23 @@ impl Builder<'_> {
         let hold = format!(
             "format=rgba,scale={width}:{height},fps={fps},tpad=stop=-1:stop_mode=clone,{clock}"
         );
+        if let Some(area) = &clip.look_area {
+            l.push("format=gbrap");
+            let [plain, changed] = l.split();
+            l.from = changed;
+            self.effects(clip, max_scale, &mut l, first, shown)?;
+            l.push("format=gbrap");
+            let changed = l.end();
+            let input = still(&mut l, "look-area", svg::mask(area, nw * cw, nh * ch))?;
+            let (w, h) = visible;
+            let share = l.step(
+                &[&input],
+                &format!("{hold},crop={w}:{h},{ALPHA},format=gbrap"),
+            );
+            l.step(&[&plain, &changed, &share], "maskedmerge,format=rgba");
+        } else if !clip.is_adjustment() {
+            self.effects(clip, max_scale, &mut l, first, shown)?;
+        }
         if clip.effects.vignette > 0.0 {
             let picture = l.end();
             let markup = svg::vignette(clip.effects.vignette, nw * cw, nh * ch);
@@ -790,7 +823,54 @@ impl Builder<'_> {
             "overlay=x='W*(0.5+({x}))-w/2':y='H*(0.5+({y}))-h/2':eof_action=pass:format=rgb"
         );
         let (base, next) = (format!("[base{index}]"), format!("[base{}]", index + 1));
-        let Some(mode) = blend_mode(clip.effects.blend) else {
+        let mode = blend_mode(clip.effects.blend);
+        if clip.is_adjustment() {
+            let (w, h) = self.output_size();
+            let empty = l.step(
+                &[],
+                &format!(
+                    "color=c=black@0:s={w}x{h}:r={fps},format=rgba,trim=end_frame={},setpts=N",
+                    range.to - range.from
+                ),
+            );
+            // The same moments of both, first counted from the start of the clip.
+            let (from, to) = (shown.from - range.from, shown.to - range.from);
+            let part = format!("trim=start_frame={from}:end_frame={to},setpts=N");
+            l.step(&[&empty, &layer], &place);
+            l.push(&*part);
+            let [colors, shape] = l.split();
+            let alpha = l.step(&[&shape], ALPHA);
+            l.from = base;
+            let [under, below] = l.split();
+            l.from = below;
+            l.push(format!("{part}+{}", shown.from - first));
+            let blend = |mode: &str| format!("blend=all_mode={mode},format=rgba");
+            let unchanged = mode.map(|_| {
+                let [unchanged, changed] = l.split();
+                l.from = unchanged;
+                l.push("setpts=N");
+                let unchanged = l.end();
+                l.from = changed;
+                unchanged
+            });
+            self.effects(clip, max_scale, &mut l, first, shown)?;
+            l.push("setpts=N,format=rgba");
+            let changed = l.end();
+            // The vignette made the white picture darker.
+            let mut mixed = l.step(&[&changed, &colors], &blend("multiply"));
+            if let (Some(mode), Some(unchanged)) = (mode, unchanged) {
+                mixed = l.step(&[&unchanged, &mixed], &blend(mode));
+            }
+            l.step(&[&mixed, &alpha], "alphamerge");
+            l.push(format!("setpts=N+{from}"));
+            let changed = l.end();
+            let _ = writeln!(
+                l.graph.filter,
+                "{under}{changed}overlay=eof_action=pass:format=rgb{next};"
+            );
+            return Ok(());
+        }
+        let Some(mode) = mode else {
             let _ = writeln!(g.filter, "{base}{layer}{place}{next};");
             return Ok(());
         };
@@ -863,7 +943,7 @@ impl Builder<'_> {
             half.1 = half.1.max((y.abs() + (w * sin + h * cos) / 2.0) / l.scale);
         }
         // Blurring also uses what is around a pixel.
-        let around = 8.0 + 4.0 * clip.effects.blur;
+        let around = 8.0 + 4.0 * evaluate::largest_blur(clip);
         let share = |half: f64, size: f64| (2.0 * (half + around) / size).min(1.0);
         (share(half.0, width), share(half.1, height))
     }
@@ -917,7 +997,14 @@ impl Builder<'_> {
     }
 
     /// The same arithmetic as `Grade` in look.rs and the CSS filter functions.
-    fn effects(&self, clip: &Clip, max_scale: f64, chain: &mut Layer) -> Result<()> {
+    fn effects(
+        &self,
+        clip: &Clip,
+        max_scale: f64,
+        chain: &mut Layer,
+        first: i64,
+        shown: Frames,
+    ) -> Result<()> {
         let e = &clip.effects;
         if e.sharpen > 0.0 {
             // The matrix only takes whole numbers.
@@ -931,6 +1018,119 @@ impl Builder<'_> {
                 planes("rdiv", "0.001")
             ));
         }
+        // Frames at which the colours have a certain value.
+        let mut unused = Effects::default();
+        let keys = clip.keyframes.iter().filter(|k| {
+            k.property != KeyframeProperty::Blur && k.property.effect(&mut unused).is_some()
+        });
+        let keys: Vec<i64> = keys
+            .map(|k| first + frame_at(k.at_ms, self.seq.fps))
+            .collect();
+        if let (Some(from), Some(to)) = (keys.iter().min(), keys.iter().max()) {
+            let picture = chain.end();
+            let input = self.moving_colors(clip, first, shown, (*from, *to))?;
+            let label = format!("[{}:v:0]", chain.graph.inputs.len());
+            chain.graph.inputs.push(input.arguments);
+            let tables = chain.step(&[&label], &input.filter);
+            chain.step(
+                &[&picture, &tables],
+                "haldclut=interp=trilinear,format=rgba",
+            );
+        } else {
+            self.still_colors(clip, chain)?;
+        }
+        let sigma = |blur: f64| num(blur * self.scale * max_scale);
+        let blurs = |k: &Keyframe| k.property == KeyframeProperty::Blur;
+        if clip.keyframes.iter().any(blurs) {
+            let name = format!("blur{}", chain.index);
+            let path = self.temp.join(format!("{}-{}.txt", clip.id, shown.from));
+            let mut text = String::new();
+            let fps = self.seq.fps as f64;
+            for n in shown.from - first..shown.to - first {
+                let at = n as f64 / fps;
+                let blur = evaluate::animated(clip, KeyframeProperty::Blur, at * 1000.0);
+                // The filter cannot do nothing.
+                let blur = sigma(blur.max(0.02));
+                // A little early, or rounding could make it a frame late.
+                let _ = writeln!(
+                    text,
+                    "{:.5} gblur@{name} sigma {blur};",
+                    (at - 0.2 / fps).max(0.0)
+                );
+            }
+            std::fs::write(&path, text).map_err(io_err(path.display()))?;
+            chain.push(format!("sendcmd=f={}", escaped(&path)));
+            chain.push(format!("gblur@{name}=sigma=0.02"));
+        } else if e.blur > 0.0 {
+            chain.push(format!("gblur=sigma={}", sigma(e.blur)));
+        }
+        Ok(())
+    }
+
+    /// Colours that change over time, as pictures with a table for every frame.
+    fn moving_colors(
+        &self,
+        clip: &Clip,
+        first: i64,
+        shown: Frames,
+        (from, to): (i64, i64),
+    ) -> Result<Tables> {
+        let within = |n: i64| n.clamp(shown.from, shown.to - 1);
+        let (from, to) = (within(from), within(to));
+        // Slow changes do not need a table for every frame.
+        let every = (to - from) / MOST_TABLES + 1;
+        let e = &clip.effects;
+        let lut = (!e.lut.is_empty())
+            .then(|| media::read_lut(&self.lut_path(&e.lut)?))
+            .transpose()?;
+        let steps = TABLE_STEPS as usize;
+        let mut pixels = Vec::new();
+        let mut n = from;
+        while n <= to {
+            let local = (n - first) as f64 * 1000.0 / self.seq.fps as f64;
+            let now = evaluate::effects_at(clip, local);
+            let grade = look::Grade::new(&now);
+            for i in 0..steps.pow(3) {
+                let place = [i % steps, i / steps % steps, i / steps / steps];
+                let mut color = grade.at(place.map(|v| v as f64 / (steps - 1) as f64));
+                if let Some(lut) = &lut {
+                    let full = lut.at(color.map(|v| v as f32));
+                    for (own, full) in color.iter_mut().zip(full) {
+                        *own += (full as f64 - *own) * now.lut_strength;
+                    }
+                }
+                pixels.extend(color.map(|v| (v * 255.0).round() as u8));
+            }
+            n += every;
+        }
+        let path = self.temp.join(format!("{}-{}.rgb", clip.id, shown.from));
+        std::fs::write(&path, pixels).map_err(io_err(path.display()))?;
+        let side = (steps.pow(3) as f64).sqrt().round() as i64;
+        let fps = self.seq.fps;
+        let arguments = [
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "rgb24",
+            "-video_size",
+            &format!("{side}x{side}"),
+            "-framerate",
+            &fps.to_string(),
+            "-i",
+            &path.to_string_lossy(),
+        ];
+        Ok(Tables {
+            arguments: arguments.map(String::from).to_vec(),
+            filter: format!(
+                "setpts=N*{every},fps={fps}:start_time=0,tpad=start={}:start_mode=clone,setpts=N+{}",
+                from - shown.from,
+                shown.from - first
+            ),
+        })
+    }
+
+    fn still_colors(&self, clip: &Clip, chain: &mut Layer) -> Result<()> {
+        let e = &clip.effects;
         if let Some(curves) = look::curves(e) {
             let channel = |c: &look::Curve| {
                 format!(
@@ -985,12 +1185,6 @@ impl Builder<'_> {
                 Ok(lut.text())
             })?;
             chain.push(format!("lut3d=file={file}:interp=trilinear"));
-        }
-        if e.blur > 0.0 {
-            chain.push(format!(
-                "gblur=sigma={}",
-                num(e.blur * self.scale * max_scale)
-            ));
         }
         Ok(())
     }

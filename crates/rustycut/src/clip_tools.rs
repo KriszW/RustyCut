@@ -5,7 +5,7 @@
 use crate::analysis::Span;
 use crate::arrange;
 use crate::command::Command;
-use crate::evaluate::{animated, natural_size};
+use crate::evaluate::{animated, effects_at, natural_size};
 use crate::folder::Folder;
 use crate::hdr::Hdr;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
@@ -514,7 +514,8 @@ impl Subject<'_> {
         still.transform.scale = animated(clip, KeyframeProperty::Scale, t);
         still.transform.rotation = animated(clip, KeyframeProperty::Rotation, t);
         still.transform.opacity = animated(clip, KeyframeProperty::Opacity, t);
-        still.effects = clip.effects.clone();
+        still.effects = effects_at(clip, t);
+        still.look_area = clip.look_area.clone();
         still.key = clip.key.clone();
         still.mask = clip.mask.clone();
 

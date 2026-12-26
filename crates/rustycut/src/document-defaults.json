@@ -144,5 +144,47 @@
       "opacity": 1.0,
       "rotation": 0.0
     }
+  },
+  {
+    "content": {},
+    "audio": { "fade_in_ms": 0, "fade_out_ms": 0, "muted": false, "volume": 1.0 },
+    "effects": {
+      "blend": "normal",
+      "blur": 0.0,
+      "brightness": 1.0,
+      "contrast": 1.0,
+      "curves": {},
+      "fade": 0.0,
+      "highlights": 0.0,
+      "hue": 0.0,
+      "lut": "",
+      "lut_strength": 1.0,
+      "saturation": 1.0,
+      "shadows": 0.0,
+      "sharpen": 0.0,
+      "temperature": 0.0,
+      "tint": 0.0,
+      "vignette": 0.0,
+      "wheels": {
+        "gain": [0.0, 0.0, 0.0],
+        "gamma": [0.0, 0.0, 0.0],
+        "lift": [0.0, 0.0, 0.0]
+      }
+    },
+    "fade_in_ms": 0,
+    "fade_out_ms": 0,
+    "transform": {
+      "x": 0.0,
+      "y": 0.0,
+      "scale": 1.0,
+      "crop_bottom": 0.0,
+      "crop_left": 0.0,
+      "crop_right": 0.0,
+      "crop_top": 0.0,
+      "flip_h": false,
+      "flip_v": false,
+      "opacity": 1.0,
+      "rotation": 0.0
+    }
   }
 ]

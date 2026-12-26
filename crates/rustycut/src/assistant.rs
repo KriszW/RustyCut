@@ -275,6 +275,7 @@ fn changed_moments(project: &Project, edits: &[Command]) -> Vec<(String, Value)>
             | Command::SetEffects { clip_id, .. }
             | Command::SetKey { clip_id, .. }
             | Command::SetMask { clip_id, .. }
+            | Command::SetLookArea { clip_id, .. }
             | Command::SetText { clip_id, .. }
             | Command::SetShape { clip_id, .. }
             | Command::SetMedia { clip_id, .. }
@@ -298,7 +299,7 @@ fn changed_moments(project: &Project, edits: &[Command]) -> Vec<(String, Value)>
             let name = match &clip.content {
                 ClipContent::Media(m) => project.asset(&m.asset_id).map(|a| a.name.clone()),
                 ClipContent::Text(t) => Some(t.text.clone()),
-                ClipContent::Shape(_) => None,
+                ClipContent::Shape(_) | ClipContent::Adjustment => None,
             };
             moments.push((name.unwrap_or_else(|| "shape".into()), moment));
         }

@@ -38,7 +38,7 @@ struct Params {
     centered_y: vec4f,
     // Covered from the top, right, bottom and left.
     covered: vec4f,
-    // Radius of the visible circle or -1, opacity, blend mode.
+    // Radius of the visible circle or -1, opacity, blend mode, 1 if only a part has new colours.
     shape: vec4f,
     // Margin, canvas pixels per scratch pixel, 1 / size of the scratch texture.
     scratch: vec4f,
@@ -57,6 +57,7 @@ struct Params {
 @group(0) @binding(5) var smooth_sampler: sampler;
 @group(0) @binding(6) var tables: texture_2d<f32>;
 @group(0) @binding(7) var lut: texture_2d<f32>;
+@group(0) @binding(8) var look_area: texture_2d<f32>;
 
 @vertex
 fn everywhere(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -240,6 +241,7 @@ fn blended(below: vec3f, above: vec3f) -> vec3f {
 
 // Cuts the picture out of the scratch texture and puts it on the canvas.
 // t1: mask, t2: vignette, t3: the canvas so far, only for blend modes that need it.
+// tables: the picture without colour changes, if they are limited to a part of it.
 @fragment
 fn compose(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let canvas = position.xy;
@@ -251,6 +253,10 @@ fn compose(@builtin(position) position: vec4f) -> @location(0) vec4f {
         color = textureSampleLevel(t0, smooth_sampler, scratch_at * p.scratch.zw, 0.0);
     }
     let inside = affine(p.picture_x, p.picture_y, canvas);
+    if p.shape.w > 0.0 {
+        let plain = textureLoad(tables, vec2i(canvas), 0);
+        color = mix(plain, color, textureSampleLevel(look_area, smooth_sampler, inside, 0.0).a);
+    }
     let dark = textureSampleLevel(t2, smooth_sampler, inside, 0.0).a;
     color = vec4f(color.rgb * (1.0 - dark), color.a + dark * (1.0 - color.a));
 
