@@ -1783,6 +1783,20 @@ progress {
   flex: 1;
 }
 
+.use-git {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.use-git p {
+  flex: 1;
+}
+
+.use-git .button {
+  flex-shrink: 0;
+}
+
 .trash summary {
   width: fit-content;
   padding: 6px 0;

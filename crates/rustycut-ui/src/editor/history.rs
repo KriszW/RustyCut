@@ -179,6 +179,47 @@ pub fn History(open: RwSignal<bool>) -> impl IntoView {
                     <p>"There are no earlier versions yet."</p>
                 </Show>
             </Show>
+            // Only folders on this computer can be in a repository.
+            <Show when=move || session.account().is_none()>
+                <UseGit />
+            </Show>
         </Dialog>
+    }
+}
+
+#[component]
+fn UseGit() -> impl IntoView {
+    let toasts = expect_context::<Toasts>();
+    let busy = RwSignal::new(false);
+    let notes = RwSignal::new(Vec::<String>::new());
+    let set_up = move |_| {
+        busy.set(true);
+        notes.set(Vec::new());
+        spawn_local(async move {
+            let result = desktop::use_git().await;
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            match result {
+                Ok(missing) if missing.is_empty() => {
+                    notes.set(vec!["Done. You can commit the folder now.".into()]);
+                }
+                Ok(missing) => notes.set(missing),
+                Err(e) => toasts.error(e),
+            }
+        });
+    };
+    view! {
+        <div class="use-git">
+            <p class="muted">
+                "The project folder can also be in a Git repository. RustyCut then merges the edits of different branches."
+            </p>
+            <button type="button" class="button small" disabled=busy on:click=set_up>
+                "Set up for Git"
+            </button>
+        </div>
+        <div role="status">
+            {move || notes.get().into_iter().map(|n| view! { <p>{n}</p> }).collect_view()}
+        </div>
     }
 }

@@ -8,7 +8,7 @@ use rustycut::render::{self, ExportOptions, Rendered};
 use rustycut::versions::Version;
 use rustycut::workspace::Workspace;
 use rustycut::{
-    Asset, AssetKind, Command, Project, ProjectKind, publish as server, skills, templates,
+    Asset, AssetKind, Command, Project, ProjectKind, git, publish as server, skills, templates,
     transcribe,
 };
 use serde::{Deserialize, Serialize};
@@ -264,6 +264,16 @@ pub async fn version(app: AppHandle, id: String) -> Reply<Project> {
 pub async fn keep_version(app: AppHandle, name: Option<String>) -> Reply<()> {
     in_background(app, move |_, state| {
         state.with(|ws| ws.keep_version(name.as_deref()))
+    })
+    .await
+}
+
+/// Prepares the open project for Git and returns what is still missing.
+#[tauri::command]
+pub async fn use_git(app: AppHandle) -> Reply<Vec<String>> {
+    in_background(app, |_, state| {
+        let program = git::this_program().map_err(text)?;
+        git::set_up(state.copy()?.folder.root(), &program).map_err(text)
     })
     .await
 }

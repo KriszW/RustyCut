@@ -127,6 +127,11 @@ pub async fn keep_version(name: Option<&str>) -> Result<(), String> {
     invoke("keep_version", json!({ "name": name })).await
 }
 
+/// Prepares the project folder for Git and returns what is still missing.
+pub async fn use_git() -> Result<Vec<String>, String> {
+    invoke("use_git", json!({})).await
+}
+
 /// The project, if another program changed it or files were added to the folder.
 pub async fn changes() -> Result<Option<Project>, String> {
     invoke("changes", json!({})).await

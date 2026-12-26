@@ -25,6 +25,19 @@ fn open_link(app: tauri::AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Git starts the app like this to merge projects. Returns whether everything fitted together, or
+/// nothing if somebody opened the app.
+#[cfg(desktop)]
+pub fn merge_for_git() -> Option<bool> {
+    let args: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
+    match args.as_slice() {
+        [command, base, ours, theirs] if command.as_os_str() == "merge" => {
+            Some(rustycut::git::merge_for_git(base, ours, theirs))
+        }
+        _ => None,
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
@@ -44,6 +57,7 @@ pub fn run() {
             local::versions,
             local::version,
             local::keep_version,
+            local::use_git,
             local::changes,
             local::import_media,
             local::media,
