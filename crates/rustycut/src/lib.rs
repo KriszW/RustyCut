@@ -40,6 +40,8 @@ pub mod mcp;
 #[cfg(feature = "native")]
 pub mod media;
 #[cfg(feature = "native")]
+mod merge;
+#[cfg(feature = "native")]
 pub mod publish;
 #[cfg(feature = "native")]
 pub mod render;

@@ -185,7 +185,16 @@ mod launcher {
             .map(|dir| dir.join(file));
         places.find(|p| p.is_file()).unwrap_or_else(|| file.into())
     }
+
+    /// For programs that look for others themselves.
+    pub fn search_path() -> std::ffi::OsString {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let places = std::env::split_paths(&path).chain(USUAL.into_iter().map(PathBuf::from));
+        std::env::join_paths(places).unwrap_or(path)
+    }
 }
+#[cfg(target_os = "macos")]
+pub(crate) use launcher::search_path;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod launcher {
@@ -196,7 +205,7 @@ mod launcher {
 
 /// Programs without any console would lose their input and output if they start another one.
 #[cfg(windows)]
-fn hide_window(c: &mut Command) {
+pub(crate) fn hide_window(c: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     c.creation_flags(CREATE_NO_WINDOW);

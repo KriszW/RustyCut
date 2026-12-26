@@ -80,6 +80,16 @@ impl Folder {
         std::fs::rename(&temp, &target).map_err(io_err(target.display()))
     }
 
+    /// Writes a project file from an earlier version the way it is written now, so that the next
+    /// edit is a small change to it.
+    pub(crate) fn tidy(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        let file = self.root.join(PROJECT_FILE);
+        let old = std::fs::read_to_string(&file).map_err(io_err(file.display()))?;
+        let new = document::write(&parse_project(&old)?);
+        if new == old { Ok(()) } else { self.write(&new) }
+    }
+
     /// Keeps other programs from changing the project file until the result is dropped. Everybody
     /// who reads, changes and writes the project has to hold this.
     pub fn lock(&self) -> Result<std::fs::File> {

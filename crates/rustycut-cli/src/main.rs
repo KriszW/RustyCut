@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustycut::assistant::{self, AssistantRequest};
 use rustycut::clip_tools::ClipTool;
 use rustycut::folder::{Folder, parse_project};
+use rustycut::git;
 use rustycut::llm::LlmConfig;
 use rustycut::media::{Cancel, Error, Result};
 use rustycut::render::{self, Encoder, ExportOptions, Format, Quality, Renderer};
@@ -191,6 +192,15 @@ enum Cmd {
     },
     /// Validate edits for a server over standard input and output
     Engine,
+    /// Prepare a project folder for Git, and print what is still missing
+    Git { folder: PathBuf },
+    /// Merge two versions of a project file into the second one. Git uses this
+    Merge {
+        /// The last version that both have in common
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
+    },
 }
 
 fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> std::result::Result<T, String> {
@@ -362,6 +372,15 @@ fn run(command: Cmd) -> Result<()> {
         }
         Cmd::Engine => engine::serve(std::io::stdin().lock(), std::io::stdout().lock())
             .map_err(|e| Error::Io("standard output".into(), e))?,
+        Cmd::Git { folder } => {
+            let notes = git::set_up(&folder, &git::this_program()?)?;
+            print(json!({ "notes": notes }));
+        }
+        Cmd::Merge { base, ours, theirs } => {
+            if !git::merge_for_git(&base, &ours, &theirs) {
+                std::process::exit(1);
+            }
+        }
     }
     Ok(())
 }
