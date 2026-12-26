@@ -2,6 +2,7 @@
 //! can be dragged elsewhere can also be typed here.
 
 use super::actions::{Needs, TOOLS};
+use super::grade::GradeFields;
 use super::stage::set_text;
 use crate::session::Session;
 use crate::ui::*;
@@ -28,7 +29,7 @@ fn transform(clip: &Clip, at: Ms, patch: TransformPatch) -> Command {
     place(clip, at, &patch)
 }
 
-fn effects(clip: &Clip, patch: EffectsPatch) -> Command {
+pub fn effects(clip: &Clip, patch: EffectsPatch) -> Command {
     Command::SetEffects {
         clip_id: clip.id.clone(),
         patch,
@@ -679,7 +680,7 @@ enum Kind {
 }
 
 #[component]
-fn Section(
+pub fn Section(
     title: &'static str,
     #[prop(default = true)] open: bool,
     children: Children,
@@ -747,7 +748,7 @@ fn ClipFields(kind: Kind) -> impl IntoView {
                     <Section title="Look">
                         <Presets />
                         {numbers(&LOOK)}
-                        {numbers(&COLOUR)}
+                        {numbers(&COLOUR)} <GradeFields />
                         <Choice
                             label="Mix with below"
                             options=BLEND_MODES

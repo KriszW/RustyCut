@@ -1,6 +1,8 @@
 //! The canvas. Objects are placed with the same maths as the export and can be moved, scaled and
 //! rotated directly.
 
+use super::painter::{Painter, Shown};
+use super::scopes::Scopes;
 use crate::session::Session;
 use crate::ui::*;
 use leptos::html;
@@ -13,6 +15,7 @@ use rustycut::{
 };
 use std::cell::RefCell;
 use std::rc::Rc;
+use wasm_bindgen::JsCast;
 use web_sys::PointerEvent;
 
 /// Media that is about to be shown is loaded this early.
@@ -45,9 +48,23 @@ struct Drag {
     moved: bool,
 }
 
+/// How the drawn part of the preview and the elements on the page work together.
+#[derive(Clone, Copy)]
+pub struct Drawn {
+    /// Changes when a video or picture on the page shows something new.
+    pub news: RwSignal<u32>,
+    /// So many layers from the bottom are drawn, and their elements are invisible.
+    layers: RwSignal<usize>,
+}
+
 #[component]
 pub fn Stage() -> impl IntoView {
     let session = expect_context::<Session>();
+    let drawn = Drawn {
+        news: RwSignal::new(0),
+        layers: RwSignal::new(0),
+    };
+    provide_context(drawn);
     let area = NodeRef::<html::Div>::new();
     let space = RwSignal::new((0.0, 0.0));
     observe_size(area, move |e| {
@@ -61,6 +78,7 @@ pub fn Stage() -> impl IntoView {
     });
     let guides = RwSignal::new((false, false));
     let lines = RwSignal::new(false);
+    let scopes = RwSignal::new(false);
     let upright = Memo::new(move |_| size.with(|(w, h)| h > w));
     let mounted = Memo::new(move |_| {
         let at = session.playhead.get();
@@ -124,6 +142,7 @@ pub fn Stage() -> impl IntoView {
                             }
                         }
                     </For>
+                    <DrawnLayers layers zoom />
                 </div>
                 <div
                     class="overlay"
@@ -146,15 +165,142 @@ pub fn Stage() -> impl IntoView {
                     <OtherPeople layers size zoom />
                 </div>
             </div>
-            <Transport lines />
+            <Show when=move || scopes.get()>
+                <Scopes layers />
+            </Show>
+            <Transport lines scopes />
         </main>
     }
+}
+
+/// Whether the browser cannot show a clip with its own filters.
+fn needs_drawing(clip: &Clip) -> bool {
+    !clip.effects.lut.is_empty() && clip.effects.lut_strength > 0.0
+}
+
+/// The picture or video of a clip on the page.
+fn shown(id: &str) -> Option<Shown> {
+    // Ids only have letters, digits, _ and -.
+    let layer = document().query_selector(&format!("[data-clip={id:?}]"));
+    let layer = layer.ok()??;
+    if let Ok(Some(video)) = layer.query_selector("video") {
+        return Some(Shown::Video(video.unchecked_into()));
+    }
+    let image = layer.query_selector(".picture > img").ok()??;
+    Some(Shown::Image(image.unchecked_into()))
+}
+
+/// Draws the lowest `count` layers at the playhead.
+pub fn paint(
+    painter: &mut Painter,
+    session: Session,
+    layers: Memo<Vec<Layer>>,
+    count: usize,
+    scale: f64,
+) -> Result<(), String> {
+    let address = |id: &str| {
+        let media = session.media;
+        media.with_untracked(|m| Some(m.get(id)?.playable.clone()))
+    };
+    session.project.with_untracked(|project| {
+        session.sequence.with_untracked(|sequence| {
+            layers.with_untracked(|layers| {
+                let last = (sequence.duration_ms() - 1).max(0);
+                let at = session.playhead.get_untracked().min(last);
+                let layers = &layers[..count.min(layers.len())];
+                painter.draw(project, sequence, layers, at, scale, &shown, &address)
+            })
+        })
+    })
+}
+
+/// Draws the lower layers if one of them needs more than the browser can do with filters. The
+/// elements stay on the page, because they play the videos and can be moved.
+#[component]
+fn DrawnLayers(layers: Memo<Vec<Layer>>, zoom: Memo<f64>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let toasts = expect_context::<Toasts>();
+    let drawn = expect_context::<Drawn>();
+    let node = NodeRef::<html::Canvas>::new();
+    let painter = StoredValue::new_local(None::<Painter>);
+    let failed = RwSignal::new(false);
+    let waiting = StoredValue::new(false);
+    let needed = Memo::new(move |_| {
+        if failed.get() {
+            return 0;
+        }
+        let clips = session.sequence.with(|s| {
+            let all = s.tracks.iter().flat_map(|t| &t.clips);
+            let special = all.filter(|c| needs_drawing(c));
+            special.map(|c| c.id.clone()).collect::<Vec<_>>()
+        });
+        let last = layers.with(|l| l.iter().rposition(|l| clips.contains(&l.clip_id)));
+        last.map_or(0, |i| i + 1)
+    });
+    let draw = move || {
+        let count = needed.get_untracked();
+        let Some(canvas) = node.get_untracked().filter(|_| count > 0) else {
+            return;
+        };
+        let result = painter.try_update_value(|painter| {
+            if painter.as_ref().is_none_or(Painter::is_lost) {
+                let again = move || {
+                    drawn.news.try_update(|n| *n += 1);
+                };
+                *painter = Some(Painter::new(canvas, Rc::new(again))?);
+            }
+            let Some(painter) = painter else {
+                return Ok(());
+            };
+            let pixels = window().device_pixel_ratio();
+            let scale = (zoom.get_untracked() * pixels).min(1.0);
+            paint(painter, session, layers, count, scale)?;
+            painter.present();
+            Ok::<(), String>(())
+        });
+        match result {
+            Some(Ok(())) => drawn.layers.set(count),
+            Some(Err(e)) => {
+                failed.set(true);
+                toasts.error(format!(
+                    "The preview cannot show every look here, but the export can: {e}"
+                ));
+            }
+            None => {}
+        }
+    };
+    Effect::new(move |_| {
+        drawn.news.track();
+        layers.track();
+        zoom.track();
+        session.sequence.track();
+        session.media.track();
+        if needed.get() == 0 {
+            drawn.layers.set(0);
+            return;
+        }
+        // Several changes at once are drawn together.
+        if !waiting.get_value() {
+            waiting.set_value(true);
+            request_animation_frame(move || {
+                if waiting.try_set_value(false).is_none() {
+                    draw();
+                }
+            });
+        }
+    });
+    let style = move || match drawn.layers.get() {
+        0 => "visibility: hidden".to_string(),
+        n => format!("z-index: {}", n - 1),
+    };
+    view! { <canvas class="drawn-layers" node_ref=node style=style aria-hidden="true"></canvas> }
 }
 
 #[component]
 fn Transport(
     /// Whether lines for composing the picture are shown.
     lines: RwSignal<bool>,
+    scopes: RwSignal<bool>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let full_screen = |()| {
@@ -196,6 +342,12 @@ fn Transport(
                 pressed=Signal::from(lines)
                 on_press=move |()| lines.update(|l| *l = !*l)
             />
+            <IconButton
+                icon=Icon::Scopes
+                label="Show scopes for brightness and colour"
+                pressed=Signal::from(scopes)
+                on_press=move |()| scopes.update(|s| *s = !*s)
+            />
             <IconButton icon=Icon::FullScreen label="Full screen" on_press=full_screen />
         </div>
     }
@@ -220,6 +372,7 @@ fn VisualClip(
     guides: RwSignal<(bool, bool)>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
+    let drawn = expect_context::<Drawn>();
     let clip = clip_signal(session, id.clone());
     let id = StoredValue::new(id);
     let position = Memo::new(move |_| {
@@ -275,28 +428,40 @@ fn VisualClip(
     let look = Memo::new(move |_| {
         clip.with(|c| {
             let c = c.as_ref()?;
-            let filter = look::svg_filter(&c.effects, c.key.as_ref());
-            Some((filter, css_filters(&c.effects)))
+            Some([
+                look::svg_filter(&c.effects, c.key.as_ref()),
+                css_filters(&c.effects),
+                look::svg_tables(&c.effects),
+                css_blur(&c.effects),
+            ])
         })
     });
     let filter_id = id.with_value(|id| format!("look-{id}"));
     let filter_element = {
         let filter_id = filter_id.clone();
         move || {
-            let content = look.get().map(|l| l.0).unwrap_or_default();
+            let [first, _, second, _] = look.get().unwrap_or_default();
             // The browser would otherwise calculate with linear colours.
-            format!(
-                r#"<svg width="0" height="0"><filter id="{filter_id}" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">{content}</filter></svg>"#
-            )
+            let filter = |id: &str, content: &str| {
+                format!(
+                    r#"<filter id="{filter_id}{id}" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">{content}</filter>"#
+                )
+            };
+            let (first, second) = (filter("", &first), filter("-tables", &second));
+            format!(r#"<svg width="0" height="0">{first}{second}</svg>"#)
         }
     };
     let filters = move || {
-        let (custom, css) = look.get().unwrap_or_default();
-        match (custom.is_empty(), css.is_empty()) {
-            (true, true) => "none".to_string(),
-            (true, false) => css,
-            (false, _) => format!("url(#{filter_id}) {css}"),
-        }
+        let [first, css, second, blur] = look.get().unwrap_or_default();
+        let own = |id: &str, content: &str| {
+            if content.is_empty() {
+                String::new()
+            } else {
+                format!("url(#{filter_id}{id}) ")
+            }
+        };
+        let all = own("", &first) + &css + &own("-tables", &second) + &blur;
+        if all.is_empty() { "none".into() } else { all }
     };
     let cropped = Memo::new(move |_| {
         let (nw, nh) = natural.get();
@@ -365,7 +530,18 @@ fn VisualClip(
                     .media
                     .with(|m| Some(m.get(&asset)?.playable.clone()))
             };
-            view! { <img alt="" draggable="false" style=inner src=source /> }.into_any()
+            let news = move |_| drawn.news.update(|n| *n += 1);
+            view! {
+                <img
+                    alt=""
+                    draggable="false"
+                    crossorigin="anonymous"
+                    style=inner
+                    src=source
+                    on:load=news
+                />
+            }
+            .into_any()
         }
         Some((_, asset, _)) => {
             let active = Signal::derive(move || position.get().map(|p| p.1.source_ms));
@@ -417,7 +593,15 @@ fn VisualClip(
         start_drag(session, Grip::Move, &ev, layers, size, zoom, guides);
     };
     view! {
-        <div class="layer" style=outer on:pointerdown=press>
+        <div
+            class="layer"
+            class:is-drawn=move || {
+                position.with(|p| p.as_ref().is_some_and(|p| p.0 < drawn.layers.get()))
+            }
+            data-clip=id.get_value()
+            style=outer
+            on:pointerdown=press
+        >
             <div class="filter-source" aria-hidden="true" inner_html=filter_element></div>
             <div
                 class="masked"
@@ -457,13 +641,20 @@ fn css_filters(e: &Effects) -> String {
         ("contrast", e.contrast, 1.0, ""),
         ("saturate", e.saturation, 1.0, ""),
         ("hue-rotate", e.hue, 0.0, "deg"),
-        ("blur", e.blur, 0.0, "px"),
     ] {
         if value != neutral {
             filter += &format!("{name}({value}{unit}) ");
         }
     }
     filter
+}
+
+fn css_blur(e: &Effects) -> String {
+    if e.blur > 0.0 {
+        format!("blur({}px)", e.blur)
+    } else {
+        String::new()
+    }
 }
 
 #[component]
@@ -500,6 +691,7 @@ fn MediaElement(
     #[prop(into)] style: Signal<String>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
+    let drawn = expect_context::<Drawn>();
     let node = NodeRef::<html::Video>::new();
     let seeked = RwSignal::new(0u32);
     let failed = RwSignal::new(false);
@@ -610,14 +802,17 @@ fn MediaElement(
             preload="auto"
             playsinline
             disablepictureinpicture
+            crossorigin="anonymous"
             style=style
             src=source
             on:seeked=move |_| {
                 seeked.update(|n| *n += 1);
+                drawn.news.update(|n| *n += 1);
                 repaint();
             }
             on:loadeddata=move |_| {
                 seeked.update(|n| *n += 1);
+                drawn.news.update(|n| *n += 1);
                 // This can be another file than before.
                 repainted.set_value(f64::NAN);
                 repaint();

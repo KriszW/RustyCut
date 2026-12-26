@@ -332,6 +332,10 @@ impl Session {
             fade: Some(e.fade),
             sharpen: Some(e.sharpen),
             vignette: Some(e.vignette),
+            curves: Some(e.curves),
+            wheels: Some(e.wheels),
+            lut: Some(e.lut),
+            lut_strength: Some(e.lut_strength),
             blend: Some(e.blend),
         };
         let commands = self

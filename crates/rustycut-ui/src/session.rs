@@ -13,9 +13,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rustycut::arrange::Placed;
 use rustycut::replica::{ClientMessage, Member, Outgoing, Presence, ServerMessage};
-use rustycut::{
-    Asset, AssetKind, Clip, Command, Ms, Project, ProjectKind, Replica, Sequence, Track,
-};
+use rustycut::{Asset, Clip, Command, Ms, Project, ProjectKind, Replica, Sequence, Track};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -744,9 +742,9 @@ impl Session {
             all.insert(
                 status.asset_id.clone(),
                 MediaLinks {
-                    thumbnail: (done && kind != AssetKind::Audio).then(|| link("thumbnail")),
-                    waveform: (done && kind != AssetKind::Image).then(|| link("waveform")),
-                    playable: link(if done && kind != AssetKind::Image {
+                    thumbnail: (done && kind.is_visible()).then(|| link("thumbnail")),
+                    waveform: (done && kind.is_converted()).then(|| link("waveform")),
+                    playable: link(if done && kind.is_converted() {
                         "proxy"
                     } else {
                         "original"

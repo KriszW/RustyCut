@@ -12,7 +12,7 @@ use rustycut::*;
 use serde_json::json;
 use web_sys::{DragEvent, FileList};
 
-const ACCEPT: &str = "video/*,audio/*,image/*,.mkv,.mov,.avi,.flac,.opus";
+const ACCEPT: &str = "video/*,audio/*,image/*,.mkv,.mov,.avi,.flac,.opus,.cube";
 
 /// Length of a new clip for something without a length of its own.
 const STILL_MS: Ms = 4000;
@@ -47,12 +47,34 @@ pub fn add_asset_to_track(session: Session, asset_id: &str, track_id: &str, at: 
     let (Some(asset), Some(track)) = (project.asset(asset_id), sequence.track(track_id)) else {
         return;
     };
+    if asset.kind == AssetKind::Lut {
+        // It is dropped on the clip that gets the look.
+        let clip = track
+            .clips
+            .iter()
+            .find(|c| c.start_ms <= at && at < c.end_ms());
+        if let Some(clip) = clip.filter(|_| track.kind == TrackKind::Visual) {
+            session.select(&clip.id);
+            session.apply(use_look(&clip.id, asset));
+        }
+        return;
+    }
     let mut clip = asset_clip(session, asset);
     clip.start_ms = track.free_start(at, clip.duration_ms, None);
     let id = clip.id.clone();
     let track_id = track_id.to_string();
     if session.apply(Command::AddClip { track_id, clip }) {
         session.select(&id);
+    }
+}
+
+fn use_look(clip_id: &str, asset: &Asset) -> Command {
+    Command::SetEffects {
+        clip_id: clip_id.into(),
+        patch: EffectsPatch {
+            lut: Some(asset.id.clone()),
+            ..Default::default()
+        },
     }
 }
 
@@ -171,6 +193,7 @@ pub fn MediaLibrary() -> impl IntoView {
 #[component]
 fn AssetItem(asset: Asset) -> impl IntoView {
     let session = expect_context::<Session>();
+    let toasts = expect_context::<Toasts>();
     let (id, missing) = (StoredValue::new(asset.id.clone()), asset.missing);
     let picture = move || {
         let asset = id.get_value();
@@ -180,25 +203,41 @@ fn AssetItem(asset: Asset) -> impl IntoView {
         AssetKind::Video => Icon::Video,
         AssetKind::Audio => Icon::Audio,
         AssetKind::Image => Icon::Image,
+        AssetKind::Lut => Icon::Look,
     };
     let detail = match (missing, asset.kind) {
         (true, _) => "File missing".to_string(),
         (_, AssetKind::Image) => format!("{}×{}", asset.width, asset.height),
+        (_, AssetKind::Lut) => "Look (LUT)".to_string(),
         _ => time_text(asset.duration_ms),
     };
     let name = asset.name.clone();
-    let audio = asset.kind == AssetKind::Audio;
+    let (audio, look) = (asset.kind == AssetKind::Audio, asset.kind == AssetKind::Lut);
     let asset = StoredValue::new(asset);
     let add = move |_| {
+        if look {
+            match asset.with_value(|a| session.for_selected(|c| use_look(&c.id, a))) {
+                Some(command) => {
+                    session.apply(command);
+                }
+                None => toasts.info("Select the clips that should get this look first"),
+            }
+            return;
+        }
         let clip = asset.with_value(|a| asset_clip(session, a));
         session.add_clip(clip, audio, false);
+    };
+    let title = if look {
+        format!("Use {name} for the selected clips")
+    } else {
+        format!("Add {name} at the playhead")
     };
     view! {
         <li>
             <button
                 type="button"
                 class="asset"
-                title=format!("Add {name} at the playhead")
+                title=title
                 disabled=move || missing || !session.can_edit.get()
                 draggable="true"
                 on:dragstart=move |ev: DragEvent| {

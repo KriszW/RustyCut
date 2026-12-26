@@ -4444,6 +4444,7 @@ dependencies = [
  "gloo-timers",
  "js-sys",
  "leptos",
+ "naga",
  "rustycut",
  "serde",
  "serde-wasm-bindgen",
