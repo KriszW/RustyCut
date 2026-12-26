@@ -173,7 +173,7 @@ pub fn Timeline() -> impl IntoView {
     let slider_label = "Timeline zoom";
 
     view! {
-        <section class="timeline" aria-label="Timeline">
+        <section class="timeline" aria-label="Timeline" on:pointerdown:capture=finish_typing>
             <Toolbar />
             <div class="timeline-zoom">
                 <IconButton

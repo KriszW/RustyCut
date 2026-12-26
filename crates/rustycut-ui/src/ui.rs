@@ -245,6 +245,19 @@ impl Toasts {
     }
 }
 
+/// Makes the field with the focus store what was typed. It only does that when it loses the focus,
+/// which is too late if a press moves something or selects something else.
+pub fn finish_typing(_: web_sys::PointerEvent) {
+    let Some(field) = document().active_element() else {
+        return;
+    };
+    if field.has_type::<web_sys::HtmlInputElement>()
+        || field.has_type::<web_sys::HtmlTextAreaElement>()
+    {
+        let _ = field.unchecked_into::<web_sys::HtmlElement>().blur();
+    }
+}
+
 /// Messages from the engine start in lower case because they can follow a prefix.
 pub fn capitalise(text: &str) -> String {
     let mut chars = text.chars();

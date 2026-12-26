@@ -101,6 +101,16 @@ def test_two_people_edit_one_video(browser: Browser, video: Path):
     anna.keyboard.press("Control+z")
     assert number(anna, "X") == 0
 
+    # What was just typed is kept, although moving the title does not take the focus from the field.
+    typed = anna.get_by_role("textbox", name="Text", exact=True)
+    typed.press("Control+a")
+    typed.press_sequentially("Summer")
+    drag(anna, box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, 0, -60)
+    expect(typed).to_have_value("Summer")
+    typed.press_sequentially("!")
+    anna.locator(".clip.video").click()
+    expect(anna.locator(".clip.text")).to_contain_text("Summer!")
+
     # Somebody else joins through a link and both see what the other does.
     anna.get_by_role("button", name="Share").click()
     anna.get_by_role("button", name="Create a link").click()

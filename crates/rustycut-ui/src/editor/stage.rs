@@ -99,7 +99,7 @@ pub fn Stage() -> impl IntoView {
     let empty = move || session.sequence.with(|s| s.duration_ms() == 0);
 
     view! {
-        <main class="stage" aria-label="Preview">
+        <main class="stage" aria-label="Preview" on:pointerdown:capture=finish_typing>
             <div
                 class="stage-area"
                 node_ref=area
