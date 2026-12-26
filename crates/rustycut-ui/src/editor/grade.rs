@@ -202,7 +202,7 @@ fn WheelField(part: Part) -> impl IntoView {
     }
 }
 
-type Points = Vec<[f64; 2]>;
+pub type Points = Vec<[f64; 2]>;
 type Line = (&'static str, &'static str, fn(&mut Curves) -> &mut Points);
 
 const LINES: [Line; 4] = [
@@ -215,7 +215,6 @@ const LINES: [Line; 4] = [
 #[component]
 fn CurveField() -> impl IntoView {
     let session = expect_context::<Session>();
-    let node = NodeRef::<html::Div>::new();
     let chosen = RwSignal::new(0usize);
     let curves = Memo::new(move |_| {
         session
@@ -232,7 +231,7 @@ fn CurveField() -> impl IntoView {
         }
     };
     let points = Memo::new(move |_| curves.with(|c| points_of(c, chosen.get())));
-    let set = move |mut new: Points, store: bool| {
+    let set = move |(mut new, store): (Points, bool)| {
         for v in new.iter_mut().flatten() {
             *v = (*v * 1000.0).round() / 1000.0;
         }
@@ -258,94 +257,6 @@ fn CurveField() -> impl IntoView {
         }
         path
     };
-    // The point that is moved, and all points before it was.
-    let held = StoredValue::new(None::<(usize, Points)>);
-    let selected = RwSignal::new(None::<usize>);
-    let at = move |ev: &PointerEvent| {
-        let r = node.get_untracked()?.get_bounding_client_rect();
-        let x = (ev.client_x() as f64 - r.left()) / r.width();
-        let y = 1.0 - (ev.client_y() as f64 - r.top()) / r.height();
-        Some([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)])
-    };
-    let moved = move |i: usize, points: &Points, [x, y]: [f64; 2]| {
-        let mut new = points.clone();
-        let from = if i > 0 { points[i - 1][0] + GAP } else { 0.0 };
-        let to = points.get(i + 1).map_or(1.0, |p| p[0] - GAP);
-        new[i] = [x.clamp(from.min(to), to.max(from)), y.clamp(0.0, 1.0)];
-        new
-    };
-    let press = move |ev: PointerEvent| {
-        let Some([x, y]) = at(&ev).filter(|_| ev.button() == 0) else {
-            return;
-        };
-        ev.prevent_default();
-        if let Some(element) = node.get_untracked() {
-            let _ = element.set_pointer_capture(ev.pointer_id());
-            let _ = element.focus();
-        }
-        let mut now = points.get_untracked();
-        let near = |p: &[f64; 2]| (p[0] - x).hypot(p[1] - y);
-        let closest = (0..now.len()).min_by(|a, b| near(&now[*a]).total_cmp(&near(&now[*b])));
-        let i = match closest.filter(|i| near(&now[*i]) < 0.07) {
-            Some(i) => i,
-            None => {
-                let i = now.partition_point(|p| p[0] < x);
-                let free = |p: Option<&[f64; 2]>| p.is_none_or(|p| (p[0] - x).abs() >= GAP);
-                if now.len() >= 16 || !free(i.checked_sub(1).map(|i| &now[i])) || !free(now.get(i))
-                {
-                    return;
-                }
-                now.insert(i, [x, y]);
-                set(now.clone(), false);
-                i
-            }
-        };
-        selected.set(Some(i));
-        held.set_value(Some((i, now)));
-    };
-    let drag = move |ev: PointerEvent| {
-        if let (Some((i, points)), Some(to)) = (held.get_value(), at(&ev)) {
-            set(moved(i, &points, to), false);
-        }
-    };
-    let release = move |ev: PointerEvent| {
-        if let (Some((i, points)), Some(to)) = (held.get_value(), at(&ev)) {
-            held.set_value(None);
-            set(moved(i, &points, to), true);
-        }
-    };
-    let remove = move || {
-        let mut now = points.get_untracked();
-        if let Some(i) = selected.get_untracked().filter(|i| *i < now.len())
-            && now.len() > 2
-        {
-            now.remove(i);
-            selected.set(None);
-            set(now, true);
-        }
-    };
-    let key = move |ev: KeyboardEvent| {
-        let step = if ev.shift_key() { 0.05 } else { 0.01 };
-        let (dx, dy) = match ev.key().as_str() {
-            "Delete" | "Backspace" => {
-                ev.prevent_default();
-                ev.stop_propagation();
-                return remove();
-            }
-            "ArrowLeft" => (-step, 0.0),
-            "ArrowRight" => (step, 0.0),
-            "ArrowUp" => (0.0, step),
-            "ArrowDown" => (0.0, -step),
-            _ => return,
-        };
-        ev.prevent_default();
-        ev.stop_propagation();
-        let now = points.get_untracked();
-        let i = selected.get_untracked().unwrap_or(0).min(now.len() - 1);
-        selected.set(Some(i));
-        let [x, y] = now[i];
-        set(moved(i, &now, [x + dx, y + dy]), true);
-    };
     view! {
         <div class="chips" role="group" aria-label="Curve">
             {LINES
@@ -357,10 +268,7 @@ fn CurveField() -> impl IntoView {
                             type="button"
                             class="chip"
                             aria-pressed=move || (chosen.get() == i).to_string()
-                            on:click=move |_| {
-                                chosen.set(i);
-                                selected.set(None);
-                            }
+                            on:click=move |_| chosen.set(i)
                         >
                             {*name}
                         </button>
@@ -368,22 +276,7 @@ fn CurveField() -> impl IntoView {
                 })
                 .collect_view()}
         </div>
-        <div
-            class="curve"
-            node_ref=node
-            role="application"
-            tabindex="0"
-            aria-label="Curve. Arrow keys move the selected point, Delete removes it."
-            on:pointerdown=press
-            on:pointermove=drag
-            on:pointerup=release
-            on:pointercancel=move |_| {
-                held.set_value(None);
-                session.cancel_preview();
-            }
-            on:dblclick=move |_| remove()
-            on:keydown=key
-        >
+        <PointEditor label="Curve" points on_change=set version=chosen>
             <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
                 <path class="curve-grid" d="M25 0V100M50 0V100M75 0V100M0 25H100M0 50H100M0 75H100M0 100L100 0"></path>
                 {LINES
@@ -406,31 +299,13 @@ fn CurveField() -> impl IntoView {
                     })
                     .collect_view()}
             </svg>
-            {move || {
-                points
-                    .get()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, [x, y])| {
-                        view! {
-                            <span
-                                class="curve-point"
-                                class:is-selected=move || selected.get() == Some(i)
-                                style:left=format!("{}%", x * 100.0)
-                                style:top=format!("{}%", 100.0 - y * 100.0)
-                            ></span>
-                        }
-                    })
-                    .collect_view()
-            }}
-        </div>
+        </PointEditor>
         <div class="button-row">
             <button
                 type="button"
                 class="button small"
                 disabled=move || curves.with(|c| *c == Curves::default())
                 on:click=move |_| {
-                    selected.set(None);
                     change(
                         session,
                         true,
@@ -512,5 +387,161 @@ fn LutField() -> impl IntoView {
             </label>
             <Show when=move || value.with(|v| !v.is_empty())>{numbers(&LUT_STRENGTH)}</Show>
         </Show>
+    }
+}
+
+/// Points on a square that can be moved, added and removed. Both directions go from 0 to 1.
+#[component]
+pub fn PointEditor(
+    label: &'static str,
+    points: Memo<Points>,
+    /// Gets the new points, and whether the change is finished.
+    #[prop(into)]
+    on_change: Callback<(Points, bool)>,
+    /// Another line is shown if this changes.
+    #[prop(into)]
+    version: Signal<usize>,
+    /// The first and the last point only move up and down.
+    #[prop(optional)]
+    fixed_ends: bool,
+    #[prop(optional)] class: &'static str,
+    children: Children,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let node = NodeRef::<html::Div>::new();
+    // The point that is moved, and all points before it was.
+    let held = StoredValue::new(None::<(usize, Points)>);
+    let selected = RwSignal::new(None::<usize>);
+    let at = move |ev: &PointerEvent| {
+        let r = node.get_untracked()?.get_bounding_client_rect();
+        let x = (ev.client_x() as f64 - r.left()) / r.width();
+        let y = 1.0 - (ev.client_y() as f64 - r.top()) / r.height();
+        Some([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)])
+    };
+    let moved = move |i: usize, points: &Points, [x, y]: [f64; 2]| {
+        let mut new = points.clone();
+        let from = if i > 0 { points[i - 1][0] + GAP } else { 0.0 };
+        let to = points.get(i + 1).map_or(1.0, |p| p[0] - GAP);
+        let x = if fixed_ends && (i == 0 || i + 1 == points.len()) {
+            points[i][0]
+        } else {
+            x.clamp(from.min(to), to.max(from))
+        };
+        new[i] = [x, y.clamp(0.0, 1.0)];
+        new
+    };
+    let press = move |ev: PointerEvent| {
+        let Some([x, y]) = at(&ev).filter(|_| ev.button() == 0) else {
+            return;
+        };
+        ev.prevent_default();
+        if let Some(element) = node.get_untracked() {
+            let _ = element.set_pointer_capture(ev.pointer_id());
+            let _ = element.focus();
+        }
+        let mut now = points.get_untracked();
+        let near = |p: &[f64; 2]| (p[0] - x).hypot(p[1] - y);
+        let closest = (0..now.len()).min_by(|a, b| near(&now[*a]).total_cmp(&near(&now[*b])));
+        let i = match closest.filter(|i| near(&now[*i]) < 0.07) {
+            Some(i) => i,
+            None => {
+                let i = now.partition_point(|p| p[0] < x);
+                let free = |p: Option<&[f64; 2]>| p.is_none_or(|p| (p[0] - x).abs() >= GAP);
+                if now.len() >= 16 || !free(i.checked_sub(1).map(|i| &now[i])) || !free(now.get(i))
+                {
+                    return;
+                }
+                now.insert(i, [x, y]);
+                on_change.run((now.clone(), false));
+                i
+            }
+        };
+        selected.set(Some(i));
+        held.set_value(Some((i, now)));
+    };
+    let drag = move |ev: PointerEvent| {
+        if let (Some((i, points)), Some(to)) = (held.get_value(), at(&ev)) {
+            on_change.run((moved(i, &points, to), false));
+        }
+    };
+    let release = move |ev: PointerEvent| {
+        if let (Some((i, points)), Some(to)) = (held.get_value(), at(&ev)) {
+            held.set_value(None);
+            on_change.run((moved(i, &points, to), true));
+        }
+    };
+    let remove = move || {
+        let mut now = points.get_untracked();
+        if let Some(i) = selected.get_untracked().filter(|i| *i < now.len())
+            && now.len() > 2
+            && !(fixed_ends && (i == 0 || i + 1 == now.len()))
+        {
+            now.remove(i);
+            selected.set(None);
+            on_change.run((now, true));
+        }
+    };
+    let key = move |ev: KeyboardEvent| {
+        let step = if ev.shift_key() { 0.05 } else { 0.01 };
+        let (dx, dy) = match ev.key().as_str() {
+            "Delete" | "Backspace" => {
+                ev.prevent_default();
+                ev.stop_propagation();
+                return remove();
+            }
+            "ArrowLeft" => (-step, 0.0),
+            "ArrowRight" => (step, 0.0),
+            "ArrowUp" => (0.0, step),
+            "ArrowDown" => (0.0, -step),
+            _ => return,
+        };
+        ev.prevent_default();
+        ev.stop_propagation();
+        let now = points.get_untracked();
+        let i = selected.get_untracked().unwrap_or(0).min(now.len() - 1);
+        selected.set(Some(i));
+        let [x, y] = now[i];
+        on_change.run((moved(i, &now, [x + dx, y + dy]), true));
+    };
+    Effect::new(move |_| {
+        version.track();
+        selected.set(None);
+    });
+    view! {
+        <div
+            class=format!("curve {class}")
+            node_ref=node
+            role="application"
+            tabindex="0"
+            aria-label=format!("{label}. Arrow keys move the selected point, Delete removes it.")
+            on:pointerdown=press
+            on:pointermove=drag
+            on:pointerup=release
+            on:pointercancel=move |_| {
+                held.set_value(None);
+                session.cancel_preview();
+            }
+            on:dblclick=move |_| remove()
+            on:keydown=key
+        >
+            {children()}
+            {move || {
+                points
+                    .get()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, [x, y])| {
+                        view! {
+                            <span
+                                class="curve-point"
+                                class:is-selected=move || selected.get() == Some(i)
+                                style:left=format!("{}%", x * 100.0)
+                                style:top=format!("{}%", 100.0 - y * 100.0)
+                            ></span>
+                        }
+                    })
+                    .collect_view()
+            }}
+        </div>
     }
 }

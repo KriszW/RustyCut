@@ -9,7 +9,8 @@ use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rustycut::evaluate::{
-    Layer, effects_at, has_moving_look, largest_blur, layers_at, natural_size, place, volume_at,
+    Layer, effects_at, has_moving_look, largest_blur, layers_at, natural_size, place, played,
+    speed_at, volume_at,
 };
 use rustycut::{
     AssetKind, BlendMode, Clip, ClipContent, Command, Effects, Keyframe, KeyframeProperty, Ms,
@@ -188,7 +189,7 @@ fn needs_drawing(clip: &Clip) -> bool {
 /// The picture or video of a clip on the page.
 fn shown(id: &str) -> Option<Shown> {
     // Ids only have letters, digits, _ and -.
-    let layer = document().query_selector(&format!("[data-clip={id:?}]"));
+    let layer = document().query_selector(&format!(".canvas [data-clip={id:?}]"));
     let layer = layer.ok()??;
     if let Ok(Some(video)) = layer.query_selector("video") {
         return Some(Shown::Video(video.unchecked_into()));
@@ -690,10 +691,8 @@ fn AudioClip(id: String) -> impl IntoView {
     let active = Signal::derive(move || {
         let (clip, at) = (clip.get()?, session.playhead.get());
         let local = at - clip.start_ms;
-        let speed = clip.media()?.speed;
-        (local >= 0 && local < clip.duration_ms).then(|| {
-            clip.media().map(|m| m.source_in_ms).unwrap_or(0) + (local as f64 * speed) as Ms
-        })
+        let from = clip.media()?.source_in_ms;
+        (local >= 0 && local < clip.duration_ms).then(|| from + played(&clip, local as f64) as Ms)
     });
     move || {
         asset
@@ -754,7 +753,8 @@ fn MediaElement(
             let _ = element.pause();
             return;
         };
-        let speed = clip.media().map_or(1.0, |m| m.speed);
+        let local = session.playhead.get() - clip.start_ms;
+        let speed = speed_at(&clip, local as f64);
         let first = clip.media().map_or(0, |m| m.source_in_ms) as f64 / 1000.0;
         let wanted = active.get().map(|ms| ms as f64 / 1000.0);
         let playing = session.playing.get() && wanted.is_some();
@@ -762,10 +762,10 @@ fn MediaElement(
         let target = wanted.unwrap_or(first);
         let distance = (element.current_time() - target).abs();
         element.set_muted(muted.get());
-        let local = session.playhead.get() - clip.start_ms;
         element.set_volume(volume_at(&clip, local).min(1.0));
         if playing {
-            if element.playback_rate() != speed {
+            // Changing it for every little difference would make the sound rough.
+            if (element.playback_rate() / speed - 1.0).abs() > 0.02 || speed == 1.0 {
                 element.set_playback_rate(speed.clamp(0.1, 10.0));
             }
             if element.paused() {

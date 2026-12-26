@@ -3,6 +3,7 @@
 
 use super::actions::{Needs, TOOLS};
 use super::grade::GradeFields;
+use super::ramp::{RampField, has_ramp};
 use super::stage::set_text;
 use crate::session::Session;
 use crate::ui::*;
@@ -1675,20 +1676,20 @@ fn Timing(has_speed: bool) -> impl IntoView {
                 duration_ms: (v * 1000.0).round() as Ms,
             },
         )}
-        {has_speed
-            .then(|| {
-                field(
-                    "Speed",
-                    "×",
-                    |c| c.media().map_or(1.0, |m| m.speed),
-                    |c, v| Command::SetSpeed {
-                        clip_id: c.id.clone(),
-                        speed: v,
-                        duration_ms: None,
-                    },
-                )
-            })}
+        <Show when=move || has_speed && !session.clip.with(|c| c.as_ref().is_some_and(has_ramp))>
+            {field(
+                "Speed",
+                "×",
+                |c| c.media().map_or(1.0, |m| m.speed),
+                |c, v| Command::SetSpeed {
+                    clip_id: c.id.clone(),
+                    speed: v,
+                    duration_ms: None,
+                },
+            )}
+        </Show>
         <TrackButtons />
+        {has_speed.then(|| view! { <RampField /> })}
     }
 }
 

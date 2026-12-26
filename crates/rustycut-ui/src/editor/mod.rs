@@ -10,6 +10,7 @@ mod inspector;
 mod library;
 mod menu;
 mod painter;
+mod ramp;
 mod record;
 mod scopes;
 pub mod share;

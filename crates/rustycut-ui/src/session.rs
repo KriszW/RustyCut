@@ -208,6 +208,12 @@ impl Session {
         })
     }
 
+    /// Uses the project without what is being dragged at the moment.
+    pub fn stored_project<T>(self, use_it: impl FnOnce(&Project) -> T) -> Option<T> {
+        self.replica
+            .with_untracked(|r| r.as_ref().map(|r| use_it(r.project())))
+    }
+
     /// Shows an edit without storing it, for example while dragging.
     pub fn preview(self, command: Command) {
         if self.can_edit.get_untracked() {

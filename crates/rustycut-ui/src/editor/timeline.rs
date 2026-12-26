@@ -6,6 +6,7 @@ use crate::session::Session;
 use crate::ui::*;
 use leptos::html;
 use leptos::prelude::*;
+use rustycut::evaluate::{local_at, played};
 use rustycut::{
     AssetKind, Clip, ClipContent, Command, Marker, Ms, Project, Sequence, Track, TrackKind, arrange,
 };
@@ -713,7 +714,12 @@ fn Waveform(
             } else {
                 c.audio.volume.min(1.5)
             };
-            Some((m.source_in_ms, m.speed, c.duration_ms, loud))
+            let mut shown = Clip::new(0, c.duration_ms, c.content.clone());
+            shown.id = String::new();
+            let speeds = c.keyframes.iter();
+            let speeds = speeds.filter(|k| k.property == rustycut::KeyframeProperty::Speed);
+            shown.keyframes = speeds.cloned().collect();
+            Some((m.source_in_ms, shown, loud))
         })
     });
     let peaks = Memo::new(move |_| {
@@ -721,9 +727,10 @@ fn Waveform(
         session.waveforms.with(|w| w.get(&id).cloned())
     });
     Effect::new(move |_| {
-        let (Some(canvas), Some((from, speed, duration, loud))) = (node.get(), shape.get()) else {
+        let (Some(canvas), Some((from, shown, loud))) = (node.get(), shape.get()) else {
             return;
         };
+        let duration = shown.duration_ms;
         let Some(peaks) = peaks.get() else { return };
         let width = (duration as f64 / 1000.0 * zoom.get()).clamp(1.0, WIDEST);
         canvas.set_width(width as u32);
@@ -734,13 +741,15 @@ fn Waveform(
         else {
             return;
         };
-        let per_step = duration as f64 * speed / width * STEP / PEAK_MS;
-        let first = from as f64 / PEAK_MS;
+        let position = |i: usize| {
+            let local = i as f64 * STEP / width * duration as f64;
+            ((from as f64 + played(&shown, local)) / PEAK_MS) as usize
+        };
         context.begin_path();
         context.move_to(0.0, HEIGHT);
         for i in 0..=(width / STEP) as usize {
-            let start = (first + i as f64 * per_step) as usize;
-            let end = ((first + (i + 1) as f64 * per_step) as usize).max(start + 1);
+            let start = position(i);
+            let end = position(i + 1).max(start + 1);
             let part = peaks.get(start..end.min(peaks.len())).unwrap_or_default();
             let peak = part.iter().copied().max().unwrap_or(0) as f64 / 255.0;
             context.line_to(i as f64 * STEP, HEIGHT * (1.0 - (peak * loud).min(1.0)));
@@ -820,8 +829,8 @@ fn limits(project: &Project, track: &Track, clip: &Clip) -> (Ms, Ms) {
     if let Some(m) = clip.media() {
         let asset = project.asset(&m.asset_id);
         if let Some(a) = asset.filter(|a| a.kind != AssetKind::Image) {
-            let to_timeline = |ms: Ms| (ms as f64 / m.speed) as Ms;
-            first = first.max(clip.start_ms - to_timeline(m.source_in_ms));
+            let to_timeline = |ms: Ms| local_at(clip, ms as f64) as Ms;
+            first = first.max(clip.start_ms + to_timeline(-m.source_in_ms));
             last = last.min(clip.start_ms + to_timeline(a.duration_ms - m.source_in_ms));
         }
     }

@@ -1941,6 +1941,10 @@ progress {
   height: 100%;
 }
 
+.curve.is-wide {
+  aspect-ratio: 2;
+}
+
 .curve path {
   fill: none;
   vector-effect: non-scaling-stroke;
