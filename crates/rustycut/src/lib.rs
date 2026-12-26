@@ -12,6 +12,7 @@ pub mod look;
 pub mod lut;
 pub mod model;
 pub mod replica;
+pub mod scopes;
 pub mod skills;
 pub mod svg;
 pub mod templates;

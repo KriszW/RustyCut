@@ -317,3 +317,10 @@ fn chroma(@builtin(position) position: vec4f) -> @location(0) vec4f {
 fn show(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return vec4f(canvas_at(vec2i(position.xy)), 1.0);
 }
+
+// The same for the page in the browser, where the first row is at the bottom.
+@fragment
+fn present(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let last = i32(textureDimensions(t0).y) - 1;
+    return vec4f(canvas_at(vec2i(i32(position.x), last - i32(position.y))), 1.0);
+}
