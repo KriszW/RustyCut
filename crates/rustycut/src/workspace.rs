@@ -3,6 +3,7 @@
 //! Editing tools are generated from [`Command`], so a new command is available to agents
 //! without extra work.
 
+use crate::arrange::{Motion, set_motion};
 use crate::clip_tools::{self, ClipTool};
 use crate::command::Command;
 use crate::folder::{Folder, PROJECT_FILE, parse_project};
@@ -347,6 +348,12 @@ struct SkillArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct MotionArgs {
+    clip_id: String,
+    motion: Option<Motion>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct TranscriptArgs {
     asset_id: String,
 }
@@ -513,6 +520,11 @@ pub fn specs() -> Vec<ToolSpec> {
                 "required": ["commands"]
             }),
         ),
+        tool(
+            "set_motion",
+            "Let a clip move slowly from its start to its end: zoom in, zoom out or pan. It can also pulse or shake, or stop moving with null.",
+            schema_of::<MotionArgs>(),
+        ),
         tool("undo", "Undo the last edit made here.", nothing.clone()),
         tool("redo", "Redo the last undone edit.", nothing.clone()),
         tool(
@@ -675,6 +687,15 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 None => other(format!("skill not found: {}", args.name)),
             }
         }
+        "set_motion" => {
+            ws.reload_if_changed()?;
+            let args: MotionArgs = parse(args)?;
+            let Some((_, _, clip)) = ws.project.find_clip(&args.clip_id) else {
+                return other(format!("clip not found: {}", args.clip_id));
+            };
+            ws.apply(set_motion(clip, args.motion))?;
+            done(json!({"applied": name}))
+        }
         "undo" => done(json!({"undone": ws.undo()?})),
         "redo" => done(json!({"redone": ws.redo()?})),
         "rescan_media" => {
@@ -794,6 +815,7 @@ mod tests {
             "set_transform",
             "split_clip",
             "set_keyframes",
+            "set_motion",
             "freeze_frame",
             "add_captions",
         ] {
@@ -812,6 +834,34 @@ mod tests {
             .map(|s| s.name.len() + s.description.len() + s.input_schema.to_string().len())
             .sum();
         assert!(letters < 42_000, "{letters}");
+    }
+
+    #[test]
+    fn a_movement_replaces_the_last_one_and_keeps_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Move", ProjectKind::Vertical).unwrap();
+        let track = ws.project().sequences[0].tracks[0].id.clone();
+        let quiet = json!({"property": "volume", "at_ms": 0, "value": 0.5});
+        let clip = json!({"id": "a", "start_ms": 0, "duration_ms": 900, "keyframes": [quiet], "content": {"type": "text", "text": "Hi"}});
+        let add = json!({"track_id": track, "clip": clip});
+        call(&mut ws, "add_clip", add).ok().unwrap();
+        let mut moves = |motion: Value| {
+            let args = json!({"clip_id": "a", "motion": motion});
+            call(&mut ws, "set_motion", args).ok().unwrap();
+            let (_, _, clip) = ws.project().find_clip("a").unwrap();
+            let keys = clip.keyframes.iter().map(|k| (k.property, k.value));
+            keys.collect::<Vec<_>>()
+        };
+        use KeyframeProperty::{Scale, Volume};
+        assert_eq!(
+            moves(json!("zoom_in")),
+            [(Volume, 0.5), (Scale, 1.0), (Scale, 1.2)]
+        );
+        assert_eq!(
+            moves(json!("zoom_out")),
+            [(Volume, 0.5), (Scale, 1.2), (Scale, 1.0)]
+        );
+        assert_eq!(moves(Value::Null), [(Volume, 0.5)]);
     }
 
     #[test]

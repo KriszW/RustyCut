@@ -183,9 +183,43 @@ fn the_assistant_is_shown_what_it_did_before_it_can_finish() {
     assert_eq!(commands.len(), 2);
     let requests: Vec<Value> = requests.iter().collect();
     let shown = requests[2]["messages"].as_array().unwrap().last().unwrap();
-    assert!(shown["content"][1]["image_url"].is_object());
+    assert!(shown["content"][2]["image_url"].is_object());
     // Once is enough, so there is no fifth request.
     assert_eq!(requests.len(), 4);
+}
+
+#[test]
+fn the_assistant_is_shown_every_clip_it_changed() {
+    let (_dir, ws) = workspace();
+    let track = &ws.project().sequences[0].tracks[0].id;
+    let clip = |id: &str, at: i64| json!({"id": id, "start_ms": at, "duration_ms": 900, "content": {"type": "text", "text": format!("Text {id}")}});
+    let (mut config, requests) = fake_llm(vec![
+        call("add_clip", json!({"track_id": track, "clip": clip("a", 0)})),
+        call(
+            "add_clip",
+            json!({"track_id": track, "clip": clip("b", 1000)}),
+        ),
+        call(
+            "set_effects",
+            json!({"clip_id": "a", "patch": {"blur": 1.0}}),
+        ),
+        say("Done."),
+        say("Done."),
+    ]);
+    config.pictures = true;
+    assistant::run(&ws, &config, &ask("two texts")).unwrap();
+    let last = requests.iter().last().unwrap();
+    let shown = &last["messages"].as_array().unwrap().last().unwrap()["content"];
+    let texts: Vec<&str> = (shown.as_array().unwrap().iter())
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    assert_eq!(
+        texts[1..],
+        [
+            "The changed clip \"Text b\":",
+            "The changed clip \"Text a\":"
+        ]
+    );
 }
 
 #[test]

@@ -1083,16 +1083,7 @@ const MOTIONS: [(&str, Option<Motion>); 7] = [
 fn Motions() -> impl IntoView {
     let session = expect_context::<Session>();
     let apply = move |motion: Option<Motion>| {
-        let command = session.for_selected(|c| {
-            let sound = |k: &&Keyframe| k.property == KeyframeProperty::Volume;
-            let mut keyframes: Vec<Keyframe> = c.keyframes.iter().filter(sound).cloned().collect();
-            keyframes.extend(motion.map(|m| m.keyframes(c)).unwrap_or_default());
-            Command::SetKeyframes {
-                clip_id: c.id.clone(),
-                keyframes,
-            }
-        });
-        if let Some(command) = command {
+        if let Some(command) = session.for_selected(|c| arrange::set_motion(c, motion)) {
             session.apply(command);
         }
     };

@@ -151,12 +151,13 @@ pub enum Command {
         clip_id: String,
         next_clip_id: String,
     },
-    /// Move, scale, rotate, crop, flip or change the opacity of a clip on the canvas.
+    /// Move, scale, rotate, crop, flip or change the opacity of a clip on the canvas. This stays the
+    /// same for the whole clip. For a zoom or another movement over time, use set_motion.
     SetTransform {
         clip_id: String,
         patch: TransformPatch,
     },
-    /// Change colours, blur, sharpness, vignette or the blend mode.
+    /// Change colours, blur, sharpness, vignette or the blend mode. Black and white is saturation 0.
     SetEffects {
         clip_id: String,
         patch: EffectsPatch,
@@ -201,7 +202,7 @@ pub enum Command {
         clip_id: String,
         exit: Option<Transition>,
     },
-    /// Replace all keyframes of a clip.
+    /// Replace all keyframes of a clip, for movements that set_motion does not have.
     SetKeyframes {
         clip_id: String,
         keyframes: Vec<Keyframe>,

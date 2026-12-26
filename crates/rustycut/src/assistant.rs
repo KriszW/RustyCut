@@ -180,20 +180,28 @@ said in it. If an answer needs more than that, say so instead of guessing.",
         // Models like to claim that everything is right without having looked.
         if calls.is_empty() && can_look && !was_shown {
             was_shown = true;
-            let moment = changed_moment(scratch.project(), &scratch.log()[seen..]);
-            let covered = moment
-                .as_ref()
-                .and_then(|m| covered_faces(&scratch, m).ok());
-            let covered = covered.flatten().unwrap_or_default();
-            let shown = moment.map(|args| workspace::call(&mut scratch, LOOK, args));
-            if let Some(Ok(ToolOutput::Png(png))) = shown {
-                let question = "This is what the video looks like now. Compare it with what I asked \
-for: Is everything in the right place and easy to read? Does a text cover a face or something else \
-that matters? If so, correct it by calling a tool; saying it is not enough. Then answer me again, \
-without mentioning this check.";
+            let moments = changed_moments(scratch.project(), &scratch.log()[seen..]);
+            let mut shown = Vec::new();
+            let mut covered = String::new();
+            for (clip, moment) in moments {
+                let faces = covered_faces(&scratch, &moment).ok().flatten();
+                covered.push_str(&faces.unwrap_or_default());
+                if let Ok(ToolOutput::Png(png)) = workspace::call(&mut scratch, LOOK, moment) {
+                    let text = format!("The changed clip \"{clip}\":");
+                    shown.push(json!({"type": "text", "text": text}));
+                    shown.push(picture(&png)?);
+                }
+            }
+            if !shown.is_empty() {
+                let question = "This is what the video looks like now. Go through every part of my \
+request: Is it done, on the right clip and only there? Do the pictures show it, also in their \
+colours? Is everything in the right place and easy to read? Does a text cover a face or something else \
+that matters? If something is missing or wrong, call a tool now; saying it is not enough. If all of it \
+is right, tell me in one short sentence what you changed, without ids and without mentioning this check.";
                 messages.push(answer);
                 let text = json!({"type": "text", "text": format!("{question}{covered}")});
-                messages.push(json!({"role": "user", "content": [text, picture(&png)?]}));
+                shown.insert(0, text);
+                messages.push(json!({"role": "user", "content": shown}));
                 continue;
             }
         }
@@ -253,8 +261,11 @@ without mentioning this check.";
     other("the assistant needed too many steps; try a smaller request")
 }
 
-/// The middle of the clip in the picture that was changed last, as arguments for [`LOOK`].
-fn changed_moment(project: &Project, edits: &[Command]) -> Option<Value> {
+/// How many of the changed clips the model is shown at the end. Every picture takes time.
+const SHOWN: usize = 3;
+
+/// The clips in the picture that were changed last, with their middle as arguments for [`LOOK`].
+fn changed_moments(project: &Project, edits: &[Command]) -> Vec<(String, Value)> {
     fn clips<'a>(edit: &'a Command, ids: &mut Vec<&'a str>) {
         match edit {
             Command::Batch { commands, .. } => commands.iter().for_each(|c| clips(c, ids)),
@@ -273,11 +284,27 @@ fn changed_moment(project: &Project, edits: &[Command]) -> Option<Value> {
     }
     let mut ids = Vec::new();
     edits.iter().for_each(|e| clips(e, &mut ids));
-    ids.iter().rev().find_map(|id| {
-        let (sequence, track, clip) = project.find_clip(id)?;
+    let mut moments: Vec<(String, Value)> = Vec::new();
+    for id in ids.into_iter().rev() {
+        let Some((sequence, track, clip)) = project.find_clip(id) else {
+            continue;
+        };
         let at = clip.start_ms + clip.duration_ms / 2;
-        (track.kind == TrackKind::Visual).then(|| json!({"sequence_id": sequence.id, "at_ms": at}))
-    })
+        let moment = json!({"sequence_id": sequence.id, "at_ms": at});
+        // Clips at the same time are in the same picture.
+        let known = moments.iter().any(|(_, m)| *m == moment);
+        if track.kind == TrackKind::Visual && !known && moments.len() < SHOWN {
+            // An id would end up in the answer.
+            let name = match &clip.content {
+                ClipContent::Media(m) => project.asset(&m.asset_id).map(|a| a.name.clone()),
+                ClipContent::Text(t) => Some(t.text.clone()),
+                ClipContent::Shape(_) => None,
+            };
+            moments.push((name.unwrap_or_else(|| "shape".into()), moment));
+        }
+    }
+    moments.reverse();
+    moments
 }
 
 fn pixels(png: &[u8]) -> Result<(Vec<u8>, u32, u32)> {

@@ -349,15 +349,15 @@ patchable! {
         brightness: f64 = 1.0,
         /// 0 to 2, 1 is unchanged.
         contrast: f64 = 1.0,
-        /// 0 (greyscale) to 2, 1 is unchanged.
+        /// Strength of the colours. 0 is black and white, 1 is unchanged, 2 is the most.
         saturation: f64 = 1.0,
         /// Hue shift in degrees, -180 to 180.
         hue: f64 = 0.0,
         /// Blur radius in canvas pixels, 0 to 100.
         blur: f64 = 0.0,
-        /// -1 (cold, blue) to 1 (warm, orange).
+        /// -1 (cold, blue) to 1 (warm, orange), 0 is unchanged.
         temperature: f64 = 0.0,
-        /// -1 (green) to 1 (magenta).
+        /// -1 (green) to 1 (magenta), 0 is unchanged.
         tint: f64 = 0.0,
         /// -1 to 1. Darkens or brightens the dark parts only.
         shadows: f64 = 0.0,

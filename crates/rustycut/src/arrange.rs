@@ -272,8 +272,19 @@ pub enum Motion {
     Pulse,
 }
 
+/// Lets a clip move, or stop moving. Changes of the volume stay.
+pub fn set_motion(clip: &Clip, motion: Option<Motion>) -> Command {
+    let sound = |k: &&Keyframe| k.property == KeyframeProperty::Volume;
+    let mut keyframes: Vec<Keyframe> = clip.keyframes.iter().filter(sound).cloned().collect();
+    keyframes.extend(motion.map(|m| m.keyframes(clip)).unwrap_or_default());
+    Command::SetKeyframes {
+        clip_id: clip.id.clone(),
+        keyframes,
+    }
+}
+
 impl Motion {
-    pub fn keyframes(self, clip: &Clip) -> Vec<Keyframe> {
+    fn keyframes(self, clip: &Clip) -> Vec<Keyframe> {
         let t = &clip.transform;
         let end = clip.duration_ms;
         let key = |property, at_ms, value| Keyframe {
