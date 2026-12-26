@@ -4,6 +4,7 @@
 use crate::analysis::Analysis;
 use crate::command::{Command, is_safe_relative_path};
 use crate::document;
+use crate::git;
 use crate::hdr::Hdr;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
@@ -106,13 +107,32 @@ impl Folder {
         if !path.is_file() {
             return other(format!("{} is missing from the project folder", asset.path));
         }
+        if path
+            .metadata()
+            .is_ok_and(|m| git::is_pointer(&path, m.len()))
+        {
+            return other(format!(
+                "{} was not downloaded yet. Run \"git lfs pull\" in the project folder",
+                asset.path
+            ));
+        }
         Ok(path)
     }
 
     pub fn cache_path(&self, name: &str) -> Result<PathBuf> {
-        let dir = self.root.join(CACHE_DIR);
+        Ok(self.private_dir(CACHE_DIR)?.join(name))
+    }
+
+    /// A folder for files that Git should leave alone.
+    fn private_dir(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.root.join(name);
         std::fs::create_dir_all(&dir).map_err(io_err(dir.display()))?;
-        Ok(dir.join(name))
+        let ignore = dir.join(".gitignore");
+        if !ignore.exists() {
+            // Everything else works without it.
+            let _ = std::fs::write(&ignore, "*\n");
+        }
+        Ok(dir)
     }
 
     /// A folder that is deleted when the result is dropped. The server sets `RUSTYCUT_TEMP_DIR` to
@@ -130,6 +150,10 @@ impl Folder {
 
     /// Removes temporary folders that were left behind by a crash.
     pub fn clean_up(&self) {
+        if self.root.join(EXPORT_DIR).is_dir() {
+            // Earlier versions did not hide it from Git.
+            let _ = self.private_dir(EXPORT_DIR);
+        }
         let entries = self
             .cache_path("")
             .and_then(|dir| std::fs::read_dir(&dir).map_err(io_err(dir.display())));
@@ -148,9 +172,7 @@ impl Folder {
         if file_name.contains('/') || !is_safe_relative_path(file_name) {
             return other("the export name must be a plain file name");
         }
-        let dir = self.root.join(EXPORT_DIR);
-        std::fs::create_dir_all(&dir).map_err(io_err(dir.display()))?;
-        Ok(dir.join(file_name))
+        Ok(self.private_dir(EXPORT_DIR)?.join(file_name))
     }
 
     /// Brings the asset list in line with the files in the folder and returns what changed.
@@ -429,8 +451,13 @@ fn unused_path(dir: &Path, name: &Path, taken: &HashSet<&str>) -> PathBuf {
 }
 
 pub fn parse_project(json: &str) -> Result<Project> {
-    let project: Project = serde_json::from_str(json)
-        .map_err(|e| Error::Other(format!("the project file is damaged: {e}")))?;
+    let project: Project = serde_json::from_str(json).map_err(|e| {
+        Error::Other(if json.lines().any(|l| l.starts_with("<<<<<<< ")) {
+            "Git could not merge the project file and left both versions in it. Choose one with \"git checkout --ours project.rustycut\" or \"--theirs\"".into()
+        } else {
+            format!("the project file is damaged: {e}")
+        })
+    })?;
     if project.schema_version > SCHEMA_VERSION {
         return other("this project was made with a newer version of RustyCut");
     }
@@ -476,7 +503,10 @@ fn collect(root: &Path, prefix: &str, out: &mut Vec<(String, u64)>) -> Result<()
             && is_safe_relative_path(&path)
         {
             let size = entry.metadata().map_err(io_err(&path))?.len();
-            out.push((path, size));
+            // Taking the note for the file would change the project for everybody.
+            if !git::is_pointer(&entry.path(), size) {
+                out.push((path, size));
+            }
         }
     }
     Ok(())

@@ -936,6 +936,34 @@ mod tests {
         assert!(ws.folder.version("../../project").is_err());
     }
 
+    /// Like after cloning without the videos. Saving that would delete them for everybody.
+    #[test]
+    fn files_that_git_did_not_download_leave_the_project_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Shared", ProjectKind::Vertical).unwrap();
+        let file = json!({"id": "beach", "path": "beach.mp4", "name": "beach.mp4", "kind": "video", "duration_ms": 9000, "size_bytes": 5_000_000});
+        let asset: Asset = serde_json::from_value(file).unwrap();
+        ws.add_assets(std::slice::from_ref(&asset)).unwrap();
+        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a\nsize 5000000\n";
+        std::fs::write(dir.path().join("beach.mp4"), pointer).unwrap();
+        let read = || std::fs::read_to_string(dir.path().join(PROJECT_FILE)).unwrap();
+        let before = read();
+
+        let mut ws = Workspace::open(dir.path()).unwrap();
+        assert!(ws.project().assets[0].missing);
+        assert_eq!(read(), before);
+        let error = ws.folder.asset_path(&asset).unwrap_err().to_string();
+        assert!(error.contains("git lfs pull"), "{error}");
+        // It is still known after somebody else changed the project.
+        let mut other = Workspace::open(dir.path()).unwrap();
+        let name = "Renamed".to_string();
+        other.apply(Command::RenameProject { name }).unwrap();
+        assert!(ws.reload_if_changed().unwrap());
+        assert!(ws.project().assets[0].missing);
+        assert_eq!(ws.rescan().unwrap(), []);
+        assert_eq!(read(), before.replace("Shared", "Renamed"));
+    }
+
     /// The app looks for new files while an agent edits, so nothing may be lost in between.
     #[test]
     fn simultaneous_edits_and_rescans_lose_nothing() {

@@ -26,6 +26,8 @@ mod document;
 #[cfg(feature = "native")]
 pub mod folder;
 #[cfg(feature = "native")]
+pub mod git;
+#[cfg(feature = "native")]
 mod gpu;
 #[cfg(feature = "native")]
 mod hdr;
