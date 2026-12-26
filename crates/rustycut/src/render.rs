@@ -8,7 +8,7 @@ use crate::evaluate::{
 };
 use crate::folder::Folder;
 use crate::gpu::{self, Gpu};
-use crate::hdr::Hdr;
+use crate::hdr::{Hdr, escaped};
 use crate::look::{self, KeyPlan};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
@@ -30,6 +30,8 @@ const MAX_CLIPS_PER_PIECE: usize = 4;
 const AUDIO_RATE: u32 = 48_000;
 /// Every thread keeps some pictures in memory.
 pub(crate) const DECODER_THREADS: &str = "4";
+/// The filters for colour tables round down, so they get values that are half a step higher.
+const HALF: f64 = 0.5 / 255.0;
 /// Turns transparency into a grey picture.
 const ALPHA: &str = "format=rgba,alphaextract,format=gray";
 
@@ -587,7 +589,7 @@ impl Builder<'_> {
                 chroma_key(&mut l, &plan);
             }
         }
-        self.effects(clip, max_scale, &mut l);
+        self.effects(clip, max_scale, &mut l)?;
         // Pictures that belong to this layer repeat like every other still.
         let clock = format!("trim=end_frame={count},setpts=N+{}", shown.from - first);
         let still = |l: &mut Layer, name: &str, markup: String| -> Result<String> {
@@ -906,9 +908,29 @@ impl Builder<'_> {
         Ok(path)
     }
 
-    /// The same arithmetic as the CSS filter functions.
-    fn effects(&self, clip: &Clip, max_scale: f64, chain: &mut Layer) {
+    /// The file with a look from the project.
+    pub fn lut_path(&self, asset_id: &str) -> Result<PathBuf> {
+        match self.project.asset(asset_id) {
+            Some(asset) => self.folder.asset_path(asset),
+            None => other("the file with the look is not part of the project"),
+        }
+    }
+
+    /// The same arithmetic as `Grade` in look.rs and the CSS filter functions.
+    fn effects(&self, clip: &Clip, max_scale: f64, chain: &mut Layer) -> Result<()> {
         let e = &clip.effects;
+        if e.sharpen > 0.0 {
+            // The matrix only takes whole numbers.
+            let (middle, side) = look::sharpen_kernel(e.sharpen);
+            let (m, n) = ((middle * 1000.0).round(), (side * 1000.0).round());
+            let planes =
+                |name: &str, value: &str| [0, 1, 2].map(|p| format!("{p}{name}={value}")).join(":");
+            chain.push(format!(
+                "format=gbrap,convolution={}:{},format=rgba",
+                planes("m", &format!("'0 {n} 0 {n} {m} {n} 0 {n} 0'")),
+                planes("rdiv", "0.001")
+            ));
+        }
         if let Some(curves) = look::curves(e) {
             let channel = |c: &look::Curve| {
                 format!(
@@ -921,18 +943,6 @@ impl Builder<'_> {
             };
             let [r, g, b] = [0, 1, 2].map(|i| channel(&curves[i]));
             chain.push(format!("lutrgb=r={r}:g={g}:b={b}"));
-        }
-        if e.sharpen > 0.0 {
-            // The matrix only takes whole numbers.
-            let (middle, side) = look::sharpen_kernel(e.sharpen);
-            let (m, n) = ((middle * 1000.0).round(), (side * 1000.0).round());
-            let planes =
-                |name: &str, value: &str| [0, 1, 2].map(|p| format!("{p}{name}={value}")).join(":");
-            chain.push(format!(
-                "format=gbrap,convolution={}:{},format=rgba",
-                planes("m", &format!("'0 {n} 0 {n} {m} {n} 0 {n} 0'")),
-                planes("rdiv", "0.001")
-            ));
         }
         if e.brightness != 1.0 || e.contrast != 1.0 {
             let f = format!(
@@ -948,12 +958,41 @@ impl Builder<'_> {
         if e.hue != 0.0 {
             chain.push(matrix(look::hue(e.hue)));
         }
+        let table = |name: &str, text: &dyn Fn() -> Result<String>| -> Result<String> {
+            let path = self.temp.join(format!("{}-{name}.cube", clip.id));
+            if !path.exists() {
+                std::fs::write(&path, text()?).map_err(io_err(path.display()))?;
+            }
+            Ok(escaped(&path))
+        };
+        if let Some([r, g, b]) = look::tables(e) {
+            let file = table("tables", &|| {
+                let mut text = format!("LUT_1D_SIZE {}\n", look::TABLE);
+                for ((r, g), b) in r.iter().zip(&g).zip(&b) {
+                    let [r, g, b] = [r, g, b].map(|v| v + HALF);
+                    let _ = writeln!(text, "{r:.6} {g:.6} {b:.6}");
+                }
+                Ok(text)
+            })?;
+            chain.push(format!("lut1d=file={file}:interp=linear"));
+        }
+        if !e.lut.is_empty() && e.lut_strength > 0.0 {
+            let file = table("lut", &|| {
+                let mut lut = media::read_lut(&self.lut_path(&e.lut)?)?.weaker(e.lut_strength);
+                for value in lut.colors.iter_mut().flatten() {
+                    *value += HALF as f32;
+                }
+                Ok(lut.text())
+            })?;
+            chain.push(format!("lut3d=file={file}:interp=trilinear"));
+        }
         if e.blur > 0.0 {
             chain.push(format!(
                 "gblur=sigma={}",
                 num(e.blur * self.scale * max_scale)
             ));
         }
+        Ok(())
     }
 
     fn audio(&self, range: Frames) -> Result<Graph> {

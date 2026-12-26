@@ -73,6 +73,7 @@ fn with_same_assets(ours: &Project, theirs: &Project) -> Project {
             if let ClipContent::Media(media) = &mut clip.content {
                 rename(&mut media.asset_id);
             }
+            rename(&mut clip.effects.lut);
         }
     }
     result
@@ -223,7 +224,9 @@ impl Job {
         let sequences = merged["sequences"][ITEMS].as_object().into_iter().flatten();
         let tracks = sequences.flat_map(|(_, s)| s["tracks"].as_array().into_iter().flatten());
         let clips = tracks.flat_map(|t| t["clips"].as_array().into_iter().flatten());
-        let used: BTreeSet<String> = clips.map(|c| text(&c["content"]["asset_id"])).collect();
+        let used: BTreeSet<String> = clips
+            .flat_map(|c| [&c["content"]["asset_id"], &c["effects"]["lut"]].map(text))
+            .collect();
         for id in used {
             let mut sides = [ours, theirs].into_iter();
             let asset = sides.find_map(|side| side["assets"][ITEMS].get(&id));

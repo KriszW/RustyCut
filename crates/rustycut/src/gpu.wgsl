@@ -1,4 +1,4 @@
-// The steps that draw one frame, see gpu.rs. Colours are the usual gamma-encoded values, because
+// The steps that draw one frame, see draw.rs. Colours are the usual gamma-encoded values, because
 // browsers and FFmpeg calculate with them as well. Between the steps they are premultiplied.
 //
 // "Canvas" coordinates are pixels of the finished video. The clip that is being drawn is first
@@ -44,6 +44,9 @@ struct Params {
     scratch: vec4f,
     // Direction, standard deviation, number of pixels to each side.
     blur: vec4f,
+    // x: 1 for curves and wheels. y: strength of the look from a file. z: its steps per colour.
+    // w: its slices per row.
+    grade: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -52,6 +55,8 @@ struct Params {
 @group(0) @binding(3) var t2: texture_2d<f32>;
 @group(0) @binding(4) var t3: texture_2d<f32>;
 @group(0) @binding(5) var smooth_sampler: sampler;
+@group(0) @binding(6) var tables: texture_2d<f32>;
+@group(0) @binding(7) var lut: texture_2d<f32>;
 
 @vertex
 fn everywhere(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -124,32 +129,68 @@ fn source(canvas: vec2f) -> vec4f {
     return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), 1.0);
 }
 
-fn keyed_and_toned(c: vec4f) -> vec4f {
+fn keyed(c: vec4f) -> vec4f {
     var rgb = unmultiplied(c);
     var alpha = c.a;
     if p.limit.w > 0.0 {
         alpha *= clamp((p.key.w - dot(p.key.xyz, rgb)) / p.limit.w, 0.0, 1.0);
         rgb = mix(rgb, min(rgb, vec3f(dot(p.limit.xyz, rgb))), p.dominant.xyz);
     }
-    let x = clamp(rgb * p.gain.rgb, vec3f(0.0), vec3f(1.0));
-    let rest = 1.0 - x;
-    rgb = x + p.tone.x * x * rest * rest + p.tone.y * x * x * rest;
-    rgb = p.gain.w + rgb * (1.0 - p.gain.w);
-    return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)) * alpha, alpha);
+    return vec4f(rgb * alpha, alpha);
 }
 
+// Curves and wheels: every colour has a table of its own.
+fn tabled(rgb: vec3f) -> vec3f {
+    let at = rgb * f32(textureDimensions(tables).x - 1u);
+    let low = min(vec3i(at), vec3i(i32(textureDimensions(tables).x) - 2));
+    let part = at - vec3f(low);
+    let r = mix(textureLoad(tables, vec2i(low.r, 0), 0).r, textureLoad(tables, vec2i(low.r + 1, 0), 0).r, part.r);
+    let g = mix(textureLoad(tables, vec2i(low.g, 0), 0).g, textureLoad(tables, vec2i(low.g + 1, 0), 0).g, part.g);
+    let b = mix(textureLoad(tables, vec2i(low.b, 0), 0).b, textureLoad(tables, vec2i(low.b + 1, 0), 0).b, part.b);
+    return vec3f(r, g, b);
+}
+
+// The look from a file: a mix of the eight closest entries.
+fn looked_up(rgb: vec3f) -> vec3f {
+    let steps = i32(p.grade.z);
+    let columns = i32(p.grade.w);
+    let at = rgb * f32(steps - 1);
+    let low = min(vec3i(at), vec3i(steps - 2));
+    let part = at - vec3f(low);
+    var sum = vec3f(0.0);
+    for (var i = 0; i < 8; i++) {
+        let up = vec3i(i & 1, (i >> 1u) & 1, i >> 2u);
+        let share = mix(1.0 - part, part, vec3f(up));
+        let entry = low + up;
+        let place = vec2i(entry.b % columns, entry.b / columns) * steps + entry.rg;
+        sum += share.r * share.g * share.b * textureLoad(lut, place, 0).rgb;
+    }
+    return clamp(sum, vec3f(0.0), vec3f(1.0));
+}
+
+// Everything that changes colours. `Grade` in look.rs calculates the same.
 fn colored(c: vec4f) -> vec4f {
-    var rgb = clamp(unmultiplied(c) * p.tone.z, vec3f(0.0), vec3f(1.0));
+    let x = clamp(unmultiplied(c) * p.gain.rgb, vec3f(0.0), vec3f(1.0));
+    let rest = 1.0 - x;
+    var rgb = x + p.tone.x * x * rest * rest + p.tone.y * x * x * rest;
+    rgb = clamp(p.gain.w + rgb * (1.0 - p.gain.w), vec3f(0.0), vec3f(1.0));
+    rgb = clamp(rgb * p.tone.z, vec3f(0.0), vec3f(1.0));
     rgb = clamp((rgb - 0.5) * p.tone.w + 0.5, vec3f(0.0), vec3f(1.0));
     rgb = clamp(rgb * mat3x3f(p.saturation[0].xyz, p.saturation[1].xyz, p.saturation[2].xyz), vec3f(0.0), vec3f(1.0));
     rgb = clamp(rgb * mat3x3f(p.hue[0].xyz, p.hue[1].xyz, p.hue[2].xyz), vec3f(0.0), vec3f(1.0));
+    if p.grade.x > 0.0 {
+        rgb = tabled(rgb);
+    }
+    if p.grade.y > 0.0 {
+        rgb = mix(rgb, looked_up(rgb), p.grade.y);
+    }
     return vec4f(rgb * c.a, c.a);
 }
 
 // Puts the source where it belongs. Outside of the picture its edges are repeated.
 @fragment
 fn picture(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let color = keyed_and_toned(source(position.xy * p.scratch.y - p.scratch.x));
+    let color = keyed(source(position.xy * p.scratch.y - p.scratch.x));
     if p.sharpen.z > 0.0 {
         return color;
     }

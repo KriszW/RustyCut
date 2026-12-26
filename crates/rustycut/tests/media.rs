@@ -4,6 +4,7 @@ use resvg::tiny_skia::Pixmap;
 use rustycut::clip_tools::{self, ClipTool};
 use rustycut::evaluate::layers_at;
 use rustycut::folder::Folder;
+use rustycut::lut::Lut;
 use rustycut::media::{self, Cancel};
 use rustycut::render::{self, ExportOptions};
 use rustycut::workspace::Workspace;
@@ -390,21 +391,27 @@ fn both_renderers_make_the_same_video() {
     folder.rescan(&mut p).unwrap();
     let asset = p.assets[0].id.clone();
     let moving = |kind, duration_ms| Some(Transition { kind, duration_ms });
-    let changes: [fn(&mut Clip); 8] = [
-        |c| c.transform.rotation = 20.0,
-        |c| (c.effects.blur, c.transform.y) = (18.0, 0.1),
-        |c| c.key = Some(ChromaKey::default()),
-        |c| (c.effects.sharpen, c.effects.vignette, c.effects.temperature) = (0.5, 0.7, 0.5),
-        |c| {
+    let (look, _) = add_look(&folder, &mut p);
+    let changes: [&dyn Fn(&mut Clip); 10] = [
+        &|c| c.transform.rotation = 20.0,
+        &|c| (c.effects.blur, c.transform.y) = (18.0, 0.1),
+        &|c| c.key = Some(ChromaKey::default()),
+        &|c| (c.effects.sharpen, c.effects.vignette, c.effects.temperature) = (0.5, 0.7, 0.5),
+        &|c| {
             c.mask = Some(Mask {
                 shape: ShapeKind::Heart,
                 feather: 0.2,
                 ..Default::default()
             })
         },
-        |c| (c.transform.crop_left, c.transform.flip_h, c.transform.x) = (0.3, true, -0.2),
-        |c| (c.effects.hue, c.effects.contrast, c.transform.opacity) = (90.0, 1.4, 0.7),
-        |c| (c.effects.blend, c.effects.blur) = (BlendMode::Screen, 3.0),
+        &|c| (c.transform.crop_left, c.transform.flip_h, c.transform.x) = (0.3, true, -0.2),
+        &|c| (c.effects.hue, c.effects.contrast, c.transform.opacity) = (90.0, 1.4, 0.7),
+        &|c| (c.effects.blend, c.effects.blur) = (BlendMode::Screen, 3.0),
+        &|c| {
+            c.effects.curves.master = vec![[0.0, 0.1], [0.5, 0.3], [1.0, 1.0]];
+            c.effects.wheels.gamma = [0.4, 0.0, -0.3];
+        },
+        &|c| (c.effects.lut, c.effects.lut_strength) = (look.clone(), 0.7),
     ];
     let kinds = [
         TransitionKind::SlideLeft,
@@ -412,7 +419,7 @@ fn both_renderers_make_the_same_video() {
         TransitionKind::Circle,
         TransitionKind::Pop,
     ];
-    for (i, change) in changes.into_iter().enumerate() {
+    for (i, change) in changes.iter().enumerate() {
         let start = i as Ms * 700;
         add(&mut p, 0, media_clip(&asset, start, 700, 300, 1.0));
         let mut clip = media_clip(&asset, start, 700, 1000, 1.5);
@@ -450,7 +457,7 @@ fn both_renderers_make_the_same_video() {
     let (drawn, filtered) = (pixels(&drawn), pixels(&filtered));
     assert_eq!(
         (drawn.len(), filtered.len()),
-        (168 * 80 * 45 * 3, drawn.len())
+        (210 * 80 * 45 * 3, drawn.len())
     );
     for (n, (a, b)) in drawn
         .chunks(80 * 45 * 3)
@@ -1051,11 +1058,31 @@ fn effects_follow_the_css_filter_formulas() {
     }
 }
 
+/// Writes a look that swaps colours and changes their brightness, and returns its id.
+fn add_look(folder: &Folder, p: &mut Project) -> (String, Lut) {
+    let lut = Lut::from_fn(17, |[r, g, b]| [b * b, r, 1.0 - g * 0.6]);
+    std::fs::write(folder.root().join("My look.CUBE"), lut.text()).unwrap();
+    folder.rescan(p).unwrap();
+    let asset = p.assets.iter().find(|a| a.kind == AssetKind::Lut).unwrap();
+    assert_eq!(asset.name, "My look.CUBE");
+    (asset.id.clone(), lut)
+}
+
+/// The export has to do the same with colours as `Grade`, which the preview uses.
 #[test]
-fn colour_curves_match_the_preview() {
+fn colours_change_as_calculated() {
     let (_dir, folder, mut p) = project();
-    let mut clip = rect(0, 1000, "#c86432", 320.0, 180.0);
-    clip.effects = Effects {
+    let colors = ["#c86432", "#1e2850", "#f0e6d2", "#5ab43c", "#808080"];
+    for (i, color) in colors.iter().enumerate() {
+        let mut patch = rect(0, 1000, color, 60.0, 180.0);
+        patch.transform.x = (i as f64 - 2.0) * 0.2;
+        p.sequences[0]
+            .tracks
+            .insert(0, Track::new("Patch", TrackKind::Visual));
+        add(&mut p, 0, patch);
+    }
+    let (id, lut) = add_look(&folder, &mut p);
+    let old = Effects {
         temperature: 0.6,
         tint: -0.4,
         shadows: 0.7,
@@ -1063,12 +1090,65 @@ fn colour_curves_match_the_preview() {
         fade: 0.5,
         ..Default::default()
     };
-    let curves = look::curves(&clip.effects).unwrap();
-    let want = [(200, 0), (100, 1), (50, 2)]
-        .map(|(v, i)| (curves[i].at(v as f64 / 255.0) * 255.0).round() as i32);
-    add(&mut p, 0, clip);
-    let got = rgb(&frame(&folder, &p, 100), 160, 90);
-    assert!(close(got, want, 3), "{got:?}, expected {want:?}");
+    let curves = Curves {
+        master: vec![[0.0, 0.0], [0.25, 0.1], [0.75, 0.9], [1.0, 1.0]],
+        red: vec![[0.1, 0.0], [0.9, 1.0]],
+        blue: vec![[0.0, 1.0], [1.0, 0.0]],
+        ..Default::default()
+    };
+    let wheels = Wheels {
+        lift: [-0.3, 0.1, 0.8],
+        gamma: [0.3, -0.5, 0.0],
+        gain: [0.4, 0.0, -0.6],
+    };
+    let cases = [
+        old.clone(),
+        Effects {
+            curves: curves.clone(),
+            ..Default::default()
+        },
+        Effects {
+            wheels: wheels.clone(),
+            ..Default::default()
+        },
+        Effects {
+            lut: id.clone(),
+            ..Default::default()
+        },
+        Effects {
+            brightness: 1.1,
+            contrast: 1.2,
+            saturation: 1.3,
+            hue: 20.0,
+            curves,
+            wheels,
+            lut: id,
+            lut_strength: 0.4,
+            ..old
+        },
+    ];
+    for (n, effects) in cases.into_iter().enumerate() {
+        for track in &mut p.sequences[0].tracks[..colors.len()] {
+            track.clips[0].effects = effects.clone();
+        }
+        let picture = frame(&folder, &p.clone().checked().unwrap(), 100);
+        for (i, color) in colors.iter().enumerate() {
+            let graded = look::Grade::new(&effects).at(look::rgb(color).unwrap());
+            let mut want = graded;
+            if !effects.lut.is_empty() {
+                let full = lut.at(graded.map(|v| v as f32));
+                want = [0, 1, 2]
+                    .map(|c| graded[c] + (full[c] as f64 - graded[c]) * effects.lut_strength);
+            }
+            let want = want.map(|v| (v * 255.0).round() as i32);
+            let got = rgb(&picture, 32 + 64 * i as u32, 90);
+            // FFmpeg rounds after each of the up to nine changes.
+            assert!(
+                close(got, want, 5),
+                "case {n}, {color}: {got:?}, expected {want:?}"
+            );
+        }
+    }
 }
 
 #[test]

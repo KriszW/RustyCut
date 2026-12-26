@@ -6,8 +6,10 @@
 
 pub mod arrange;
 pub mod command;
+pub mod draw;
 pub mod evaluate;
 pub mod look;
+pub mod lut;
 pub mod model;
 pub mod replica;
 pub mod skills;

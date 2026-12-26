@@ -1,6 +1,7 @@
 //! Runs FFmpeg and FFprobe as separate programs.
 
 use crate::hdr::Hdr;
+use crate::lut::Lut;
 use crate::model::*;
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -376,7 +377,7 @@ pub fn run_with_progress(
 /// Endings of the files that belong to a project.
 pub const EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "mts", "m2ts", "mpg", "mpeg", "mp3", "wav", "m4a",
-    "aac", "flac", "ogg", "opus", "png", "jpg", "jpeg", "webp", "bmp",
+    "aac", "flac", "ogg", "opus", "png", "jpg", "jpeg", "webp", "bmp", "cube",
 ];
 const IMAGES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 
@@ -390,8 +391,36 @@ pub fn is_media_file(path: &Path) -> bool {
     has_extension(path, EXTENSIONS)
 }
 
+/// Reads a file with a finished look.
+pub fn read_lut(path: &Path) -> Result<Lut> {
+    let text = std::fs::read_to_string(path).map_err(io_err(path.display()))?;
+    Lut::parse(&text).map_err(|e| Error::Other(format!("{}: {e}", path.display())))
+}
+
 /// Reads the details of a media file. `relative` is the path stored in the project.
 pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
+    let name = || {
+        let name = file.file_name().and_then(OsStr::to_str);
+        name.unwrap_or(relative).chars().take(200).collect()
+    };
+    if has_extension(file, &["cube"]) {
+        read_lut(file)?;
+        let size = std::fs::metadata(file).map_err(io_err(file.display()))?;
+        return Ok(Asset {
+            id: String::new(),
+            name: name(),
+            path: relative.into(),
+            kind: AssetKind::Lut,
+            duration_ms: 0,
+            width: 0,
+            height: 0,
+            has_audio: false,
+            size_bytes: size.len(),
+            color_space: String::new(),
+            transfer: String::new(),
+            missing: false,
+        });
+    }
     let mut c = command("ffprobe", "RUSTYCUT_FFPROBE");
     c.args([
         "-v",
@@ -451,13 +480,7 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
     }
     Ok(Asset {
         id: String::new(),
-        name: file
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or(relative)
-            .chars()
-            .take(200)
-            .collect(),
+        name: name(),
         path: relative.to_string(),
         kind,
         duration_ms: if kind == AssetKind::Image {

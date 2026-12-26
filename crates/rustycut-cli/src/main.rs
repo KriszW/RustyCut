@@ -12,7 +12,7 @@ use rustycut::media::{Cancel, Error, Result};
 use rustycut::render::{self, Encoder, ExportOptions, Format, Quality, Renderer};
 use rustycut::smart::{ReelOptions, SmartEditOptions};
 use rustycut::workspace::Workspace;
-use rustycut::{Asset, Command as Edit, Ms, ProjectKind, mcp, media, transcribe};
+use rustycut::{Asset, AssetKind, Command as Edit, Ms, ProjectKind, mcp, media, transcribe};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -349,11 +349,12 @@ fn run(command: Cmd) -> Result<()> {
             waveform,
         } => {
             let asset: Asset = media::probe(&file, "file")?;
-            if asset.kind != rustycut::AssetKind::Audio {
+            let kind = asset.kind;
+            if matches!(kind, AssetKind::Video | AssetKind::Image) {
                 let at = (asset.duration_ms / 10).min(1000);
                 media::thumbnail(&file, &asset, at, 180, &thumbnail)?;
             }
-            if asset.kind != rustycut::AssetKind::Image {
+            if matches!(kind, AssetKind::Video | AssetKind::Audio) {
                 media::proxy(&file, &asset, &proxy, &Cancel::default())?;
             }
             if asset.has_audio {

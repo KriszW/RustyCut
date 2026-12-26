@@ -43,6 +43,7 @@ MEDIA_TYPES = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".cube": "text/plain",
     ".bmp": "image/bmp",
 }
 

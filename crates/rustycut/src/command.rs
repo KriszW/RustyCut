@@ -33,6 +33,7 @@ fn invalid<T>(message: impl Into<String>) -> Result<T> {
 const MAX_BATCH: usize = 5_000;
 const MAX_TEXT: usize = 2_000;
 const MAX_MARKERS: usize = 2_000;
+const MAX_CURVE_POINTS: usize = 16;
 const MAX_DURATION: Ms = 24 * 60 * 60 * 1000;
 /// Container durations are rounded, so allow clips to run slightly past the reported end.
 const SOURCE_SLACK_MS: f64 = 60.0;
@@ -381,7 +382,7 @@ impl Project {
                     .iter()
                     .flat_map(|s| &s.tracks)
                     .flat_map(|t| &t.clips)
-                    .filter(|c| c.media().is_some_and(|m| m.asset_id == *asset_id))
+                    .filter(|c| c.uses(asset_id))
                     .count();
                 if used > 0 {
                     return invalid(format!(
@@ -992,6 +993,21 @@ impl Project {
         range("fade", e.fade, 0.0, 1.0)?;
         range("sharpen", e.sharpen, 0.0, 1.0)?;
         range("vignette", e.vignette, 0.0, 1.0)?;
+        range("lut_strength", e.lut_strength, 0.0, 1.0)?;
+        for v in [e.wheels.lift, e.wheels.gamma, e.wheels.gain].concat() {
+            range("a colour wheel", v, -1.0, 1.0)?;
+        }
+        let c = &e.curves;
+        for points in [&c.master, &c.red, &c.green, &c.blue] {
+            check_curve(points)?;
+        }
+        if !e.lut.is_empty() {
+            let asset = self.asset(&e.lut);
+            let asset = asset.ok_or_else(|| EditError::NotFound("asset", e.lut.clone()))?;
+            if asset.kind != AssetKind::Lut {
+                return invalid(format!("{} is not a .cube file", asset.name));
+            }
+        }
         if let Some(key) = &clip.key {
             check_color("key colour", &key.color, false)?;
             range("tolerance", key.tolerance, 0.0, 1.0)?;
@@ -1097,6 +1113,12 @@ impl Project {
         if source == Source::Trust {
             return Ok(());
         }
+        if asset.kind == AssetKind::Lut {
+            return invalid(format!(
+                "{} is a look for other clips; set it as their lut",
+                asset.name
+            ));
+        }
         if track == TrackKind::Audio && !asset.has_audio {
             return invalid(format!("{} has no sound", asset.name));
         }
@@ -1164,6 +1186,21 @@ fn range(name: &str, v: f64, min: f64, max: f64) -> Result<()> {
     } else {
         invalid(format!("{name} must be between {min} and {max}"))
     }
+}
+
+fn check_curve(points: &[[f64; 2]]) -> Result<()> {
+    if points.len() > MAX_CURVE_POINTS {
+        return invalid(format!(
+            "a curve can have at most {MAX_CURVE_POINTS} points"
+        ));
+    }
+    for v in points.iter().flatten() {
+        range("a point of a curve", *v, 0.0, 1.0)?;
+    }
+    if points.windows(2).any(|p| p[1][0] - p[0][0] < 0.001) {
+        return invalid("the points of a curve must be sorted and not above each other");
+    }
+    Ok(())
 }
 
 fn check_id(id: &str) -> Result<()> {

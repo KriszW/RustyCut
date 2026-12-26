@@ -161,7 +161,7 @@ fn compress(light: f64) -> f64 {
 }
 
 /// Paths contain characters that mean something in a description of filters.
-fn escaped(path: &std::path::Path) -> String {
+pub(crate) fn escaped(path: &std::path::Path) -> String {
     let mut text = path.to_string_lossy().replace('\\', "/");
     // Once for the settings of the filter and once for the list of filters.
     for special in [&[':', '\''][..], &['\\', '\'', '[', ']', ',', ';']] {

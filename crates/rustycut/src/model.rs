@@ -85,6 +85,8 @@ pub enum AssetKind {
     Video,
     Audio,
     Image,
+    /// A .cube file with a finished look for other clips.
+    Lut,
 }
 
 /// A media file inside the project folder.
@@ -369,9 +371,51 @@ patchable! {
         sharpen: f64 = 0.0,
         /// 0 to 1. Darkens the corners.
         vignette: f64 = 0.0,
+        /// Exact brightness curves. They are applied after everything above.
+        curves: Curves = Curves::default(),
+        /// Gives dark, middle and bright parts a colour of their own.
+        wheels: Wheels = Wheels::default(),
+        /// Id of a .cube file in the project with a finished look (LUT). Empty for none.
+        lut: String = String::new(),
+        /// 0 to 1. How much of the look of that file is used.
+        lut_strength: f64 = 1.0,
         /// How the clip mixes with what is underneath it.
         blend: BlendMode = BlendMode::Normal,
     }
+}
+
+/// Points of brightness curves as [before, after], both from 0 to 1 and sorted. Without points a
+/// curve changes nothing. Before its first and after its last point it is flat, so it usually needs
+/// points at 0 and 1. For more contrast: [[0, 0], [0.25, 0.18], [0.75, 0.82], [1, 1]].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Curves {
+    /// Used for all three colours, before their own curves.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub master: Vec<[f64; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub red: Vec<[f64; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub green: Vec<[f64; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blue: Vec<[f64; 2]>,
+}
+
+/// Change of red, green and blue, each -1 to 1. The same value for all three only changes the
+/// brightness. Warm light is [0.2, 0.05, -0.2].
+pub type Wheel = [f64; 3];
+
+/// The three colour wheels of colourists. Teal shadows and warm highlights are lift
+/// [-0.1, 0.02, 0.1] and gain [0.1, 0.02, -0.1].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Wheels {
+    /// The dark parts.
+    pub lift: Wheel,
+    /// The middle.
+    pub gamma: Wheel,
+    /// The bright parts.
+    pub gain: Wheel,
 }
 
 patchable! {
@@ -735,6 +779,11 @@ impl Clip {
 
     pub fn end_ms(&self) -> Ms {
         self.start_ms + self.duration_ms
+    }
+
+    /// Whether the clip shows a file or gets its look from it.
+    pub fn uses(&self, asset_id: &str) -> bool {
+        self.effects.lut == asset_id || self.media().is_some_and(|m| m.asset_id == asset_id)
     }
 
     pub fn media(&self) -> Option<&MediaProps> {
