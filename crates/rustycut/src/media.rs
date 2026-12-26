@@ -564,7 +564,9 @@ pub fn proxy(source: &Path, asset: &Asset, target: &Path, cancel: &Cancel) -> Re
             Some(hdr) => format!("{},scale=out_color_matrix=bt709", hdr.filters(size)?),
             None => format!("scale={size}:in_color_matrix={matrix}:out_color_matrix=bt709"),
         };
-        c.args(["-vf", &format!("{filter},format=yuv420p")]);
+        // Browsers only believe what a video says about its colours if it says everything.
+        let colors = "setparams=color_primaries=bt709:color_trc=bt709";
+        c.args(["-vf", &format!("{filter},format=yuv420p,{colors}")]);
         c.args([
             "-c:v",
             "libx264",

@@ -89,6 +89,17 @@ pub enum AssetKind {
     Lut,
 }
 
+impl AssetKind {
+    /// Whether the preview uses a smaller copy.
+    pub fn is_converted(self) -> bool {
+        matches!(self, AssetKind::Video | AssetKind::Audio)
+    }
+
+    pub fn is_visible(self) -> bool {
+        matches!(self, AssetKind::Video | AssetKind::Image)
+    }
+}
+
 /// A media file inside the project folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct Asset {

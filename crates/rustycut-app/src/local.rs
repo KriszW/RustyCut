@@ -338,7 +338,7 @@ pub async fn media(app: AppHandle, asset_id: String) -> Reply<Media> {
             .ok_or("this file is not part of the project")?;
         let original = ws.folder.asset_path(&asset).map_err(text)?;
         let thumbnail = match asset.kind {
-            AssetKind::Audio => None,
+            AssetKind::Audio | AssetKind::Lut => None,
             _ => ws
                 .folder
                 .thumbnail(&asset, (asset.duration_ms / 10).min(1000))

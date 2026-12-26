@@ -802,6 +802,9 @@ fn preview_copies_have_the_colours_of_the_export() {
     let asset = p.assets[0].clone();
     assert!(media::is_untagged_hd(&asset), "{asset:?}");
     let proxy = folder.proxy(&asset, &Cancel::default()).unwrap();
+    // Without this, browsers guess how the colours are stored.
+    let copy = media::probe(&proxy, "copy.mp4").unwrap();
+    assert_eq!((&*copy.color_space, &*copy.transfer), ("bt709", "bt709"));
     add(&mut p, 0, media_clip(&asset.id, 0, 400, 0, 1.0));
     let exported = rgb(&frame(&folder, &p, 0), 160, 90);
     let preview = frame_colors(&proxy)[3];

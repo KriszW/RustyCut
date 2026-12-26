@@ -213,7 +213,7 @@ async def serve_media(
             file, media_type = cache / f"{asset_id}-thumbnail.jpg", "image/jpeg"
         case "waveform":
             file, media_type = cache / f"{asset_id}-waveform", "application/octet-stream"
-        case "proxy" if media.kind != "image":
+        case "proxy" if media.kind in ("video", "audio"):
             file, media_type = cache / f"{asset_id}-proxy.mp4", "video/mp4"
         case _:
             file, media_type = original

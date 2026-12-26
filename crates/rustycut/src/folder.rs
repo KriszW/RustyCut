@@ -318,12 +318,18 @@ impl Folder {
     }
 
     fn proxy_path(&self, asset: &Asset) -> Result<PathBuf> {
-        self.cache_path(&format!("{}-proxy.mp4", Self::picture_key(asset)))
+        // Browsers showed those of small videos with the wrong colours.
+        let kind = if asset.kind == AssetKind::Video && asset.height < 720 {
+            "-tagged"
+        } else {
+            ""
+        };
+        self.cache_path(&format!("{}{kind}-proxy.mp4", Self::picture_key(asset)))
     }
 
     /// The preview copy, if it has been created already.
     pub fn existing_proxy(&self, asset: &Asset) -> Option<PathBuf> {
-        if asset.kind == AssetKind::Image {
+        if !asset.kind.is_converted() {
             return self.asset_path(asset).ok();
         }
         self.proxy_path(asset).ok().filter(|p| p.is_file())
@@ -331,7 +337,7 @@ impl Folder {
 
     /// Path of a small playable copy for the preview, created on first use.
     pub fn proxy(&self, asset: &Asset, cancel: &Cancel) -> Result<PathBuf> {
-        if asset.kind == AssetKind::Image {
+        if !asset.kind.is_converted() {
             return self.asset_path(asset);
         }
         let path = self.proxy_path(asset)?;
