@@ -14,7 +14,7 @@ use crate::look;
 use crate::lut::Lut;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
-use crate::render::{Builder, DECODER_THREADS, Frames, frame_at, rasterise, video_start};
+use crate::render::{Builder, DECODER_THREADS, Frames, frame_at, rasterise, retimed, video_start};
 use crate::svg;
 use resvg::tiny_skia::Pixmap;
 use std::io::{BufRead, BufReader, Read};
@@ -552,9 +552,15 @@ impl Preparation<'_> {
         // Afterwards the last picture stays.
         let end = frame_at(self.clip.duration_ms, self.fps) + self.first;
         let count = (end.min(self.shown.to) - self.shown.from).max(1);
+        // Under a transition only the last picture is needed.
+        let last = self.clip.duration_ms as f64 / 1000.0 - 1.0 / fps;
+        let local = ((self.shown.from - self.first) as f64 / fps)
+            .min(last)
+            .max(0.0);
         let mut filter = format!(
-            "setpts=(PTS-{}/TB)/{},fps={}:start_time=0,trim=end_frame={count}",
-            start.early, media.speed, self.fps
+            "setpts={},fps={}:start_time=0,trim=end_frame={count}",
+            retimed(&self.clip, local, start.early),
+            self.fps
         );
         if let Some(hdr) = Hdr::of(asset) {
             let colors = hdr.filters("")?;

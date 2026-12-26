@@ -1,6 +1,7 @@
 //! Every edit is a [`Command`]. Applying one is deterministic and returns the command that undoes
 //! it, which is what makes undo, collaboration and AI editing share a single code path.
 
+use crate::evaluate::played;
 use crate::look::KeyPlan;
 use crate::model::*;
 use crate::skills::{self, Skill};
@@ -837,9 +838,14 @@ impl Project {
         let kind = self.sequences[s].tracks[t].kind;
         let mut clip = self.sequences[s].tracks[t].clips[c].clone();
         let old_duration = clip.duration_ms;
+        let speeds = |k: &Keyframe| k.property == KeyframeProperty::Speed;
+        let has_ramp = clip.keyframes.iter().any(speeds);
         let ClipContent::Media(media) = &mut clip.content else {
             return invalid("only video and audio clips have a speed");
         };
+        if has_ramp {
+            return invalid("the speed of this clip has keyframes; remove those first");
+        }
         let old_speed = std::mem::replace(&mut media.speed, speed);
         clip.duration_ms = duration
             .unwrap_or_else(|| (old_duration as f64 * old_speed / speed).round() as Ms)
@@ -1071,6 +1077,7 @@ impl Project {
                 }
                 KeyframeProperty::Opacity => range("keyframe opacity", k.value, 0.0, 1.0)?,
                 KeyframeProperty::Volume => range("keyframe volume", k.value, 0.0, 2.0)?,
+                KeyframeProperty::Speed => range("keyframe speed", k.value, 0.1, 10.0)?,
                 KeyframeProperty::Brightness
                 | KeyframeProperty::Contrast
                 | KeyframeProperty::Saturation => range("keyframe colour", k.value, 0.0, 2.0)?,
@@ -1151,7 +1158,7 @@ impl Project {
             return invalid(format!("{} belongs on an audio track", asset.name));
         }
         if asset.kind != AssetKind::Image {
-            let end = m.source_in_ms as f64 + clip.duration_ms as f64 * m.speed;
+            let end = m.source_in_ms as f64 + played(clip, clip.duration_ms as f64);
             if end > asset.duration_ms as f64 + SOURCE_SLACK_MS {
                 return invalid(format!(
                     "the clip needs {} ms of {} but the file is only {} ms long",
@@ -1171,8 +1178,9 @@ fn swap<T: Clone>(slot: &mut T, new: &Option<T>) -> Option<T> {
 
 /// Moves the source position and keyframes when the start of a clip moves by `delta` ms.
 fn shift_source(clip: &mut Clip, delta: Ms) {
+    let skipped = played(clip, delta as f64).round() as Ms;
     if let ClipContent::Media(m) = &mut clip.content {
-        m.source_in_ms += (delta as f64 * m.speed).round() as Ms;
+        m.source_in_ms += skipped;
     }
     for k in &mut clip.keyframes {
         k.at_ms -= delta;

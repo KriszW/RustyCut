@@ -4,7 +4,7 @@
 //! few source files are open at once, and the pieces are joined without re-encoding.
 
 use crate::evaluate::{
-    self, effective_exit, effective_transition, movement, natural_size, tail_ms,
+    self, effective_exit, effective_transition, movement, natural_size, played, tail_ms,
 };
 use crate::folder::Folder;
 use crate::gpu::{self, Gpu};
@@ -12,7 +12,7 @@ use crate::hdr::{Hdr, escaped};
 use crate::look::{self, KeyPlan};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
-use crate::svg;
+use crate::{stretch, svg};
 use resvg::{tiny_skia, usvg};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use std::thread::ScopedJoinHandle;
 
 /// Every open video needs about 150 MB.
 const MAX_CLIPS_PER_PIECE: usize = 4;
-const AUDIO_RATE: u32 = 48_000;
+const AUDIO_RATE: u32 = stretch::RATE;
 /// Every thread keeps some pictures in memory.
 pub(crate) const DECODER_THREADS: &str = "4";
 /// The filters for colour tables round down, so they get values that are half a step higher.
@@ -283,12 +283,57 @@ pub(crate) fn video_start(clip: &Clip, media: &MediaProps, local: f64, fps: f64)
     let clip_end = clip.duration_ms as f64 / 1000.0;
     // Under a transition only the last frame is needed.
     let from = local.min(clip_end - 1.0 / fps).max(0.0);
-    let source = media.source_in_ms as f64 / 1000.0 + from * media.speed;
+    let position = |local: f64| played(clip, local * 1000.0) / 1000.0;
+    let source = media.source_in_ms as f64 / 1000.0 + position(from);
     VideoStart {
         source,
         early: source.min(0.5),
-        length: (clip_end - from + 1.0 / fps) * media.speed,
+        length: position(clip_end + 1.0 / fps) - position(from),
     }
+}
+
+/// When a picture of a video is shown, in units of its time base, as an expression of `PTS`.
+/// `start` is the time in the stream that belongs to `local`, both in seconds.
+pub(crate) fn retimed(clip: &Clip, local: f64, start: f64) -> String {
+    let keys = clip.keyframes.iter();
+    let keys: Vec<f64> = keys
+        .filter(|k| k.property == KeyframeProperty::Speed)
+        .map(|k| k.at_ms as f64)
+        .collect();
+    if keys.is_empty() {
+        let speed = evaluate::speed_at(clip, 0.0);
+        return format!("(PTS-{}/TB)/{}", num(start), num(speed));
+    }
+    // Short straight lines are close enough to any curve.
+    let steps = (300 / keys.len()).clamp(1, 24);
+    let mut moments = vec![0.0, clip.duration_ms as f64];
+    for pair in keys.windows(2) {
+        let part = (pair[1] - pair[0]) / steps as f64;
+        moments.extend((0..=steps).map(|i| pair[0] + part * i as f64));
+    }
+    moments.sort_by(f64::total_cmp);
+    moments.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    let first = played(clip, local * 1000.0);
+    let place = |ms: f64| {
+        let source = (played(clip, ms) - first) / 1000.0;
+        (source, ms / 1000.0 - local)
+    };
+    let mut parts: Vec<(f64, String)> = moments
+        .windows(2)
+        .map(|pair| {
+            let ((from, a), (to, b)) = (place(pair[0]), place(pair[1]));
+            let slope = (b - a) / (to - from);
+            (
+                to,
+                format!("{}+(ld(0)-{})*{}", num(a), num(from), num(slope)),
+            )
+        })
+        .collect();
+    if let Some(last) = parts.last_mut() {
+        last.0 = f64::MAX;
+    }
+    let line = choose(&parts, "ld(0)");
+    format!("'(st(0,PTS*TB-{})*0+{line})/TB'", num(start))
 }
 
 /// Writes a number without exponent notation, which FFmpeg expressions do not accept.
@@ -477,11 +522,10 @@ impl Builder<'_> {
                         "-i".into(),
                         path,
                     ]);
-                    l.push(format!(
-                        "setpts=(PTS-{}/TB)/{}",
-                        num(offset + early),
-                        num(m.speed)
-                    ));
+                    // Under a transition only the last picture is needed.
+                    let last = clip.duration_ms as f64 / 1000.0 - 1.0 / fps;
+                    let local = local_start.min(last).max(0.0);
+                    l.push(format!("setpts={}", retimed(clip, local, offset + early)));
                     untagged_hd = media::is_untagged_hd(asset);
                     hdr = Hdr::of(asset);
                     can_be_transparent = false;
@@ -1217,24 +1261,33 @@ impl Builder<'_> {
                 }
                 let local = a - start;
                 let input = g.inputs.len();
-                g.inputs.push(vec![
-                    "-ss".into(),
-                    num(m.source_in_ms as f64 / 1000.0 + local * m.speed),
-                    "-t".into(),
-                    num((b - a) * m.speed + 0.1),
-                    "-format_whitelist".into(),
-                    media::FORMATS.into(),
-                    "-i".into(),
-                    self.folder
-                        .asset_path(asset)?
-                        .to_string_lossy()
-                        .into_owned(),
-                ]);
+                let path = self.folder.asset_path(asset)?;
+                let changes = |k: &Keyframe| k.property == KeyframeProperty::Speed;
+                let changes = clip.keyframes.iter().any(changes);
+                g.inputs.push(if changes {
+                    let sound = self.stretched(clip, &path, local, b - start)?;
+                    let rate = AUDIO_RATE.to_string();
+                    let format = ["-f", "f32le", "-ar", &rate, "-ac", "2", "-i"];
+                    let mut input = format.map(String::from).to_vec();
+                    input.push(sound.to_string_lossy().into_owned());
+                    input
+                } else {
+                    vec![
+                        "-ss".into(),
+                        num(m.source_in_ms as f64 / 1000.0 + local * m.speed),
+                        "-t".into(),
+                        num((b - a) * m.speed + 0.1),
+                        "-format_whitelist".into(),
+                        media::FORMATS.into(),
+                        "-i".into(),
+                        path.to_string_lossy().into_owned(),
+                    ]
+                });
                 let mut chain = vec![
                     format!("aresample={AUDIO_RATE}:first_pts=0"),
                     "aformat=sample_fmts=fltp:channel_layouts=stereo".to_string(),
                 ];
-                let mut speed = m.speed;
+                let mut speed = if changes { 1.0 } else { m.speed };
                 while speed < 0.5 {
                     chain.push("atempo=0.5".into());
                     speed /= 0.5;
@@ -1269,6 +1322,36 @@ impl Builder<'_> {
             );
         }
         Ok(g)
+    }
+
+    /// The sound of a clip whose speed changes, written to a file. Both times are in seconds from the
+    /// start of the clip.
+    fn stretched(&self, clip: &Clip, source: &Path, from: f64, to: f64) -> Result<PathBuf> {
+        let position = |t: f64| played(clip, t * 1000.0) / 1000.0;
+        let in_file = clip.media().map_or(0.0, |m| m.source_in_ms as f64 / 1000.0);
+        let start = in_file + position(from);
+        // A little of what comes before and after it is needed as well.
+        let early = start.min(0.1);
+        let path = self
+            .temp
+            .join(format!("{}-{:.0}.pcm", clip.id, from * 1000.0));
+        let mut c = media::ffmpeg();
+        c.args(["-ss", &num(start - early)])
+            .args(["-t", &num(position(to) - position(from) + early + 0.1)])
+            .args(media::input(source))
+            .args(["-map", "0:a:0", "-ar", &AUDIO_RATE.to_string(), "-ac", "2"])
+            .args(["-f", "f32le", "pipe:1"]);
+        media::read_from(&mut c, |mut sound| {
+            let file = std::fs::File::create(&path).map_err(io_err(path.display()))?;
+            let length = ((to - from) * AUDIO_RATE as f64).round() as usize;
+            let source_at = |t: f64| position(from + t) - position(from) + early;
+            let result = stretch::stretch(&mut sound, length, source_at, file);
+            result.map_err(io_err(path.display()))?;
+            // FFmpeg would complain if nobody took the rest.
+            let rest = std::io::copy(&mut sound, &mut std::io::sink());
+            rest.map(|_| ()).map_err(io_err("reading sound"))
+        })?;
+        Ok(path)
     }
 
     /// Splits the timeline so that each piece needs only a few source files.

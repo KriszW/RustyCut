@@ -5,7 +5,7 @@
 use crate::analysis::Span;
 use crate::arrange;
 use crate::command::Command;
-use crate::evaluate::{animated, effects_at, natural_size};
+use crate::evaluate::{animated, effects_at, local_at, natural_size, played, speed_at};
 use crate::folder::Folder;
 use crate::hdr::Hdr;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
@@ -213,10 +213,14 @@ pub fn run(
             s.sound("normalised", "loudnorm=I=-16:TP=-1.5", &mut progress)
         }
         ClipTool::SmoothSlowMotion { .. } => {
-            if media.speed >= 1.0 {
+            let moments = (0..=200).map(|i| clip.duration_ms as f64 * i as f64 / 200.0);
+            let slowest = moments
+                .map(|at| speed_at(clip, at))
+                .fold(f64::MAX, f64::min);
+            if slowest >= 1.0 {
                 return other("lower the speed of the clip first");
             }
-            let fps = (seq.fps as f64 / media.speed).min(240.0);
+            let fps = (seq.fps as f64 / slowest).min(240.0);
             let filter = format!("minterpolate=fps={fps:.3}:mi_mode=mci:mc_mode=aobmc:vsbmc=1");
             s.convert("smooth", Some(&filter), None, &mut progress)
         }
@@ -242,7 +246,7 @@ impl Subject<'_> {
 
     /// The part of the source file that the clip shows.
     fn used(&self) -> Span {
-        let length = (self.clip.duration_ms as f64 * self.media.speed).round() as Ms;
+        let length = played(self.clip, self.clip.duration_ms as f64).round() as Ms;
         Span {
             start: self.media.source_in_ms,
             end: self.media.source_in_ms + length,
@@ -467,7 +471,7 @@ impl Subject<'_> {
             return other("the length must be between 100 and 600000 ms");
         }
         let local = at_ms - clip.start_ms;
-        let source = self.media.source_in_ms + (local as f64 * self.media.speed) as Ms;
+        let source = self.media.source_in_ms + played(self.clip, local as f64) as Ms;
         let temp = self.folder.temp_dir()?;
         let file = temp.path().join("frame.png");
         // The last picture up to this moment. Asking for the first one after it would find nothing
@@ -750,7 +754,7 @@ impl Subject<'_> {
 }
 
 fn to_timeline(clip: &Clip, media: &MediaProps, source_ms: Ms) -> Ms {
-    clip.start_ms + ((source_ms - media.source_in_ms) as f64 / media.speed).round() as Ms
+    clip.start_ms + local_at(clip, (source_ms - media.source_in_ms) as f64).round() as Ms
 }
 
 /// Volume keyframes that are low during the given parts of the timeline.

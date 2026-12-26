@@ -53,6 +53,8 @@ pub mod smart;
 #[cfg(feature = "native")]
 mod speaker;
 #[cfg(feature = "native")]
+mod stretch;
+#[cfg(feature = "native")]
 pub mod transcribe;
 #[cfg(feature = "native")]
 pub mod workspace;

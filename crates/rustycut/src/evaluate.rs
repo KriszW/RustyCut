@@ -145,6 +145,89 @@ impl Easing {
             Easing::Hold => 0.0,
         }
     }
+
+    /// The area under [`Easing::at`] from 0 to `p`, give or take a constant.
+    fn sum(self, p: f64) -> f64 {
+        match self {
+            Easing::Linear => p * p / 2.0,
+            Easing::EaseInOut => p.powi(3) - p.powi(4) / 2.0,
+            Easing::EaseIn => p.powi(3) / 3.0,
+            Easing::EaseOut => p * p - p.powi(3) / 3.0,
+            Easing::Back => p + 2.7 / 4.0 * (p - 1.0).powi(4) + 1.7 / 3.0 * (p - 1.0).powi(3),
+            Easing::Hold => 0.0,
+        }
+    }
+}
+
+/// How fast a clip plays at a moment.
+pub fn speed_at(clip: &Clip, local_ms: f64) -> f64 {
+    animated(clip, KeyframeProperty::Speed, local_ms)
+}
+
+/// How many milliseconds of the file a clip plays from its start until `local_ms`. It is the area
+/// under the curve of its speed. Before the start it is negative.
+pub fn played(clip: &Clip, local_ms: f64) -> f64 {
+    if local_ms < 0.0 {
+        return -area(clip, local_ms, 0.0);
+    }
+    area(clip, 0.0, local_ms)
+}
+
+/// The other way round: when a clip has played so much of the file.
+pub fn local_at(clip: &Clip, played_ms: f64) -> f64 {
+    let keys = clip.keyframes.iter();
+    if !keys.clone().any(|k| k.property == KeyframeProperty::Speed) {
+        return played_ms / clip.media().map_or(1.0, |m| m.speed);
+    }
+    // The speed is between 0.1 and 10.
+    let ends = (played_ms * 10.0, played_ms / 10.0);
+    let (mut low, mut high) = (ends.0.min(ends.1), ends.0.max(ends.1));
+    for _ in 0..60 {
+        let middle = (low + high) / 2.0;
+        if played(clip, middle) < played_ms {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    (low + high) / 2.0
+}
+
+fn area(clip: &Clip, from: f64, to: f64) -> f64 {
+    let speed = clip.media().map_or(1.0, |m| m.speed);
+    let keys: Vec<&Keyframe> = clip
+        .keyframes
+        .iter()
+        .filter(|k| k.property == KeyframeProperty::Speed)
+        .collect();
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+        return (to - from) * speed;
+    };
+    // Constant before the first and after the last keyframe.
+    let before = to.min(first.at_ms as f64) - from;
+    let after = to - from.max(last.at_ms as f64);
+    let mut sum = before.max(0.0) * first.value + after.max(0.0) * last.value;
+    for pair in keys.windows(2) {
+        let (start, end) = (pair[0].at_ms as f64, pair[1].at_ms as f64);
+        let (a, b) = (from.max(start), to.min(end));
+        if b <= a {
+            continue;
+        }
+        let width = end - start;
+        let (p, q) = ((a - start) / width, (b - start) / width);
+        let easing = speed_easing(pair[0].easing);
+        let change = pair[1].value - pair[0].value;
+        sum += width * (pair[0].value * (q - p) + change * (easing.sum(q) - easing.sum(p)));
+    }
+    sum
+}
+
+/// A speed must not go too far, because it could become negative.
+fn speed_easing(easing: Easing) -> Easing {
+    match easing {
+        Easing::Back => Easing::EaseOut,
+        other => other,
+    }
 }
 
 pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
@@ -155,6 +238,7 @@ pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
         KeyframeProperty::Rotation => clip.transform.rotation,
         KeyframeProperty::Opacity => clip.transform.opacity,
         KeyframeProperty::Volume => clip.audio.volume,
+        KeyframeProperty::Speed => clip.media().map_or(1.0, |m| m.speed),
         other => other.effect(&mut clip.effects.clone()).map_or(0.0, |v| *v),
     };
     let mut previous: Option<&Keyframe> = None;
@@ -164,7 +248,12 @@ pub fn animated(clip: &Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
                 return key.value;
             };
             let p = (local_ms - from.at_ms as f64) / (key.at_ms - from.at_ms) as f64;
-            return from.value + (key.value - from.value) * from.easing.at(p);
+            let easing = if property == KeyframeProperty::Speed {
+                speed_easing(from.easing)
+            } else {
+                from.easing
+            };
+            return from.value + (key.value - from.value) * easing.at(p);
         }
         previous = Some(key);
     }
@@ -344,7 +433,7 @@ pub(crate) fn layer(track_id: &str, clip: &Clip, t: f64) -> Layer {
     }
     if let ClipContent::Media(m) = &clip.content {
         let inside = t.min((clip.duration_ms - 1) as f64).max(0.0);
-        out.source_ms = m.source_in_ms + (inside * m.speed) as Ms;
+        out.source_ms = m.source_in_ms + played(clip, inside) as Ms;
     }
     out
 }
@@ -435,6 +524,45 @@ mod tests {
         assert_eq!(animated(moved, KeyframeProperty::X, 0.0), 0.0);
         assert_eq!(animated(moved, KeyframeProperty::X, 1000.0), 0.4);
         assert_eq!((moved.transform.x, moved.transform.y), (0.0, 0.1));
+    }
+
+    #[test]
+    fn the_position_in_a_file_is_the_sum_of_all_speeds() {
+        let easings = [
+            Easing::Linear,
+            Easing::EaseInOut,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::Back,
+            Easing::Hold,
+        ];
+        for easing in easings {
+            let content = ClipContent::Media(MediaProps::default());
+            let mut clip = Clip::new(0, 4000, content);
+            let key = |at_ms, value| Keyframe {
+                property: KeyframeProperty::Speed,
+                at_ms,
+                value,
+                easing,
+            };
+            clip.keyframes = vec![key(500, 4.0), key(1700, 0.2), key(3000, 1.5)];
+            for (from, to) in [(0, 400), (0, 1000), (0, 4000), (-700, 0)] {
+                let middles = (from..to).map(|ms| speed_at(&clip, ms as f64 + 0.5));
+                let want = middles.sum::<f64>();
+                let got = played(&clip, to as f64) - played(&clip, from as f64);
+                assert!(
+                    (got - want).abs() < 0.5,
+                    "{easing:?}: {got}, expected {want}"
+                );
+            }
+            for ms in [-300.0, 0.0, 700.0, 2500.0, 3900.0] {
+                let back = local_at(&clip, played(&clip, ms));
+                assert!(
+                    (back - ms).abs() < 1e-3,
+                    "{easing:?}: {back} instead of {ms}"
+                );
+            }
+        }
     }
 
     #[test]

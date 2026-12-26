@@ -5,7 +5,7 @@
 
 use crate::analysis::{Analysis, Segment, Span, captions};
 use crate::command::Command;
-use crate::evaluate::natural_size;
+use crate::evaluate::{local_at, natural_size};
 use crate::folder::Folder;
 use crate::highlights::{self, Highlight};
 use crate::llm::LlmConfig;
@@ -396,7 +396,7 @@ fn spoken_during(clip: &Clip, transcript: &[Segment], words: usize) -> Vec<Segme
         return Vec::new();
     };
     let to_timeline =
-        |ms: Ms| clip.start_ms + ((ms - media.source_in_ms) as f64 / media.speed).round() as Ms;
+        |ms: Ms| clip.start_ms + local_at(clip, (ms - media.source_in_ms) as f64).round() as Ms;
     captions(transcript, words)
         .into_iter()
         .filter_map(|c| {

@@ -2,6 +2,7 @@
 //! and similar. They only calculate, so the interface can use them directly.
 
 use crate::command::{Command, EditError, Result};
+use crate::evaluate::{local_at, played};
 use crate::model::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -128,10 +129,15 @@ pub fn detach_audio(project: &Project, clip_id: &str) -> Result<Command> {
             "this clip has no sound to detach".into(),
         ));
     }
-    let is_volume = |k: &&Keyframe| k.property == KeyframeProperty::Volume;
+    let heard = |k: &&Keyframe| {
+        matches!(
+            k.property,
+            KeyframeProperty::Volume | KeyframeProperty::Speed
+        )
+    };
     let mut sound = Clip::new(clip.start_ms, clip.duration_ms, clip.content.clone());
     sound.audio = clip.audio.clone();
-    sound.keyframes = clip.keyframes.iter().filter(is_volume).cloned().collect();
+    sound.keyframes = clip.keyframes.iter().filter(heard).cloned().collect();
     let free = seq.tracks.iter().find(|t| {
         t.kind == TrackKind::Audio
             && !t.locked
@@ -272,15 +278,117 @@ pub enum Motion {
     Pulse,
 }
 
-/// Lets a clip move, or stop moving. Changes of the volume stay.
+/// Lets a clip move, or stop moving. Changes of the volume, the speed and the colours stay.
 pub fn set_motion(clip: &Clip, motion: Option<Motion>) -> Command {
-    let sound = |k: &&Keyframe| k.property == KeyframeProperty::Volume;
-    let mut keyframes: Vec<Keyframe> = clip.keyframes.iter().filter(sound).cloned().collect();
+    let others = |k: &&Keyframe| {
+        use KeyframeProperty::{Opacity, Rotation, Scale, X, Y};
+        !matches!(k.property, X | Y | Scale | Rotation | Opacity)
+    };
+    let mut keyframes: Vec<Keyframe> = clip.keyframes.iter().filter(others).cloned().collect();
     keyframes.extend(motion.map(|m| m.keyframes(clip)).unwrap_or_default());
     Command::SetKeyframes {
         clip_id: clip.id.clone(),
         keyframes,
     }
+}
+
+/// Ready-made changes of the speed within a clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Ramp {
+    /// Slow motion in the middle, fast before and after it.
+    SlowMiddle,
+    /// The same with a sudden change, like in action films.
+    Bullet,
+    FastMiddle,
+    SpeedUp,
+    SlowDown,
+    /// Very fast at first, then normal. Good after a cut.
+    FlashIn,
+    /// Normal, and very fast at the end. Good before a cut.
+    FlashOut,
+}
+
+impl Ramp {
+    /// The speed at places in the clip, which go from 0 to 1.
+    pub fn points(self) -> &'static [(f64, f64)] {
+        match self {
+            Ramp::SlowMiddle => &[(0.0, 2.5), (0.35, 0.5), (0.65, 0.5), (1.0, 2.5)],
+            Ramp::Bullet => &[
+                (0.0, 4.0),
+                (0.28, 4.0),
+                (0.34, 0.35),
+                (0.72, 0.35),
+                (0.78, 4.0),
+                (1.0, 4.0),
+            ],
+            Ramp::FastMiddle => &[(0.0, 1.0), (0.3, 4.0), (0.7, 4.0), (1.0, 1.0)],
+            Ramp::SpeedUp => &[(0.0, 0.6), (1.0, 3.0)],
+            Ramp::SlowDown => &[(0.0, 3.0), (1.0, 0.6)],
+            Ramp::FlashIn => &[(0.0, 5.0), (0.45, 1.0), (1.0, 1.0)],
+            Ramp::FlashOut => &[(0.0, 1.0), (0.55, 1.0), (1.0, 5.0)],
+        }
+    }
+}
+
+/// Changes the speed within a clip. `points` are places from 0 to 1 with the speed there, and none of
+/// them bring back a constant speed. The clip still shows the same part of its file, so it gets
+/// shorter or longer, and the later clips on the track move along with it.
+pub fn set_ramp(project: &Project, clip_id: &str, points: &[(f64, f64)]) -> Result<Command> {
+    let (_, track, clip) = find(project, clip_id)?;
+    if clip.media().is_none() {
+        return Err(EditError::Invalid(
+            "only video and audio clips have a speed".into(),
+        ));
+    }
+    let wanted = played(clip, clip.duration_ms as f64);
+    let mut keyframes: Vec<Keyframe> = clip.keyframes.clone();
+    keyframes.retain(|k| k.property != KeyframeProperty::Speed);
+    let at_length = |length: f64| -> Clip {
+        let speeds = points.iter().map(|(at, speed)| Keyframe {
+            property: KeyframeProperty::Speed,
+            at_ms: (at * length).round() as Ms,
+            value: *speed,
+            easing: Easing::EaseInOut,
+        });
+        let mut new = clip.clone();
+        new.keyframes.clone_from(&keyframes);
+        new.keyframes.extend(speeds);
+        new
+    };
+    // The longer the clip, the more it plays, always in the same proportion.
+    let usual = 10_000.0;
+    let length = wanted / played(&at_length(usual), usual) * usual;
+    let new = at_length(length);
+    let duration_ms = (local_at(&new, wanted).floor() as Ms).max(1);
+    let trim = Command::TrimClip {
+        clip_id: clip_id.into(),
+        start_ms: clip.start_ms,
+        duration_ms,
+    };
+    let change = Command::SetKeyframes {
+        clip_id: clip_id.into(),
+        keyframes: new.keyframes,
+    };
+    let delta = duration_ms - clip.duration_ms;
+    let later = track.clips.iter().filter(|c| c.start_ms >= clip.end_ms());
+    let mut moves: Vec<Command> = later
+        .map(|c| Command::MoveClip {
+            clip_id: c.id.clone(),
+            start_ms: c.start_ms + delta,
+            track_id: None,
+        })
+        .collect();
+    // Never needing more of the file or of the track than there is in between.
+    let commands = if delta > 0 {
+        moves.reverse();
+        moves.push(change);
+        moves.push(trim);
+        moves
+    } else {
+        [vec![trim, change], moves].concat()
+    };
+    Ok(Command::batch("Change speed", commands))
 }
 
 impl Motion {
@@ -364,6 +472,56 @@ mod tests {
     fn starts(p: &Project, track: usize) -> Vec<(String, Ms)> {
         let clips = p.sequences[0].tracks[track].clips.iter();
         clips.map(|c| (c.id.clone(), c.start_ms)).collect()
+    }
+
+    #[test]
+    fn a_ramp_shows_the_same_part_of_the_file_and_moves_what_comes_later() {
+        let mut project = Project::new("p", ProjectKind::Horizontal);
+        let file = serde_json::json!({
+            "id": "vid", "path": "a.mp4", "name": "a.mp4", "kind": "video", "duration_ms": 6000,
+        });
+        let asset = serde_json::from_value(file).unwrap();
+        project.apply(&Command::AddAsset { asset }).unwrap();
+        let track_id = project.sequences[0].tracks[0].id.clone();
+        for (id, start) in [("first", 0), ("second", 6000)] {
+            let content = ClipContent::Media(MediaProps {
+                asset_id: "vid".into(),
+                ..Default::default()
+            });
+            let mut clip = Clip::new(start, 6000, content);
+            clip.id = id.into();
+            let track_id = track_id.clone();
+            project.apply(&Command::AddClip { track_id, clip }).unwrap();
+        }
+        let before = project.clone();
+        let ramps = [
+            Ramp::SlowMiddle,
+            Ramp::Bullet,
+            Ramp::FastMiddle,
+            Ramp::SpeedUp,
+            Ramp::SlowDown,
+            Ramp::FlashIn,
+            Ramp::FlashOut,
+        ];
+        for ramp in ramps {
+            let change = set_ramp(&project, "first", ramp.points()).unwrap();
+            let undo = project.apply(&change).unwrap();
+            let clips = &project.sequences[0].tracks[0].clips;
+            let all = played(&clips[0], clips[0].duration_ms as f64);
+            assert!(all <= 6000.0 && all > 5990.0, "{ramp:?}: {all}");
+            assert_eq!(clips[1].start_ms, clips[0].duration_ms);
+            // Another one replaces it, whether the clip gets longer or shorter.
+            let next = set_ramp(&project, "first", Ramp::SpeedUp.points()).unwrap();
+            let back = project.apply(&next).unwrap();
+            project.apply(&back).unwrap();
+            let none = set_ramp(&project, "first", &[]).unwrap();
+            let back = project.apply(&none).unwrap();
+            let length = project.sequences[0].tracks[0].clips[0].duration_ms;
+            assert!((5990..=6000).contains(&length), "{ramp:?}: {length}");
+            project.apply(&back).unwrap();
+            project.apply(&undo).unwrap();
+            assert_eq!(project, before);
+        }
     }
 
     #[test]

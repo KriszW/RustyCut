@@ -5,6 +5,7 @@
 //! compared with the rest of the face. Everything runs on this computer.
 
 use crate::analysis::{Analysis, Span};
+use crate::evaluate::{local_at, played};
 use crate::media::{self, Cancel, Result, io_err};
 use crate::model::*;
 use libfacedetection_rs::Detector;
@@ -125,7 +126,7 @@ pub fn follow(
     }
     let span = Span {
         start: media.source_in_ms,
-        end: media.source_in_ms + (clip.duration_ms as f64 * media.speed).round() as Ms,
+        end: media.source_in_ms + played(clip, clip.duration_ms as f64).round() as Ms,
     };
     let pictures = watch(source, asset, span, cancel, progress)?;
     let count = pictures.len();
@@ -175,7 +176,7 @@ pub fn follow(
         let offset = (p.x - middle) * if t.flip_h { -1.0 } else { 1.0 };
         Keyframe {
             property: KeyframeProperty::X,
-            at_ms: (p.at / media.speed).round().max(0.0) as Ms,
+            at_ms: local_at(clip, p.at).round().max(0.0) as Ms,
             // The picture never shows what is beyond the edge of the video.
             value: (-offset * scale).clamp(-reach, reach),
             easing: p.easing,

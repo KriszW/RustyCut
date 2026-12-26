@@ -722,6 +722,8 @@ pub enum KeyframeProperty {
     Highlights,
     Fade,
     LutStrength,
+    /// 0.1 to 10. How fast a video or sound plays at that moment.
+    Speed,
 }
 
 impl KeyframeProperty {

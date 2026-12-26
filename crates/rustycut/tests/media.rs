@@ -1343,6 +1343,95 @@ fn colours_change_over_time() {
     }
 }
 
+/// Every frame is a little brighter than the one before, and a beep starts every half second.
+#[test]
+fn the_speed_can_change_within_a_clip() {
+    use rustycut::render::Renderer;
+    let (_dir, folder, mut p) = project();
+    let beeps =
+        "sine=f=1000:r=48000:d=6,volume='if(lt(mod(t,0.5),0.2),6,0)':eval=frame,asetnsamples=96";
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=320x180:r=30:d=6,format=yuv420p,geq=lum='40+N':cb=128:cr=128",
+        "-f",
+        "lavfi",
+        "-i",
+        beeps,
+        "-c:v",
+        "libx264",
+        "-crf",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+    ];
+    ffmpeg(&args, &folder.root().join("count.mkv"));
+    folder.rescan(&mut p).unwrap();
+    let asset = p.assets[0].id.clone();
+    add(&mut p, 0, media_clip(&asset, 0, 5600, 300, 1.0));
+    let id = p.sequences[0].tracks[0].clips[0].id.clone();
+    let still = |p: &Project, at: usize| {
+        let ms = (at as f64 * 1000.0 / 30.0).ceil() as Ms;
+        layers_at(&p.sequences[0], ms)[0].source_ms
+    };
+    for ramp in [arrange::Ramp::Bullet, arrange::Ramp::SlowMiddle] {
+        let change = arrange::set_ramp(&p, &id, ramp.points()).unwrap();
+        p.apply(&change).unwrap();
+        let clip = p.sequences[0].tracks[0].clips[0].clone();
+        for renderer in [Renderer::Cpu, Renderer::Auto] {
+            let out = folder.export_path("ramp.mp4").unwrap();
+            let options = ExportOptions {
+                renderer,
+                ..Default::default()
+            };
+            let seq = &p.sequences[0];
+            render::export(&folder, &p, seq, &options, &out, &Cancel::default(), |_| {}).unwrap();
+            let frames = frame_colors(&out);
+            assert_eq!(
+                frames.len(),
+                (clip.duration_ms as f64 * 0.03).round() as usize
+            );
+            // Brightness 16 to 235 is shown as 0 to 255.
+            let shown = |c: [i32; 3]| (c[1] as f64 * 219.0 / 255.0 + 16.0 - 40.0).round() as i64;
+            for (n, color) in frames.iter().enumerate() {
+                let off = (shown(*color) - still(&p, n) * 30 / 1000).abs();
+                // Half a frame can be several of the file.
+                let speed = evaluate::speed_at(&clip, n as f64 * 1000.0 / 30.0);
+                let most = (speed / 2.0).ceil() as i64;
+                assert!(
+                    off <= most,
+                    "{ramp:?} {renderer:?}, frame {n}: {off} off at {speed:.1}"
+                );
+            }
+
+            let loud = media::rms_windows(&out, 5, None).unwrap();
+            let mut last = -100;
+            let mut heard: Vec<Ms> = Vec::new();
+            for (i, _) in loud.iter().enumerate().filter(|(_, v)| **v > 0.05) {
+                let at = i as Ms * 5;
+                if at - last > 15 {
+                    heard.push(at);
+                }
+                last = at;
+            }
+            let beeps = (1..12).map(|i| i as f64 * 500.0 - 300.0);
+            let want: Vec<f64> = beeps.map(|at| evaluate::local_at(&clip, at)).collect();
+            assert_eq!(
+                heard.len(),
+                want.len(),
+                "{ramp:?}: {heard:?}, expected {want:?}"
+            );
+            for (heard, want) in heard.iter().zip(&want) {
+                assert!(
+                    (*heard as f64 - want).abs() < 35.0,
+                    "{ramp:?}: {heard}, expected {want:.0}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn blend_modes_follow_the_css_formulas() {
     let (_dir, folder, mut p) = project();

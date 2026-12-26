@@ -3,7 +3,7 @@
 //! Editing tools are generated from [`Command`], so a new command is available to agents
 //! without extra work.
 
-use crate::arrange::{Motion, set_motion};
+use crate::arrange::{Motion, Ramp, set_motion, set_ramp};
 use crate::clip_tools::{self, ClipTool};
 use crate::command::Command;
 use crate::document;
@@ -366,6 +366,13 @@ struct MotionArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct RampArgs {
+    clip_id: String,
+    /// Null brings back a constant speed.
+    ramp: Option<Ramp>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct TranscriptArgs {
     asset_id: String,
 }
@@ -537,6 +544,11 @@ pub fn specs() -> Vec<ToolSpec> {
             "Let a clip move slowly from its start to its end: zoom in, zoom out or pan. It can also pulse or shake, or stop moving with null.",
             schema_of::<MotionArgs>(),
         ),
+        tool(
+            "set_speed_ramp",
+            "Let the speed change within a video or sound clip, for example slow motion in the middle, or go back to a constant speed with null. The clip keeps showing the same part of its file, so it gets shorter or longer and later clips on the track move along. For other changes use set_keyframes with speed.",
+            schema_of::<RampArgs>(),
+        ),
         tool("undo", "Undo the last edit made here.", nothing.clone()),
         tool("redo", "Redo the last undone edit.", nothing.clone()),
         tool(
@@ -668,6 +680,16 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             };
             ws.apply(set_motion(clip, args.motion))?;
             done(json!({"applied": name}))
+        }
+        "set_speed_ramp" => {
+            ws.reload_if_changed()?;
+            let args: RampArgs = parse(args)?;
+            let points = args.ramp.map_or(&[][..], Ramp::points);
+            let change = set_ramp(&ws.project, &args.clip_id, points)?;
+            ws.apply(change)?;
+            let clip = ws.project.find_clip(&args.clip_id);
+            let length = clip.map(|(_, _, c)| c.duration_ms);
+            done(json!({"applied": name, "duration_ms": length}))
         }
         "undo" => done(json!({"undone": ws.undo()?})),
         "redo" => done(json!({"redone": ws.redo()?})),
