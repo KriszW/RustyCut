@@ -1,13 +1,12 @@
 //! Colour wheels, curves and looks from files for the selected clips.
 
-use super::inspector::{Section, effects};
+use super::inspector::{LUT_STRENGTH, Section, effects, numbers};
 use crate::session::Session;
 use leptos::html;
 use leptos::prelude::*;
 use rustycut::look::Smooth;
 use rustycut::{AssetKind, Clip, Curves, EffectsPatch, Wheel, Wheels};
 use std::f64::consts::TAU;
-use wasm_bindgen::JsCast;
 use web_sys::{KeyboardEvent, PointerEvent};
 
 /// How far the point of a wheel is from its centre at the edge, as a change of the colours.
@@ -467,11 +466,6 @@ fn LutField() -> impl IntoView {
             .with(|c| c.as_ref().map(|c| c.effects.lut.clone()))
             .unwrap_or_default()
     });
-    let strength = Memo::new(move |_| {
-        session
-            .clip
-            .with(|c| c.as_ref().map_or(1.0, |c| c.effects.lut_strength))
-    });
     let choose = move |ev| {
         let lut = event_target_value(&ev);
         change(session, true, |_| EffectsPatch {
@@ -479,16 +473,6 @@ fn LutField() -> impl IntoView {
             ..Default::default()
         });
     };
-    let set_strength = move |ev: web_sys::Event, store: bool| {
-        let input: web_sys::HtmlInputElement = ev.target().expect("an input").unchecked_into();
-        if let Ok(v) = input.value().replace(',', ".").trim().parse::<f64>() {
-            change(session, store, |_| EffectsPatch {
-                lut_strength: Some((v / 100.0).clamp(0.0, 1.0)),
-                ..Default::default()
-            });
-        }
-    };
-    let percent = move || format!("{}", (strength.get() * 100.0).round());
     view! {
         <Show
             when=move || files.with(|f| !f.is_empty())
@@ -526,32 +510,7 @@ fn LutField() -> impl IntoView {
                     }}
                 </select>
             </label>
-            <Show when=move || value.with(|v| !v.is_empty())>
-                <div class="number">
-                    <label>
-                        <span>"LUT strength"</span>
-                        <input
-                            type="range"
-                            min="0"
-                            max="100"
-                            step="1"
-                            prop:value=percent
-                            on:input=move |ev| set_strength(ev, false)
-                            on:change=move |ev| set_strength(ev, true)
-                        />
-                    </label>
-                    <input
-                        type="text"
-                        inputmode="decimal"
-                        aria-label="LUT strength in %"
-                        prop:value=percent
-                        on:change=move |ev| set_strength(ev, true)
-                    />
-                    <span class="unit" aria-hidden="true">
-                        "%"
-                    </span>
-                </div>
-            </Show>
+            <Show when=move || value.with(|v| !v.is_empty())>{numbers(&LUT_STRENGTH)}</Show>
         </Show>
     }
 }

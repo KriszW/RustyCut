@@ -21,6 +21,7 @@ macro_rules! icons {
 icons! {
     Account = "user-circle",
     Add = "plus",
+    Adjust = "stack",
     Ai = "sparkle",
     AlignBottom = "align-bottom",
     AlignCenterH = "align-center-horizontal",

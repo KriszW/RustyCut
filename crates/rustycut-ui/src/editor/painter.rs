@@ -41,6 +41,7 @@ pub enum Shown {
 struct Loaded {
     picture: Option<(Texture, Source)>,
     mask: Option<Texture>,
+    look_area: Option<Texture>,
     vignette: Option<Texture>,
     tables: Option<Texture>,
     /// What each of them shows, to notice changes.
@@ -81,7 +82,7 @@ pub struct Painter {
     solid: Texture,
     board: Option<Texture>,
     below: Option<Texture>,
-    scratch: Option<[Texture; 2]>,
+    scratch: Option<[Texture; 3]>,
     clips: HashMap<String, Loaded>,
     drawings: Drawings,
     looks: Rc<RefCell<HashMap<String, Look>>>,
@@ -242,13 +243,15 @@ impl Painter {
         self.load_picture(loaded, board, seq, clip, frame, local, shown)?;
         let (w, h) = frame.size;
         let most = |limit: f64| (board.scale * frame.largest).min(limit / w.max(h).max(1.0));
-        if let Some(mask) = &clip.mask {
-            let drawing = svg::Drawing {
-                markup: svg::mask(mask, w, h),
-                width: w,
-                height: h,
-            };
-            self.load_drawing(loaded, "mask", &drawing, most(2048.0), None)?;
+        for (place, mask) in [("mask", &clip.mask), ("look area", &clip.look_area)] {
+            if let Some(mask) = mask {
+                let drawing = svg::Drawing {
+                    markup: svg::mask(mask, w, h),
+                    width: w,
+                    height: h,
+                };
+                self.load_drawing(loaded, place, &drawing, most(2048.0), None)?;
+            }
         }
         if clip.effects.vignette > 0.0 {
             let drawing = svg::Drawing {
@@ -272,8 +275,17 @@ impl Painter {
         if !wanted.is_empty() {
             self.request_look(wanted, address);
         }
-        let Some((picture, source)) = &mut loaded.picture else {
-            return Ok(());
+        let mut nothing = Source {
+            width: 1,
+            height: 1,
+            planes: None,
+            weights: (0.0, 0.0),
+            levels: [0; 3],
+        };
+        let (picture, source) = match &mut loaded.picture {
+            Some((picture, source)) => (&*picture, source),
+            None if clip.is_adjustment() => (&self.empty, &mut nothing),
+            None => return Ok(()),
         };
         let looks = self.looks.clone();
         let looks = looks.borrow();
@@ -290,11 +302,11 @@ impl Painter {
                 .is_none_or(|s| s[0].size != board.scratch)
         {
             let kind = self.exact();
-            if let Some([a, b]) = self.scratch.take() {
-                self.remove([Some(a), Some(b)]);
+            if let Some(old) = self.scratch.take() {
+                self.remove(old.map(Some));
             }
             let new = || texture(&self.gl, board.scratch, 1, kind);
-            self.scratch = Some([new()?, new()?]);
+            self.scratch = Some([new()?, new()?, new()?]);
         }
         let find = |image: Image| -> &Texture {
             let found = match image {
@@ -306,6 +318,7 @@ impl Painter {
                 Image::Picture(_) | Image::Level(..) => Some(&*picture),
                 // Until it is ready, the clip is shown without it.
                 Image::Mask => Some(loaded.mask.as_ref().unwrap_or(&self.solid)),
+                Image::LookArea => loaded.look_area.as_ref(),
                 Image::Vignette => loaded.vignette.as_ref(),
                 Image::Tables => loaded.tables.as_ref(),
                 Image::Lut => lut.as_ref().map(|l| l.0),
@@ -485,6 +498,7 @@ impl Painter {
             }
             ClipContent::Text(t) => svg::text(t),
             ClipContent::Shape(s) => svg::shape(s),
+            ClipContent::Adjustment => return Ok(()),
         };
         let font = match &clip.content {
             ClipContent::Text(t) => Some(t.font),
@@ -559,10 +573,10 @@ impl Painter {
         if place == "picture" {
             self.fit_picture(loaded, size)?;
         } else {
-            let slot = if place == "mask" {
-                &mut loaded.mask
-            } else {
-                &mut loaded.vignette
+            let slot = match place {
+                "mask" => &mut loaded.mask,
+                "look area" => &mut loaded.look_area,
+                _ => &mut loaded.vignette,
             };
             self.remove([slot.take()]);
             *slot = Some(texture(&self.gl, size, 1, Gl::RGBA8)?);
@@ -621,7 +635,8 @@ impl Painter {
             .collect();
         for id in old {
             if let Some(c) = self.clips.remove(&id) {
-                self.remove([c.picture.map(|p| p.0), c.mask, c.vignette, c.tables]);
+                let picture = c.picture.map(|p| p.0);
+                self.remove([picture, c.mask, c.look_area, c.vignette, c.tables]);
             }
         }
         self.drawings

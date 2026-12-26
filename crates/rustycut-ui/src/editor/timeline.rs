@@ -580,6 +580,7 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
         clip.with(|c| match c.as_ref().map(|c| &c.content) {
             Some(ClipContent::Text(_)) => "text",
             Some(ClipContent::Shape(_)) => "shape",
+            Some(ClipContent::Adjustment) => "adjustment",
             _ if asset.with(|a| a.as_ref().is_some_and(|a| a.missing)) => "gone",
             _ if track.with(|t| t.kind == TrackKind::Audio) => "sound",
             _ => "video",
@@ -588,6 +589,7 @@ fn ClipBlock(id: String, track: Memo<Track>, zoom: RwSignal<f64>) -> impl IntoVi
     let icon = Signal::derive(move || match kind() {
         "text" => Icon::Text,
         "shape" => Icon::Rectangle,
+        "adjustment" => Icon::Adjust,
         "sound" => Icon::Audio,
         "gone" => Icon::Warning,
         _ if asset.with(|a| a.as_ref().is_some_and(|a| a.kind == AssetKind::Image)) => Icon::Image,

@@ -1260,6 +1260,11 @@ progress {
   pointer-events: none;
 }
 
+/* It covers everything, so it is selected on the timeline. */
+.is-adjustment {
+  pointer-events: none;
+}
+
 /* The drawing shows it. It stays there for playing the video and for moving it. */
 .is-drawn > .masked {
   opacity: 0;
@@ -1674,6 +1679,10 @@ progress {
 
 .clip.shape {
   background-color: #6d28d9;
+}
+
+.clip.adjustment {
+  background-color: #0f766e;
 }
 
 .clip.sound {

@@ -8,10 +8,12 @@ use crate::ui::*;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use rustycut::evaluate::{Layer, layers_at, natural_size, place, volume_at};
+use rustycut::evaluate::{
+    Layer, effects_at, has_moving_look, largest_blur, layers_at, natural_size, place, volume_at,
+};
 use rustycut::{
-    AssetKind, BlendMode, Clip, ClipContent, Command, Effects, Ms, TextPatch, TrackKind,
-    TransformPatch, look, svg,
+    AssetKind, BlendMode, Clip, ClipContent, Command, Effects, Keyframe, KeyframeProperty, Ms,
+    TextPatch, TrackKind, TransformPatch, look, svg,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -173,9 +175,14 @@ pub fn Stage() -> impl IntoView {
     }
 }
 
-/// Whether the browser cannot show a clip with its own filters.
+/// Whether the browser cannot show a clip exactly with its own filters.
 fn needs_drawing(clip: &Clip) -> bool {
-    !clip.effects.lut.is_empty() && clip.effects.lut_strength > 0.0
+    let animated = |k: &Keyframe| k.property == KeyframeProperty::LutStrength;
+    let e = &clip.effects;
+    let lut = e.lut_strength > 0.0 || clip.keyframes.iter().any(animated);
+    // The browser's own blur makes the edges darker.
+    let blurry = largest_blur(clip) > 0.0;
+    clip.is_adjustment() || clip.look_area.is_some() || blurry || !e.lut.is_empty() && lut
 }
 
 /// The picture or video of a clip on the page.
@@ -424,15 +431,26 @@ fn VisualClip(
             css_blend(clip.effects.blend),
         )
     };
-    // These only change with the clip and not with the playhead.
-    let look = Memo::new(move |_| {
+    // Only changes with the playhead if the colours are animated.
+    let effects = Memo::new(move |_| {
         clip.with(|c| {
             let c = c.as_ref()?;
+            if !has_moving_look(c) {
+                return Some(c.effects.clone());
+            }
+            let local = session.playhead.get() - c.start_ms;
+            Some(effects_at(c, local as f64))
+        })
+    });
+    let look = Memo::new(move |_| {
+        let key = clip.with(|c| c.as_ref().and_then(|c| c.key.clone()));
+        effects.with(|e| {
+            let e = e.as_ref()?;
             Some([
-                look::svg_filter(&c.effects, c.key.as_ref()),
-                css_filters(&c.effects),
-                look::svg_tables(&c.effects),
-                css_blur(&c.effects),
+                look::svg_filter(e, key.as_ref()),
+                css_filters(e),
+                look::svg_tables(e),
+                css_blur(e),
             ])
         })
     });
@@ -576,7 +594,7 @@ fn VisualClip(
                         }
                         ClipContent::Text(t) => svg::text(t).markup,
                         ClipContent::Shape(s) => svg::shape(s).markup,
-                        ClipContent::Media(_) => String::new(),
+                        ClipContent::Media(_) | ClipContent::Adjustment => String::new(),
                     }
                 })
             });
@@ -597,6 +615,10 @@ fn VisualClip(
             class="layer"
             class:is-drawn=move || {
                 position.with(|p| p.as_ref().is_some_and(|p| p.0 < drawn.layers.get()))
+            }
+            class:is-adjustment=move || {
+                let adjusts = clip.with(|c| c.as_ref().is_some_and(Clip::is_adjustment));
+                adjusts && !session.selection.with(|s| id.with_value(|id| s.contains(id)))
             }
             data-clip=id.get_value()
             style=outer

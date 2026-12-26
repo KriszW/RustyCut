@@ -8,12 +8,12 @@ use crate::session::Session;
 use crate::ui::*;
 use leptos::prelude::*;
 use rustycut::arrange::{self, Motion};
-use rustycut::evaluate::{animated, natural_size, place, set_keyframe};
+use rustycut::evaluate::{animated, natural_size, place, restyle, set_keyframe};
 use rustycut::*;
 
 /// A number that can be edited with a slider or by typing.
 #[derive(Clone, Copy)]
-struct Number {
+pub struct Number {
     label: &'static str,
     min: f64,
     max: f64,
@@ -81,6 +81,25 @@ fn key_of(clip: &Clip) -> ChromaKey {
 
 fn mask_of(clip: &Clip) -> Mask {
     clip.mask.clone().unwrap_or_default()
+}
+
+fn set_area(clip: &Clip, change: impl FnOnce(&mut Mask)) -> Command {
+    let mut area = area_of(clip);
+    change(&mut area);
+    Command::SetLookArea {
+        clip_id: clip.id.clone(),
+        area: Some(area),
+    }
+}
+
+/// At first it is in the middle, so that the difference can be seen.
+fn area_of(clip: &Clip) -> Mask {
+    clip.look_area.clone().unwrap_or(Mask {
+        width: 0.5,
+        height: 0.5,
+        feather: 0.3,
+        ..Default::default()
+    })
 }
 
 fn text_of(clip: &Clip) -> TextProps {
@@ -231,137 +250,67 @@ const CROP: [Number; 4] = [
     ),
 ];
 
-const LOOK: [Number; 5] = [
-    number!(
-        "Brightness",
-        (0.0, 200.0),
-        1.0,
-        "%",
-        |c, _| c.effects.brightness * 100.0,
-        |c, _, v| effects(
-            c,
-            patch!(EffectsPatch {
-                brightness: v / 100.0
-            })
+/// A colour setting. `unit` is how many of what is shown make 1.
+macro_rules! colour {
+    ($label:literal, $range:expr, $step:literal, $unit:literal, $size:literal, $property:ident) => {
+        number!(
+            $label,
+            $range,
+            $step,
+            $unit,
+            |c, t| animated(c, KeyframeProperty::$property, t as f64) * $size,
+            |c, t, v| restyle(c, t, KeyframeProperty::$property, v / $size),
+            Some(KeyframeProperty::$property)
         )
-    ),
-    number!(
-        "Contrast",
-        (0.0, 200.0),
-        1.0,
-        "%",
-        |c, _| c.effects.contrast * 100.0,
-        |c, _, v| effects(
-            c,
-            patch!(EffectsPatch {
-                contrast: v / 100.0
-            })
-        )
-    ),
-    number!(
-        "Saturation",
-        (0.0, 200.0),
-        1.0,
-        "%",
-        |c, _| c.effects.saturation * 100.0,
-        |c, _, v| effects(
-            c,
-            patch!(EffectsPatch {
-                saturation: v / 100.0
-            })
-        )
-    ),
-    number!(
-        "Hue",
-        (-180.0, 180.0),
-        1.0,
-        "°",
-        |c, _| c.effects.hue,
-        |c, _, v| effects(c, patch!(EffectsPatch { hue: v }))
-    ),
-    number!(
-        "Blur",
-        (0.0, 100.0),
-        1.0,
-        "px",
-        |c, _| c.effects.blur,
-        |c, _, v| effects(c, patch!(EffectsPatch { blur: v }))
-    ),
+    };
+}
+
+#[rustfmt::skip]
+const LOOK: [Number; 11] = [
+    colour!("Brightness", (0.0, 200.0), 1.0, "%", 100.0, Brightness),
+    colour!("Contrast", (0.0, 200.0), 1.0, "%", 100.0, Contrast),
+    colour!("Saturation", (0.0, 200.0), 1.0, "%", 100.0, Saturation),
+    colour!("Hue", (-180.0, 180.0), 1.0, "°", 1.0, Hue),
+    colour!("Blur", (0.0, 100.0), 1.0, "px", 1.0, Blur),
+    colour!("Warmth", (-100.0, 100.0), 1.0, "%", 100.0, Temperature),
+    colour!("Tint", (-100.0, 100.0), 1.0, "%", 100.0, Tint),
+    colour!("Shadows", (-100.0, 100.0), 1.0, "%", 100.0, Shadows),
+    colour!("Highlights", (-100.0, 100.0), 1.0, "%", 100.0, Highlights),
+    colour!("Fade", (0.0, 100.0), 1.0, "%", 100.0, Fade),
+    SHARPNESS,
 ];
 
-const COLOUR: [Number; 7] = [
-    number!(
-        "Warmth",
-        (-100.0, 100.0),
-        1.0,
-        "%",
-        |c, _| c.effects.temperature * 100.0,
-        |c, _, v| effects(
-            c,
-            patch!(EffectsPatch {
-                temperature: v / 100.0
-            })
-        )
-    ),
-    number!(
-        "Tint",
-        (-100.0, 100.0),
-        1.0,
-        "%",
-        |c, _| c.effects.tint * 100.0,
-        |c, _, v| effects(c, patch!(EffectsPatch { tint: v / 100.0 }))
-    ),
-    number!(
-        "Shadows",
-        (-100.0, 100.0),
-        1.0,
-        "%",
-        |c, _| c.effects.shadows * 100.0,
-        |c, _, v| effects(c, patch!(EffectsPatch { shadows: v / 100.0 }))
-    ),
-    number!(
-        "Highlights",
-        (-100.0, 100.0),
-        1.0,
-        "%",
-        |c, _| c.effects.highlights * 100.0,
-        |c, _, v| effects(
-            c,
-            patch!(EffectsPatch {
-                highlights: v / 100.0
-            })
-        )
-    ),
-    number!(
-        "Fade",
-        (0.0, 100.0),
-        1.0,
-        "%",
-        |c, _| c.effects.fade * 100.0,
-        |c, _, v| effects(c, patch!(EffectsPatch { fade: v / 100.0 }))
-    ),
-    number!(
-        "Sharpness",
-        (0.0, 100.0),
-        1.0,
-        "%",
-        |c, _| c.effects.sharpen * 100.0,
-        |c, _, v| effects(c, patch!(EffectsPatch { sharpen: v / 100.0 }))
-    ),
-    number!(
-        "Vignette",
-        (0.0, 100.0),
-        1.0,
-        "%",
-        |c, _| c.effects.vignette * 100.0,
-        |c, _, v| effects(
-            c,
-            patch!(EffectsPatch {
-                vignette: v / 100.0
-            })
-        )
-    ),
-];
+const SHARPNESS: Number = number!(
+    "Sharpness",
+    (0.0, 100.0),
+    1.0,
+    "%",
+    |c, _| c.effects.sharpen * 100.0,
+    |c, _, v| effects(c, patch!(EffectsPatch { sharpen: v / 100.0 }))
+);
+
+const VIGNETTE: [Number; 1] = [number!(
+    "Vignette",
+    (0.0, 100.0),
+    1.0,
+    "%",
+    |c, _| c.effects.vignette * 100.0,
+    |c, _, v| effects(
+        c,
+        patch!(EffectsPatch {
+            vignette: v / 100.0
+        })
+    )
+)];
+
+pub const LUT_STRENGTH: [Number; 1] = [colour!(
+    "LUT strength",
+    (0.0, 100.0),
+    1.0,
+    "%",
+    100.0,
+    LutStrength
+)];
 
 const KEY: [Number; 3] = [
     number!(
@@ -390,64 +339,115 @@ const KEY: [Number; 3] = [
     ),
 ];
 
-const MASK: [Number; 7] = [
-    number!(
-        "X",
-        (-100.0, 100.0),
-        1.0,
-        "%",
-        |c, _| mask_of(c).x * 100.0,
-        |c, _, v| set_mask(c, |m| m.x = v / 100.0)
-    ),
-    number!(
-        "Y",
-        (-100.0, 100.0),
-        1.0,
-        "%",
-        |c, _| mask_of(c).y * 100.0,
-        |c, _, v| set_mask(c, |m| m.y = v / 100.0)
-    ),
-    number!(
-        "Width",
-        (1.0, 200.0),
-        1.0,
-        "%",
-        |c, _| mask_of(c).width * 100.0,
-        |c, _, v| set_mask(c, |m| m.width = v / 100.0)
-    ),
-    number!(
-        "Height",
-        (1.0, 200.0),
-        1.0,
-        "%",
-        |c, _| mask_of(c).height * 100.0,
-        |c, _, v| set_mask(c, |m| m.height = v / 100.0)
-    ),
-    number!(
-        "Rotation",
-        (-180.0, 180.0),
-        1.0,
-        "°",
-        |c, _| mask_of(c).rotation,
-        |c, _, v| set_mask(c, |m| m.rotation = v)
-    ),
-    number!(
-        "Corners",
-        (0.0, 100.0),
-        1.0,
-        "%",
-        |c, _| mask_of(c).corner_radius * 100.0,
-        |c, _, v| set_mask(c, |m| m.corner_radius = v / 100.0)
-    ),
-    number!(
-        "Soft edge",
-        (0.0, 100.0),
-        1.0,
-        "%",
-        |c, _| mask_of(c).feather * 100.0,
-        |c, _, v| set_mask(c, |m| m.feather = v / 100.0)
-    ),
-];
+macro_rules! area {
+    ($get:ident, $set:ident) => {
+        [
+            number!(
+                "X",
+                (-100.0, 100.0),
+                1.0,
+                "%",
+                |c, _| $get(c).x * 100.0,
+                |c, _, v| $set(c, |m| m.x = v / 100.0)
+            ),
+            number!(
+                "Y",
+                (-100.0, 100.0),
+                1.0,
+                "%",
+                |c, _| $get(c).y * 100.0,
+                |c, _, v| $set(c, |m| m.y = v / 100.0)
+            ),
+            number!(
+                "Width",
+                (1.0, 200.0),
+                1.0,
+                "%",
+                |c, _| $get(c).width * 100.0,
+                |c, _, v| $set(c, |m| m.width = v / 100.0)
+            ),
+            number!(
+                "Height",
+                (1.0, 200.0),
+                1.0,
+                "%",
+                |c, _| $get(c).height * 100.0,
+                |c, _, v| $set(c, |m| m.height = v / 100.0)
+            ),
+            number!(
+                "Rotation",
+                (-180.0, 180.0),
+                1.0,
+                "°",
+                |c, _| $get(c).rotation,
+                |c, _, v| $set(c, |m| m.rotation = v)
+            ),
+            number!(
+                "Corners",
+                (0.0, 100.0),
+                1.0,
+                "%",
+                |c, _| $get(c).corner_radius * 100.0,
+                |c, _, v| $set(c, |m| m.corner_radius = v / 100.0)
+            ),
+            number!(
+                "Soft edge",
+                (0.0, 100.0),
+                1.0,
+                "%",
+                |c, _| $get(c).feather * 100.0,
+                |c, _, v| $set(c, |m| m.feather = v / 100.0)
+            ),
+        ]
+    };
+}
+
+const MASK: [Number; 7] = area!(mask_of, set_mask);
+const LOOK_AREA: [Number; 7] = area!(area_of, set_area);
+
+/// A shape that limits something.
+struct AreaKind {
+    title: &'static str,
+    hint: &'static str,
+    get: fn(&Clip) -> Option<&Mask>,
+    /// The mask that is changed, or used at first.
+    start: fn(&Clip) -> Mask,
+    set: fn(&Clip, Option<Mask>) -> Command,
+    numbers: &'static [Number],
+    invert_label: &'static str,
+    inverted: fn(&Clip) -> bool,
+    invert: fn(&Clip, bool) -> Command,
+}
+
+static MASK_OF_CLIP: AreaKind = AreaKind {
+    title: "Mask",
+    hint: "",
+    get: |c| c.mask.as_ref(),
+    start: mask_of,
+    set: |c, mask| Command::SetMask {
+        clip_id: c.id.clone(),
+        mask,
+    },
+    numbers: &MASK,
+    invert_label: "Hide the inside",
+    inverted: |c| mask_of(c).invert,
+    invert: |c, on| set_mask(c, |m| m.invert = on),
+};
+
+static AREA_OF_LOOK: AreaKind = AreaKind {
+    title: "Look only in one area",
+    hint: "Colours, blur and sharpness change only inside a shape.",
+    get: |c| c.look_area.as_ref(),
+    start: area_of,
+    set: |c, area| Command::SetLookArea {
+        clip_id: c.id.clone(),
+        area,
+    },
+    numbers: &LOOK_AREA,
+    invert_label: "Change the outside instead",
+    inverted: |c| area_of(c).invert,
+    invert: |c, on| set_area(c, |m| m.invert = on),
+};
 
 /// Changes the keyframe at this moment if the volume is animated.
 fn set_volume(clip: &Clip, at: Ms, v: f64) -> Command {
@@ -653,6 +653,7 @@ pub fn Inspector() -> impl IntoView {
             Some(match &c.content {
                 ClipContent::Text(_) => Kind::Text,
                 ClipContent::Shape(_) => Kind::Shape,
+                ClipContent::Adjustment => Kind::Adjustment,
                 ClipContent::Media(_) if on_audio_track => Kind::Audio,
                 ClipContent::Media(_) => Kind::Picture {
                     sound: asset.is_some_and(|a| a.has_audio),
@@ -675,6 +676,7 @@ pub fn Inspector() -> impl IntoView {
 enum Kind {
     Text,
     Shape,
+    Adjustment,
     Audio,
     Picture { sound: bool, moving: bool },
 }
@@ -748,7 +750,7 @@ fn ClipFields(kind: Kind) -> impl IntoView {
                     <Section title="Look">
                         <Presets />
                         {numbers(&LOOK)}
-                        {numbers(&COLOUR)} <GradeFields />
+                        {numbers(&VIGNETTE)} <GradeFields />
                         <Choice
                             label="Mix with below"
                             options=BLEND_MODES
@@ -762,7 +764,8 @@ fn ClipFields(kind: Kind) -> impl IntoView {
                         <Motions />
                     </Section>
                     {matches!(kind, Kind::Picture { .. }).then(|| view! { <KeyFields /> })}
-                    <MaskFields />
+                    {(kind != Kind::Adjustment).then(|| view! { <MaskFields area=&AREA_OF_LOOK /> })}
+                    <MaskFields area=&MASK_OF_CLIP />
                     <Section title="Crop" open=false>
                         {numbers(&CROP)}
                     </Section>
@@ -771,7 +774,7 @@ fn ClipFields(kind: Kind) -> impl IntoView {
     }
 }
 
-fn numbers(list: &'static [Number]) -> impl IntoView {
+pub fn numbers(list: &'static [Number]) -> impl IntoView {
     list.iter()
         .map(|n| view! { <NumberField number=*n /> })
         .collect_view()
@@ -1167,10 +1170,10 @@ const MASKS: &[(&str, &str)] = &[
 ];
 
 #[component]
-fn MaskFields() -> impl IntoView {
+fn MaskFields(area: &'static AreaKind) -> impl IntoView {
     let session = expect_context::<Session>();
     let on = Memo::new(move |_| {
-        let has_mask = |c: &Clip| c.mask.is_some();
+        let has_mask = |c: &Clip| (area.get)(c).is_some();
         session.clip.with(|c| c.as_ref().is_some_and(has_mask))
     });
     let choose = move |ev| {
@@ -1179,7 +1182,7 @@ fn MaskFields() -> impl IntoView {
         let sequence = session.sequence.get_untracked();
         let command = session.for_selected(|c| {
             let mask = (!name.is_empty()).then(|| {
-                let mut mask = mask_of(c);
+                let mut mask = (area.start)(c);
                 // Everything but the plain shapes looks odd when it is stretched.
                 if name != "rectangle" && name != "ellipse" {
                     let (w, h) = natural_size(&project, &sequence, c);
@@ -1194,22 +1197,20 @@ fn MaskFields() -> impl IntoView {
                 };
                 mask
             });
-            Command::SetMask {
-                clip_id: c.id.clone(),
-                mask,
-            }
+            (area.set)(c, mask)
         });
         if let Some(command) = command {
             session.apply(command);
         }
     };
     let shape = Memo::new(move |_| {
-        let shape = |c: &Clip| c.mask.as_ref().map(|m| name_of(&m.shape));
+        let shape = |c: &Clip| (area.get)(c).map(|m| name_of(&m.shape));
         let name = session.clip.with(|c| c.as_ref().and_then(shape));
         name.unwrap_or_default()
     });
     view! {
-        <Section title="Mask" open=false>
+        <Section title=area.title open=false>
+            {(!area.hint.is_empty()).then(|| view! { <p class="muted">{area.hint}</p> })}
             <label class="row-field">
                 <span>"Shape"</span>
                 <select on:change=choose>
@@ -1226,12 +1227,8 @@ fn MaskFields() -> impl IntoView {
                 </select>
             </label>
             <Show when=move || on.get()>
-                {numbers(&MASK)}
-                <Switch
-                    label="Hide the inside"
-                    get=|c| mask_of(c).invert
-                    set=|c, on| set_mask(c, |m| m.invert = on)
-                />
+                {numbers(area.numbers)}
+                <Switch label=area.invert_label get=area.inverted set=area.invert />
             </Show>
         </Section>
     }

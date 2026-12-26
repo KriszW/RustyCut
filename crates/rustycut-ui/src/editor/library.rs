@@ -275,6 +275,13 @@ pub fn TextAndShapes() -> impl IntoView {
         clip.transform.y = y;
         session.add_clip(clip, false, true);
     };
+    let add_adjustment = move |_| {
+        // Usually it is wanted for everything that comes after the playhead.
+        let at = session.playhead.get_untracked();
+        let rest = session.sequence.with_untracked(|s| s.duration_ms()) - at;
+        let length = if rest > 0 { rest } else { STILL_MS };
+        session.add_clip(Clip::new(0, length, ClipContent::Adjustment), false, true);
+    };
     let texts: [(&str, &str, TextStyle); 10] = [
         ("Title", "font-family: Poppins", |s| {
             let text = TextProps {
@@ -445,6 +452,12 @@ pub fn TextAndShapes() -> impl IntoView {
                 })
                 .collect_view()}
         </div>
+        <h2>"Adjustment"</h2>
+        <button type="button" class="button wide" disabled=locked on:click=add_adjustment>
+            <IconView icon=Icon::Adjust />
+            "Adjustment layer"
+        </button>
+        <p class="muted">"Its colours and blur change everything underneath it."</p>
         <Captions />
     }
 }
