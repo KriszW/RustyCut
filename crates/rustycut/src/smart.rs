@@ -441,8 +441,8 @@ const CAPTION_TRACK: &str = "Captions";
 pub struct CaptionOptions {
     /// Empty for the main sequence.
     pub sequence_id: String,
-    /// Media whose speech is captioned. Empty means every video, but no separate audio files,
-    /// because those are usually music.
+    /// Media whose speech is captioned. Empty means every video and every recorded voice. Other audio
+    /// files are usually music, so they only count if nobody speaks in the videos.
     pub asset_ids: Vec<String>,
     /// 0 chooses a number that suits the format.
     pub words_per_caption: usize,
@@ -450,6 +450,35 @@ pub struct CaptionOptions {
     pub y: Option<f64>,
     /// Text settings that differ from the default style.
     pub style: TextPatch,
+}
+
+/// Everything that is said in a sequence. `listen` writes down what is said in one file.
+fn speech(
+    project: &Project,
+    seq: &Sequence,
+    chosen: &[String],
+    words: usize,
+    listen: impl Fn(&Asset) -> Result<Vec<Segment>>,
+) -> Result<Vec<Segment>> {
+    let said_in = |wanted: &dyn Fn(&Asset) -> bool| {
+        let mut spoken = Vec::new();
+        let audible = seq.tracks.iter().filter(|t| !t.muted);
+        for clip in audible.flat_map(|t| &t.clips).filter(|c| !c.audio.muted) {
+            let asset = clip.media().and_then(|m| project.asset(&m.asset_id));
+            if let Some(asset) = asset.filter(|a| a.has_audio && wanted(a)) {
+                spoken.extend(spoken_during(clip, &listen(asset)?, words));
+            }
+        }
+        Ok(spoken)
+    };
+    if !chosen.is_empty() {
+        return said_in(&|a| chosen.contains(&a.id));
+    }
+    let spoken: Vec<Segment> = said_in(&|a| a.kind == AssetKind::Video || a.is_recording())?;
+    if spoken.is_empty() {
+        return said_in(&|a| a.kind == AssetKind::Audio);
+    }
+    Ok(spoken)
 }
 
 /// Captions for a timeline that already exists, on their own track. An older caption track is
@@ -473,30 +502,10 @@ pub fn caption_sequence(
     style.y = options.y.unwrap_or(style.y);
     options.style.apply(&mut style.text);
 
-    let mut spoken = Vec::new();
-    for clip in seq
-        .tracks
-        .iter()
-        .filter(|t| !t.muted)
-        .flat_map(|t| &t.clips)
-    {
-        let Some(asset) = clip.media().and_then(|m| project.asset(&m.asset_id)) else {
-            continue;
-        };
-        let chosen = if options.asset_ids.is_empty() {
-            asset.kind == AssetKind::Video
-        } else {
-            options.asset_ids.contains(&asset.id)
-        };
-        if chosen && asset.has_audio && !clip.audio.muted {
-            let transcript = folder.analysis(asset, Some(&model))?.transcript;
-            spoken.extend(spoken_during(
-                clip,
-                &transcript.unwrap_or_default(),
-                style.words,
-            ));
-        }
-    }
+    let spoken = speech(project, seq, &options.asset_ids, style.words, |asset| {
+        let transcript = folder.analysis(asset, Some(&model))?.transcript;
+        Ok(transcript.unwrap_or_default())
+    })?;
     let mut track = Track::new(CAPTION_TRACK, TrackKind::Visual);
     place_captions(&mut track, spoken, &style);
     if track.clips.is_empty() {
@@ -1043,6 +1052,48 @@ mod tests {
                 .iter()
                 .all(|r| r != "Strong words in the first seconds")
         );
+    }
+
+    #[test]
+    fn captions_hear_recorded_voices_and_music_only_if_nobody_else_speaks() {
+        let sound = |id: &str, name: &str| Asset {
+            name: name.into(),
+            kind: AssetKind::Audio,
+            ..asset(id, 5000)
+        };
+        let mut project = Project::new("Test", ProjectKind::Horizontal);
+        project.assets = vec![
+            asset("film", 5000),
+            sound("voice", "Voice 1.webm"),
+            sound("song", "Song.mp3"),
+        ];
+        let whole = Span {
+            start: 0,
+            end: 5000,
+        };
+        for a in &project.assets {
+            let mut track = Track::new(&a.name, TrackKind::Visual);
+            track.clips.push(media_clip(a, 0, whole, Fit::Cover));
+            project.sequences[0].tracks.push(track);
+        }
+        let heard = |silent: &[&str], chosen: &[&str]| {
+            let chosen: Vec<String> = chosen.iter().map(|c| c.to_string()).collect();
+            let said = speech(&project, &project.sequences[0], &chosen, 5, |a| {
+                let segment = Segment {
+                    start_ms: 0,
+                    end_ms: 1000,
+                    text: a.id.clone(),
+                };
+                let speaks = !silent.contains(&a.id.as_str());
+                Ok(speaks.then_some(segment).into_iter().collect())
+            });
+            let texts = said.unwrap().into_iter().map(|s| s.text);
+            texts.collect::<Vec<_>>()
+        };
+        assert_eq!(heard(&[], &[]), ["film", "voice"]);
+        assert_eq!(heard(&["film"], &[]), ["voice"]);
+        assert_eq!(heard(&["film", "voice"], &[]), ["song"]);
+        assert_eq!(heard(&[], &["song"]), ["song"]);
     }
 
     #[test]

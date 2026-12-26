@@ -6,7 +6,7 @@ use crate::ui::*;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use rustycut::{Asset, Clip, ClipContent, MediaProps, Ms};
+use rustycut::{Asset, Clip, ClipContent, MediaProps, Ms, RECORDING};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -55,11 +55,10 @@ async fn store(session: Session, data: Blob) -> Result<Asset, String> {
     } else {
         "webm"
     };
-    let count = session.project.with_untracked(|p| {
-        let voices = p.assets.iter().filter(|a| a.name.starts_with("Voice "));
-        voices.count()
-    });
-    let name = format!("Voice {}.{ending}", count + 1);
+    let count = session
+        .project
+        .with_untracked(|p| p.assets.iter().filter(|a| a.is_recording()).count());
+    let name = format!("{RECORDING}{}.{ending}", count + 1);
     if let Some((project, account)) = session.account() {
         let options = FilePropertyBag::new();
         options.set_type(&data.type_());

@@ -116,6 +116,16 @@ pub struct Asset {
     pub missing: bool,
 }
 
+/// How the names of voices begin that were recorded in the editor.
+pub const RECORDING: &str = "Voice ";
+
+impl Asset {
+    /// Sound that is certainly somebody who speaks, and not music.
+    pub fn is_recording(&self) -> bool {
+        self.kind == AssetKind::Audio && self.name.starts_with(RECORDING)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Sequence {
     #[serde(default)]

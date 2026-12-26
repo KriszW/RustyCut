@@ -189,15 +189,18 @@ pub fn beats(bass: &[f32]) -> Vec<Ms> {
     out
 }
 
-/// Splits what was said into short captions. Times inside a segment are estimated from the
-/// length of the words.
-pub fn captions(transcript: &[Segment], words_per_caption: usize) -> Vec<Segment> {
+/// Splits what was said into short captions of about the same length, so that no word is left over
+/// at the end. Times inside a segment are estimated from the length of the words.
+pub fn captions(transcript: &[Segment], most_words: usize) -> Vec<Segment> {
     let mut out = Vec::new();
     for s in transcript {
         let words: Vec<&str> = s.text.split_whitespace().collect();
         let total: usize = words.iter().map(|w| w.chars().count() + 1).sum();
         let mut done = 0;
-        for group in words.chunks(words_per_caption) {
+        let mut rest = &words[..];
+        for left in (1..=words.len().div_ceil(most_words)).rev() {
+            let (group, later) = rest.split_at(rest.len().div_ceil(left));
+            rest = later;
             let length: usize = group.iter().map(|w| w.chars().count() + 1).sum();
             let time = |chars: usize| {
                 s.start_ms + ((s.end_ms - s.start_ms) as f64 * chars as f64 / total as f64) as Ms
@@ -271,5 +274,16 @@ mod tests {
         assert_eq!(c.len(), 3);
         assert_eq!((c[0].start_ms, c[2].end_ms), (1000, 3000));
         assert!(c.windows(2).all(|w| w[0].end_ms == w[1].start_ms));
+    }
+
+    #[test]
+    fn captions_leave_no_word_alone_at_the_end() {
+        let said = [Segment {
+            start_ms: 0,
+            end_ms: 2000,
+            text: "and at night the whole Earth lights up".into(),
+        }];
+        let texts: Vec<_> = captions(&said, 7).into_iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["and at night the", "whole Earth lights up"]);
     }
 }
