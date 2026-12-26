@@ -256,9 +256,10 @@ fn with_filter(source: &Path, model: &Path, temp: &Path) -> Result<Vec<Segment>>
     if model.contains('\'') {
         return other("the path of the speech model must not contain an apostrophe");
     }
-    // A relative output name avoids having to escape the project path.
+    // A relative output name avoids having to escape the project path. Whisper always works on 30
+    // seconds. With less at once, it left out most of what was said while music was playing.
     let filter = format!(
-        "whisper=model='{}':language=auto:queue=20:destination=speech.json:format=json",
+        "whisper=model='{}':language=auto:queue=30:destination=speech.json:format=json",
         model.replace(':', "\\:")
     );
     let mut c = media::ffmpeg();
