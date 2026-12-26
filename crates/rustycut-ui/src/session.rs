@@ -889,14 +889,12 @@ impl Session {
         let sequence = self.sequence.get_untracked();
         let kind = if audio { Audio } else { Visual };
         let at = self.playhead.get_untracked();
-        let fits = |t: &&Track| {
-            t.kind == kind && !t.locked && t.free_start(at, clip.duration_ms, None) == at
-        };
+        let fits = |t: &&Track| t.accepts(kind) && t.free_start(at, clip.duration_ms, None) == at;
         let mut candidates = sequence.tracks.iter().filter(fits);
         let track = if overlay {
             // Overlays belong above whatever is already there.
             let covered = sequence.tracks.iter().rposition(|t| {
-                t.kind == kind
+                t.accepts(kind)
                     && t.clips
                         .iter()
                         .any(|c| c.start_ms < at + clip.duration_ms && c.end_ms() > at)
@@ -914,8 +912,7 @@ impl Session {
                 clip,
             },
             None if !audio && !overlay => {
-                let Some(track) = sequence.tracks.iter().find(|t| t.kind == kind && !t.locked)
-                else {
+                let Some(track) = sequence.tracks.iter().find(|t| t.accepts(kind)) else {
                     self.toasts.error("All video tracks are locked");
                     return;
                 };

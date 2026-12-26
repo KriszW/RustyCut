@@ -51,6 +51,45 @@ pub fn move_group(seq: &Sequence, clip_ids: &[String], delta: Ms, rows: i64) -> 
     Ok(Command::batch("Move clips", commands))
 }
 
+/// Moves a clip to a time. If something else is there already, it goes to another track.
+pub fn put(seq: &Sequence, clip_id: &str, start: Ms) -> Result<Vec<Command>> {
+    let on = |t: &&Track| t.clips.iter().any(|c| c.id == clip_id);
+    let missing = || EditError::NotFound("clip", clip_id.into());
+    let own = seq.tracks.iter().find(on).ok_or_else(missing)?;
+    let clip = own.clips.iter().find(|c| c.id == clip_id);
+    let clip = clip.ok_or_else(missing)?;
+    let free = |t: &&Track| t.free_start(start, clip.duration_ms, Some(clip_id)) == start;
+    let others = seq.tracks.iter().filter(|t| t.accepts(own.kind));
+    let (mut commands, mut track_id) = (Vec::new(), None);
+    if !free(&own) {
+        let track = match others.clone().find(free) {
+            Some(track) => track.id.clone(),
+            None => {
+                let name = match own.kind {
+                    TrackKind::Audio => "Audio",
+                    TrackKind::Visual => "Overlay",
+                };
+                let count = seq.tracks.iter().filter(|t| t.kind == own.kind).count();
+                let track = Track::new(format!("{name} {}", count + 1), own.kind);
+                let id = track.id.clone();
+                commands.push(Command::AddTrack {
+                    sequence_id: seq.id.clone(),
+                    track,
+                    index: None,
+                });
+                id
+            }
+        };
+        track_id = Some(track);
+    }
+    commands.push(Command::MoveClip {
+        clip_id: clip_id.into(),
+        start_ms: start,
+        track_id,
+    });
+    Ok(commands)
+}
+
 /// A clip together with where it comes from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
@@ -83,7 +122,7 @@ pub fn paste(seq: &Sequence, clips: &[Placed], at: Ms) -> (Command, Vec<String>)
         ids.extend(copies.iter().map(|c| c.id.clone()));
         let has_room = |t: &&Track| {
             let free = |c: &Clip| t.free_start(c.start_ms, c.duration_ms, None) == c.start_ms;
-            t.kind == kind && !t.locked && copies.iter().all(free)
+            t.accepts(kind) && copies.iter().all(free)
         };
         // In another sequence the original track does not exist, but a similar one may have room.
         let own = seq.track(from).filter(has_room);
@@ -139,8 +178,7 @@ pub fn detach_audio(project: &Project, clip_id: &str) -> Result<Command> {
     sound.audio = clip.audio.clone();
     sound.keyframes = clip.keyframes.iter().filter(heard).cloned().collect();
     let free = seq.tracks.iter().find(|t| {
-        t.kind == TrackKind::Audio
-            && !t.locked
+        t.accepts(TrackKind::Audio)
             && t.free_start(clip.start_ms, clip.duration_ms, None) == clip.start_ms
     });
     let add = match free {

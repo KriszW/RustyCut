@@ -269,7 +269,7 @@ enum Source {
 }
 
 /// Cuts a clip in two at a position inside it.
-fn split(clip: &Clip, at_ms: Ms, new_id: &str) -> (Clip, Clip) {
+pub(crate) fn split(clip: &Clip, at_ms: Ms, new_id: &str) -> (Clip, Clip) {
     let left_len = at_ms - clip.start_ms;
     let mut right = clip.clone();
     right.id = new_id.to_string();

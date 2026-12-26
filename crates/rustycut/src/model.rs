@@ -234,6 +234,24 @@ pub enum TrackKind {
     Audio,
 }
 
+/// What a track is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackRole {
+    #[default]
+    Normal,
+    /// One of several cameras. Hidden, because the cut shows it.
+    Camera,
+    /// Shows one camera at a time.
+    Cut,
+}
+
+impl TrackRole {
+    fn is_normal(&self) -> bool {
+        *self == TrackRole::Normal
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Track {
     #[serde(default)]
@@ -246,6 +264,9 @@ pub struct Track {
     pub hidden: bool,
     #[serde(default)]
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "TrackRole::is_normal")]
+    #[schemars(skip)]
+    pub role: TrackRole,
     /// Sorted by start time. Clips on one track never overlap.
     #[serde(default)]
     pub clips: Vec<Clip>,
@@ -260,8 +281,15 @@ impl Track {
             muted: false,
             hidden: false,
             locked: false,
+            role: TrackRole::Normal,
             clips: Vec::new(),
         }
+    }
+
+    /// Whether something of this kind can be put here without being asked. On the hidden track of a
+    /// camera it would disappear.
+    pub fn accepts(&self, kind: TrackKind) -> bool {
+        self.kind == kind && !self.locked && self.role != TrackRole::Camera
     }
 
     /// The start closest to `wanted` where a clip of `duration` fits without overlapping.

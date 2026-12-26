@@ -1498,6 +1498,80 @@ fn a_clip_follows_an_object_in_a_video() {
     }
 }
 
+/// Two cameras and a microphone recorded the same event, but began at other times.
+#[test]
+fn recordings_are_matched_by_their_sound_and_cameras_switched() {
+    let (_dir, folder, mut p) = project();
+    // Tones of changing pitch and length that do not repeat.
+    let event = "aevalsrc='sin(2*PI*(250+90*mod(floor(t*5)*floor(t*5)*7,23))*t)*gt(mod(floor(t*5)*floor(t*5)*13,17),5)\
+                 *exp(-4*mod(t*5,1))':s=48000:d=14";
+    let far = format!(
+        "{event}[e];anoisesrc=a=0.01:d=14[n];[e]volume=0.3,lowpass=f=1500[q];[q][n]amix=normalize=0"
+    );
+    for (name, sound, color, from, length) in [
+        ("one.mp4", event, "red", "0", "10"),
+        ("two.mp4", &far, "blue", "3.37", "9"),
+        ("mic.wav", event, "", "1.2", "7"),
+    ] {
+        let picture = format!("color={color}:s=320x180:r=30:d={length}");
+        let sound = format!("{sound},atrim=start={from},asetpts=PTS-STARTPTS");
+        let mut args = vec!["-filter_complex", &sound, "-t", length];
+        if !color.is_empty() {
+            args = [&["-f", "lavfi", "-i", &picture][..], &args].concat();
+        }
+        ffmpeg(&args, &folder.root().join(name));
+    }
+    folder.rescan(&mut p).unwrap();
+    let id = |name: &str| p.assets.iter().find(|a| a.name == name).unwrap().id.clone();
+    let clips = [
+        (0, media_clip(&id("one.mp4"), 2000, 9000, 500, 1.0)),
+        (0, media_clip(&id("two.mp4"), 11_000, 8000, 1000, 1.0)),
+        (2, media_clip(&id("mic.wav"), 0, 7000, 0, 1.0)),
+    ];
+    let ids = clips.clone().map(|(_, c)| c.id);
+    for (track, clip) in clips {
+        add(&mut p, track, clip);
+    }
+    let run = |p: &mut Project, tool: ClipTool| {
+        let result = clip_tools::run(&folder, p, &tool, &Cancel::default(), |_| {});
+        p.apply(&result.unwrap().command).unwrap();
+    };
+    let starts = |p: &Project| ids.clone().map(|id| p.find_clip(&id).unwrap().2.start_ms);
+    // The event began at 1500 on the timeline.
+    let check = |got: [Ms; 3], want: [Ms; 3]| {
+        let off = got.iter().zip(want).map(|(a, b)| (a - b).abs()).max();
+        assert!(off < Some(6), "{got:?} instead of {want:?}");
+    };
+    let mut synced = p.clone();
+    let tool = ClipTool::SyncSound {
+        clip_id: ids[0].clone(),
+        other_ids: ids[1..].to_vec(),
+    };
+    run(&mut synced, tool);
+    check(starts(&synced), [2000, 1500 + 3370 + 1000, 1500 + 1200]);
+
+    let tool = ClipTool::MakeMulticam {
+        clip_ids: ids[..2].to_vec(),
+        sync: true,
+    };
+    run(&mut p, tool);
+    check(starts(&p), [2000, 5870, 0]);
+    let sequence = p.sequences[0].id.clone();
+    let cuts = [(7000, 2), (9000, 1)].map(|(at_ms, camera)| cameras::Cut { at_ms, camera });
+    let switch = cameras::switch(&p, &sequence, &cuts).unwrap();
+    p.apply(&switch).unwrap();
+    for (at, color) in [
+        (6900, [255, 0, 0]),
+        (7100, [0, 0, 255]),
+        (8900, [0, 0, 255]),
+        (9100, [255, 0, 0]),
+        (12_000, [0, 0, 255]),
+    ] {
+        let got = rgb(&frame(&folder, &p, at), 160, 90);
+        assert!(close(got, color, 6), "{at}: {got:?}");
+    }
+}
+
 #[test]
 fn blend_modes_follow_the_css_formulas() {
     let (_dir, folder, mut p) = project();

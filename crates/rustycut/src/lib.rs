@@ -5,6 +5,7 @@
 //! analyses footage and talks to AI agents. It has no user interface and works headless.
 
 pub mod arrange;
+pub mod cameras;
 pub mod command;
 pub mod draw;
 pub mod evaluate;
@@ -54,6 +55,8 @@ pub mod smart;
 mod speaker;
 #[cfg(feature = "native")]
 mod stretch;
+#[cfg(feature = "native")]
+mod sync;
 #[cfg(feature = "native")]
 mod track;
 #[cfg(feature = "native")]

@@ -4,6 +4,7 @@
 //! without extra work.
 
 use crate::arrange::{Motion, Ramp, set_motion, set_ramp};
+use crate::cameras::{self, Cut};
 use crate::clip_tools::{self, ClipTool};
 use crate::command::Command;
 use crate::document;
@@ -373,6 +374,14 @@ struct RampArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct SwitchArgs {
+    /// Empty for the main sequence.
+    #[serde(default)]
+    sequence_id: String,
+    cuts: Vec<Cut>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct TranscriptArgs {
     asset_id: String,
 }
@@ -448,6 +457,10 @@ fn shorten(tool: &str, schema: &mut Value) {
             "/properties/sequence/properties/tracks/items",
             "A track in the form that add_track takes.",
         ),
+        "set_look_area" => refer(
+            "/properties/area",
+            "A shape in the form that set_mask takes.",
+        ),
         "add_track" => refer(
             "/properties/track/properties/clips/items",
             "A clip in the form that add_clip takes.",
@@ -459,7 +472,7 @@ fn shorten(tool: &str, schema: &mut Value) {
                 ("audio", "patch of set_audio"),
                 ("key", "key of set_key"),
                 ("mask", "mask of set_mask"),
-                ("look_area", "area of set_look_area"),
+                ("look_area", "mask of set_mask"),
                 ("transition", "transition of set_transition"),
                 ("exit", "exit of set_exit"),
                 ("keyframes", "keyframes of set_keyframes"),
@@ -549,6 +562,11 @@ pub fn specs() -> Vec<ToolSpec> {
             "set_speed_ramp",
             "Let the speed change within a video or sound clip, for example slow motion in the middle, or go back to a constant speed with null. The clip keeps showing the same part of its file, so it gets shorter or longer and later clips on the track move along. For other changes use set_keyframes with speed.",
             schema_of::<RampArgs>(),
+        ),
+        tool(
+            "switch_cameras",
+            "Show other cameras after make_multicam, each until the next cut.",
+            schema_of::<SwitchArgs>(),
         ),
         tool("undo", "Undo the last edit made here.", nothing.clone()),
         tool("redo", "Redo the last undone edit.", nothing.clone()),
@@ -691,6 +709,13 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             let clip = ws.project.find_clip(&args.clip_id);
             let length = clip.map(|(_, _, c)| c.duration_ms);
             done(json!({"applied": name, "duration_ms": length}))
+        }
+        "switch_cameras" => {
+            ws.reload_if_changed()?;
+            let args: SwitchArgs = parse(args)?;
+            let id = ws.sequence(&args.sequence_id)?.id.clone();
+            ws.apply(cameras::switch(&ws.project, &id, &args.cuts)?)?;
+            done(json!({"applied": name}))
         }
         "undo" => done(json!({"undone": ws.undo()?})),
         "redo" => done(json!({"redone": ws.redo()?})),

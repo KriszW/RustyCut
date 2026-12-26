@@ -12,7 +12,7 @@ use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::render::{retimed, video_start};
 use crate::smart::{self, CaptionOptions};
-use crate::{speaker, track};
+use crate::{cameras, speaker, sync, track};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -56,6 +56,23 @@ pub enum ClipTool {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resize: Option<bool>,
     },
+    /// Move clips so that their sound fits another clip: recordings of the same event by other
+    /// cameras or a separate microphone.
+    SyncSound {
+        /// Stays where it is.
+        clip_id: String,
+        other_ids: Vec<String>,
+    },
+    /// Edit an event that several cameras recorded. Every camera gets a hidden track, Camera 1 and so
+    /// on, and a track named Cameras shows one at a time. Then use switch_cameras.
+    MakeMulticam {
+        /// The videos, and the sound if it was recorded separately. The first camera is visible and
+        /// heard at the beginning.
+        clip_ids: Vec<String>,
+        /// Whether to move them so that their sound fits. Turn off if they are in the right places.
+        #[serde(default = "yes")]
+        sync: bool,
+    },
     /// Calm down shaky footage. The edges are cropped a little.
     Stabilize { clip_id: String },
     /// Reduce constant background noise such as wind, hum or a fan.
@@ -98,6 +115,9 @@ pub enum ClipTool {
     BlurBackground { clip_id: String },
 }
 
+fn yes() -> bool {
+    true
+}
 fn freeze_length() -> Ms {
     2000
 }
@@ -122,6 +142,7 @@ impl ClipTool {
             | ClipTool::FreezeFrame { clip_id, .. }
             | ClipTool::FollowSpeaker { clip_id }
             | ClipTool::FollowObject { clip_id, .. }
+            | ClipTool::SyncSound { clip_id, .. }
             | ClipTool::Stabilize { clip_id }
             | ClipTool::RemoveNoise { clip_id }
             | ClipTool::EnhanceVoice { clip_id }
@@ -133,6 +154,7 @@ impl ClipTool {
             | ClipTool::MarkBeats { clip_id }
             | ClipTool::DetachAudio { clip_id }
             | ClipTool::BlurBackground { clip_id } => clip_id,
+            ClipTool::MakeMulticam { clip_ids, .. } => clip_ids.first().map_or("", |id| id),
             ClipTool::AddCaptions(_) => "",
         }
     }
@@ -198,8 +220,27 @@ pub fn run(
         // Otherwise this would only come up after all the work.
         return other(format!("track \"{}\" is locked", track.name));
     }
-    if let ClipTool::FollowObject { .. } = tool {
-        return follow_object(folder, project, (seq, clip), tool, cancel, &mut progress);
+    match tool {
+        ClipTool::FollowObject { .. } => {
+            return follow_object(folder, project, (seq, clip), tool, cancel, &mut progress);
+        }
+        ClipTool::SyncSound { other_ids, .. } => {
+            let mut ids = other_ids.clone();
+            ids.retain(|other| other != id);
+            ids.insert(0, id.into());
+            let starts = matching_starts(folder, project, &ids, cancel, &mut progress)?;
+            return Ok(move_to_match(project, &seq.id, &ids, &starts)?.into());
+        }
+        ClipTool::MakeMulticam { clip_ids, sync } => {
+            let starts = if *sync {
+                matching_starts(folder, project, clip_ids, cancel, &mut progress)?
+            } else {
+                let start = |id: &String| project.find_clip(id).map_or(0, |(_, _, c)| c.start_ms);
+                clip_ids.iter().map(start).collect()
+            };
+            return Ok(cameras::multicam(project, clip_ids, &starts)?.into());
+        }
+        _ => {}
     }
     let media = clip
         .media()
@@ -225,7 +266,9 @@ pub fn run(
             at_ms, duration_ms, ..
         } => s.freeze(*at_ms, *duration_ms),
         ClipTool::FollowSpeaker { .. } => s.follow_speaker(&mut progress),
-        ClipTool::FollowObject { .. } => unreachable!("handled above"),
+        ClipTool::FollowObject { .. }
+        | ClipTool::SyncSound { .. }
+        | ClipTool::MakeMulticam { .. } => unreachable!("handled above"),
         ClipTool::Stabilize { .. } => s.stabilize(&mut progress),
         ClipTool::RemoveNoise { .. } => s.sound(
             "without noise",
@@ -780,6 +823,139 @@ impl Subject<'_> {
         }
         Ok(Command::batch("Mark beats", commands).into())
     }
+}
+
+/// Where each clip has to begin so that all of them sound the same at the same time. The first one
+/// stays. The others can end up before the start of the timeline.
+fn matching_starts(
+    folder: &Folder,
+    project: &Project,
+    clip_ids: &[String],
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(f64),
+) -> Result<Vec<Ms>> {
+    struct Recording<'a> {
+        name: &'a str,
+        clip: &'a Clip,
+        /// Where in its file the clip begins.
+        source_in: f64,
+        sound: usize,
+        /// Where its file begins on the timeline.
+        zero: Option<f64>,
+    }
+    let mut sounds: Vec<(&str, sync::Sound)> = Vec::new();
+    let mut all: Vec<Recording> = Vec::new();
+    for (n, id) in clip_ids.iter().enumerate() {
+        let found = project.find_clip(id);
+        let (_, _, clip) = found.ok_or_else(|| Error::Other(format!("clip not found: {id}")))?;
+        let asset = clip.media().and_then(|m| project.asset(&m.asset_id));
+        let (Some(media), Some(asset)) = (clip.media(), asset.filter(|a| a.has_audio)) else {
+            return other("only clips with sound can be matched");
+        };
+        let changing = |k: &Keyframe| k.property == KeyframeProperty::Speed;
+        if media.speed != 1.0 || clip.keyframes.iter().any(changing) {
+            return other(format!("\"{}\" has to play at normal speed", asset.name));
+        }
+        let known = sounds.iter().position(|(id, _)| *id == asset.id);
+        let sound = match known {
+            Some(i) => i,
+            None => {
+                sounds.push((&asset.id, sync::listen(&folder.asset_path(asset)?, cancel)?));
+                sounds.len() - 1
+            }
+        };
+        let source_in = media.source_in_ms as f64;
+        all.push(Recording {
+            name: &asset.name,
+            clip,
+            source_in,
+            sound,
+            zero: (n == 0).then_some(clip.start_ms as f64 - source_in),
+        });
+        progress(0.8 * (n + 1) as f64 / clip_ids.len() as f64);
+    }
+    if all.len() < 2 {
+        return other("choose at least two clips");
+    }
+    // Two cameras may not have recorded at the same time, but a third one did with both.
+    loop {
+        let mut news = false;
+        for i in 0..all.len() {
+            if all[i].zero.is_some() {
+                continue;
+            }
+            for k in 0..all.len() {
+                let Some(zero) = all[k].zero else { continue };
+                cancel.check()?;
+                let begins = if all[k].sound == all[i].sound {
+                    Some(0.0)
+                } else {
+                    sync::offset(&sounds[all[k].sound].1, &sounds[all[i].sound].1)
+                };
+                if let Some(ms) = begins {
+                    all[i].zero = Some(zero + ms);
+                    news = true;
+                    break;
+                }
+            }
+        }
+        let missing = all.iter().find(|r| r.zero.is_none());
+        match missing {
+            Some(r) if !news => {
+                return other(format!(
+                    "\"{}\" does not sound like the others. Were they recorded at the same time?",
+                    r.name
+                ));
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    let start = |r: &Recording| match r.zero {
+        Some(zero) => (zero + r.source_in).round() as Ms,
+        None => r.clip.start_ms,
+    };
+    Ok(all.iter().map(start).collect())
+}
+
+/// Moves clips to where they fit. The first one stays, so what would begin before the timeline is
+/// shortened.
+fn move_to_match(
+    project: &Project,
+    seq_id: &str,
+    ids: &[String],
+    starts: &[Ms],
+) -> Result<Command> {
+    let mut work = project.clone();
+    let mut commands = Vec::new();
+    for (id, start) in ids.iter().zip(starts).skip(1) {
+        let found = work.find_clip(id).filter(|(s, _, _)| s.id == seq_id);
+        let Some((_, _, clip)) = found else {
+            return other("the clips have to be in the same sequence");
+        };
+        let mut start = *start;
+        if start < 0 {
+            if clip.duration_ms + start <= 0 {
+                return other("a part of the recording would begin before the timeline");
+            }
+            let trim = Command::TrimClip {
+                clip_id: id.clone(),
+                start_ms: clip.start_ms - start,
+                duration_ms: clip.duration_ms + start,
+            };
+            work.apply(&trim)?;
+            commands.push(trim);
+            start = 0;
+        }
+        let Some(seq) = work.sequence(seq_id) else {
+            return other("sequence not found");
+        };
+        for step in arrange::put(seq, id, start)? {
+            work.apply(&step)?;
+            commands.push(step);
+        }
+    }
+    Ok(Command::batch("Match by sound", commands))
 }
 
 /// Longer side of the pictures in which objects are searched.
