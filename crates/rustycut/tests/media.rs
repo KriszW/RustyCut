@@ -1337,7 +1337,7 @@ fn odd_files_and_failed_saves_do_no_harm() {
     assert_eq!(ws.project().assets.len(), 1);
 
     // A folder in place of the temporary file makes saving impossible.
-    let blocker = folder.root().join("project.rustycut.tmp");
+    let blocker = folder.root().join(".rustycut/project.rustycut.tmp");
     std::fs::create_dir(&blocker).unwrap();
     let rename = |name: &str| Command::RenameProject { name: name.into() };
     assert!(ws.apply(rename("Failed")).is_err());

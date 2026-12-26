@@ -6,6 +6,7 @@
 use crate::arrange::{Motion, set_motion};
 use crate::clip_tools::{self, ClipTool};
 use crate::command::Command;
+use crate::document;
 use crate::folder::{Folder, PROJECT_FILE, parse_project};
 use crate::llm::LlmConfig;
 use crate::media::{Cancel, Error, Result, io_err, other};
@@ -119,8 +120,16 @@ impl Workspace {
         if text == self.on_disk {
             return Ok(false);
         }
-        self.project = parse_project(&text)?;
+        let mut project = parse_project(&text)?;
+        for asset in &mut project.assets {
+            // This is not in the file. The next scan finds out whether it is still true.
+            asset.missing = self.project.asset(&asset.id).is_some_and(|a| a.missing);
+        }
         self.on_disk = text;
+        if project == self.project {
+            return Ok(false);
+        }
+        self.project = project;
         self.changed_outside = true;
         // Old undo steps may not fit the new content.
         self.undo.clear();
@@ -134,10 +143,19 @@ impl Workspace {
         std::mem::take(&mut self.changed_outside)
     }
 
-    fn save(&mut self) -> Result<()> {
-        if self.persistent {
-            self.folder.save(&self.project)?;
-            self.on_disk = read_file(&self.folder)?;
+    /// Writes the file only if something in it is different.
+    fn save(&mut self, keep_previous: bool) -> Result<()> {
+        if !self.persistent {
+            return Ok(());
+        }
+        let text = document::write(&self.project);
+        if text != self.on_disk {
+            if keep_previous {
+                // Without the history, editing still has to work.
+                let _ = self.keep_previous();
+            }
+            self.folder.write(&text)?;
+            self.on_disk = text;
         }
         Ok(())
     }
@@ -148,13 +166,7 @@ impl Workspace {
         self.reload_if_changed()?;
         let (project, edits) = (self.project.clone(), self.log.len());
         let was_empty = project.sequences.iter().all(|s| s.duration_ms() == 0);
-        let result = change(self).and_then(|result| {
-            if self.persistent && !was_empty {
-                // Without the history, editing still has to work.
-                let _ = self.keep_previous();
-            }
-            self.save().map(|()| result)
-        });
+        let result = change(self).and_then(|result| self.save(!was_empty).map(|()| result));
         if result.is_err() {
             // Otherwise an edit that was reported as failed would be saved with the next one.
             self.project = project;
@@ -614,32 +626,6 @@ fn new_ids(command: &Command) -> Vec<&str> {
 
 /// A sequence with the clips in a range of time, without settings that have their usual value.
 pub fn describe(seq: &Sequence, range: std::ops::Range<Ms>) -> Value {
-    fn drop_usual(value: &mut Value, usual: &Value) {
-        let (Some(o), Some(usual)) = (value.as_object_mut(), usual.as_object()) else {
-            return;
-        };
-        o.retain(|name, v| {
-            let Some(usual) = usual.get(name) else {
-                return true;
-            };
-            drop_usual(v, usual);
-            v != usual && v.as_object().is_none_or(|o| !o.is_empty())
-        });
-    }
-    let usual = |content: ClipContent| {
-        let mut usual = json!(Clip::new(-1, -1, content));
-        usual["content"]
-            .as_object_mut()
-            .map(|content| content.remove("type"));
-        usual
-    };
-    let texts = usual(ClipContent::Text(TextProps {
-        // Always shown, whatever it says.
-        text: String::new(),
-        ..Default::default()
-    }));
-    let shapes = usual(ClipContent::Shape(ShapeProps::default()));
-    let media = usual(ClipContent::Media(MediaProps::default()));
     let mut shown = json!(seq);
     for (track, value) in seq
         .tracks
@@ -648,20 +634,7 @@ pub fn describe(seq: &Sequence, range: std::ops::Range<Ms>) -> Value {
     {
         let clips = track.clips.iter();
         let near = clips.filter(|c| c.start_ms < range.end && c.end_ms() > range.start);
-        value["clips"] = near
-            .map(|clip| {
-                let mut value = json!(clip);
-                drop_usual(
-                    &mut value,
-                    match &clip.content {
-                        ClipContent::Text(_) => &texts,
-                        ClipContent::Shape(_) => &shapes,
-                        ClipContent::Media(_) => &media,
-                    },
-                );
-                value
-            })
-            .collect();
+        value["clips"] = near.map(document::short_clip).collect();
     }
     shown
 }

@@ -3,6 +3,7 @@
 
 use crate::analysis::Analysis;
 use crate::command::{Command, is_safe_relative_path};
+use crate::document;
 use crate::hdr::Hdr;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
@@ -68,10 +69,13 @@ impl Folder {
 
     /// Writes through a temporary file so a crash never leaves a half-written project.
     pub fn save(&self, project: &Project) -> Result<()> {
+        self.write(&document::write(project))
+    }
+
+    pub(crate) fn write(&self, text: &str) -> Result<()> {
         let target = self.root.join(PROJECT_FILE);
-        let temp = self.root.join(format!("{PROJECT_FILE}.tmp"));
-        let json = serde_json::to_vec_pretty(project).expect("projects serialise");
-        std::fs::write(&temp, json).map_err(io_err(temp.display()))?;
+        let temp = self.cache_path(&format!("{PROJECT_FILE}.tmp"))?;
+        std::fs::write(&temp, text).map_err(io_err(temp.display()))?;
         std::fs::rename(&temp, &target).map_err(io_err(target.display()))
     }
 

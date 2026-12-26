@@ -220,6 +220,8 @@ the settings, and `rustycut download-model` gets a speech model.
   process check them, stores each one in the database and then sends it to everybody. If anything
   fails, the actor is replaced by a new one that continues from the database.
 - **Preview and export use the same maths.** Tests compare the two.
+- **Usual settings are not in the project file.** Changing one of them would therefore change every saved
+  project. A test compares them with `document-defaults.json` and fails if that happens.
 - **Going back is an edit as well.** Restoring a version sends the difference to everybody like any
   other change, so it can be undone, and nobody has to load the project again.
 - **Reels are chosen in two steps.** The language model reads the transcript in parts and suggests
