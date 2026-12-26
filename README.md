@@ -20,11 +20,12 @@ An AI-assisted video editor for desktop, web and phone, with a server you host y
 |---|---|
 | **Timeline** | Any number of tracks, several selected clips at once, copy and paste (also only the look), snapping, markers, waveforms, trimming to the playhead, several sequences per project |
 | **Picture** | Position, scale, rotation, crop, mirroring, alignment, opacity, 9 blend modes, masks in 9 shapes with soft edges, green screen with spill removal |
-| **Colour** | Brightness, contrast, saturation, hue, warmth, tint, shadows, highlights, fade, sharpness, blur, vignette, and 11 ready-made looks |
-| **Motion** | Keyframes for position, scale, rotation, opacity and volume with 6 kinds of movement; 13 ways to enter and leave; ready-made zooms, pans, pulse and shake |
+| **Colour** | Brightness, contrast, saturation, hue, warmth, tint, shadows, highlights, fade, sharpness, blur, vignette, and 11 ready-made looks; colour wheels, curves, looks from `.cube` files (LUT); adjustment layers, looks for one area of the picture; waveform, RGB parade, vectorscope and histogram |
+| **Motion** | Keyframes for position, scale, rotation, opacity, volume, speed and all colours with 6 kinds of movement; clips that follow a moving object; 13 ways to enter and leave; ready-made zooms, pans, pulse and shake |
 | **Text** | 8 fonts, outline, shadow, box, spacing; typed, fading, rising and spoken words; highlight for the word that is being said; automatic captions in 5 styles; 9 shapes |
 | **Sound** | Volume, fades, detaching from video, voice recording, noise removal, clear voice, even loudness, music that gets quiet under speech |
-| **Clip tools** | Speed, reverse, freeze frame, stabilise, smooth slow motion, remove silences, split at scenes, mark beats, blurred background, follow the speaker |
+| **Clip tools** | Speed, speed changes within a clip, reverse, freeze frame, stabilise, smooth slow motion, remove silences, split at scenes, mark beats, blurred background, follow the speaker |
+| **Several cameras** | Matches recordings by their sound, also those of a separate microphone; all cameras next to each other; switching by click or key, also while playing |
 | **Export** | MP4, WebM, GIF, MP3 and WAV, from 480p to 4K and 15 to 60 frames per second |
 
 Tools that calculate new media, such as *Reverse*, save it as a new file in the project. The original
@@ -38,9 +39,20 @@ stays as it is.
 | M | Add a marker | Ctrl+A | Select everything |
 | Left, Right | One frame; with Shift one second | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
 | Up, Down | Previous or next cut or marker | Delete | Delete; with Shift the gap closes |
+| 1 to 9 | Switch to this camera | Escape | Select nothing |
 
 Shift+click adds a clip to the selection, and dragging on an empty part of the timeline selects
 everything inside the rectangle.
+
+Some things are not obvious at first:
+
+- **One look for everything:** *Text → Adjustment layer* adds a clip that changes the colours of
+  everything underneath it.
+- **Looks from other programs:** add a `.cube` file like a video, then choose it under *Look ? LUT*.
+- **Hide a face that moves:** add an adjustment layer with blur and a mask, place it on the face, press
+  *Follow an object* and draw a box around the face. Check the whole video before you publish it.
+- **Several cameras:** put one clip of each on the timeline, select all of them and press *Multi-camera*.
+  Then click the camera that should be visible, or press its number.
 
 ## Run your own server
 
@@ -242,7 +254,12 @@ the settings, and `rustycut download-model` gets a speech model.
 - **One actor per open project.** It receives the edits of all people one by one, lets its own engine
   process check them, stores each one in the database and then sends it to everybody. If anything
   fails, the actor is replaced by a new one that continues from the database.
-- **Preview and export use the same maths.** Tests compare the two.
+- **Preview and export use the same maths.** Tests compare the two. `draw.rs` plans every step of a
+  picture. The export carries the plan out with wgpu and the preview with WebGL, from the same shaders,
+  whenever the browser cannot show something exactly by itself.
+- **Cameras are ordinary clips.** Every camera has a hidden track, and a cut puts a copy of a piece of it
+  on the visible one. Recordings are matched in two steps: by the moments in which they get louder, and
+  then by the sound waves (`sync.rs`).
 - **Usual settings are not in the project file.** Changing one of them would therefore change every saved
   project. A test compares them with `document-defaults.json` and fails if that happens.
 - **Going back is an edit as well.** Restoring a version sends the difference to everybody like any
@@ -326,6 +343,12 @@ even with 10,000 clips.
 - The server runs as a single process, which is enough for about 300 people at the same time. It is
   not made for a public service.
 - Sharpness looks a little stronger in the preview than in the export, because the preview is smaller.
+- FFmpeg rounds colours a little differently from the graphics card. In extreme looks the difference is up
+  to 5 of 255.
+- Objects are followed by what they look like. That fails if they turn around completely or leave the
+  picture for longer. The clip can then be split and follow the object again.
+- The clocks of two cameras are never exactly the same. After an hour, sound and picture can be apart by
+  a few hundredths of a second. For long recordings, split the clips and match the parts.
 - Recording a voice needs HTTPS or `localhost`, because browsers block the microphone elsewhere.
 - In the preview, sound is not louder than 100 %. The export applies volumes up to 200 %.
 

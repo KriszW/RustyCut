@@ -292,6 +292,11 @@ impl Track {
         self.kind == kind && !self.locked && self.role != TrackRole::Camera
     }
 
+    /// Whether the number in the name of a new track counts this one.
+    pub fn is_counted(&self, kind: TrackKind) -> bool {
+        self.kind == kind && self.role == TrackRole::Normal
+    }
+
     /// The start closest to `wanted` where a clip of `duration` fits without overlapping.
     pub fn free_start(&self, wanted: Ms, duration: Ms, ignore: Option<&str>) -> Ms {
         let wanted = wanted.max(0);

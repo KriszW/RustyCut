@@ -187,6 +187,24 @@ def test_dangerous_or_broken_files_are_refused(anna: Person, video: Path, tmp_pa
     )
 
 
+def test_looks_from_other_programs_can_be_uploaded(anna: Person, tmp_path: Path):
+    project = anna.create_project()
+    look = tmp_path / "Warm.cube"
+    look.write_text("LUT_1D_SIZE 2\n0.1 0 0\n1 0.9 0.8\n")
+    asset = anna.upload(project, look)
+    assert (asset["kind"], asset["path"]) == ("lut", "Warm.cube")
+    link = media_link(anna, project, asset["id"], "original")
+    answer = anna.client.get(link)
+    assert answer.content == look.read_bytes()
+    assert answer.headers["content-type"].startswith("text/plain")
+
+    path = f"/projects/{project}/uploads"
+    broken = b"<script>alert(1)</script>"
+    body = {"file_name": "broken.cube", "size": len(broken)}
+    upload = anna.request("POST", path, 201, json=body)
+    anna.request("PUT", f"{path}/{upload['id']}?offset=0", 422, content=broken)
+
+
 def test_a_local_project_can_be_imported_with_its_media(anna: Person, video: Path):
     source = anna.create_project()
     with anna.live(source) as a:

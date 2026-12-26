@@ -69,7 +69,7 @@ pub fn put(seq: &Sequence, clip_id: &str, start: Ms) -> Result<Vec<Command>> {
                     TrackKind::Audio => "Audio",
                     TrackKind::Visual => "Overlay",
                 };
-                let count = seq.tracks.iter().filter(|t| t.kind == own.kind).count();
+                let count = seq.tracks.iter().filter(|t| t.is_counted(own.kind)).count();
                 let track = Track::new(format!("{name} {}", count + 1), own.kind);
                 let id = track.id.clone();
                 commands.push(Command::AddTrack {
@@ -141,7 +141,7 @@ pub fn paste(seq: &Sequence, clips: &[Placed], at: Ms) -> (Command, Vec<String>)
                     TrackKind::Audio => "Audio",
                     TrackKind::Visual => "Overlay",
                 };
-                let count = seq.tracks.iter().filter(|t| t.kind == kind).count();
+                let count = seq.tracks.iter().filter(|t| t.is_counted(kind)).count();
                 let mut track = Track::new(format!("{name} {}", count + 1), kind);
                 track.clips = copies;
                 track.clips.sort_by_key(|c| c.start_ms);

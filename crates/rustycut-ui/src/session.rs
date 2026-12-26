@@ -923,7 +923,11 @@ impl Session {
                 }
             }
             None => {
-                let count = sequence.tracks.iter().filter(|t| t.kind == kind).count();
+                let count = sequence
+                    .tracks
+                    .iter()
+                    .filter(|t| t.is_counted(kind))
+                    .count();
                 let name = if audio { "Audio" } else { "Overlay" };
                 let mut track = Track::new(format!("{name} {}", count + 1), kind);
                 track.clips.push(clip);

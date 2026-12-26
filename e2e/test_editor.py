@@ -50,6 +50,26 @@ def speech(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return file
 
 
+@pytest.fixture(scope="module")
+def cameras(tmp_path_factory: pytest.TempPathFactory) -> list[Path]:
+    """The same event from two cameras. The second one began 1.5 seconds later. In the first one, a
+    detailed square moves to the right."""
+    folder = tmp_path_factory.mktemp("cameras")
+    n = "floor(t*5)"
+    tone = f"sin(2*PI*(250+90*mod(sin({n}*78.233)*4375.8,20))*t)*exp(-4*mod(t*5,1))"
+    event = f"aevalsrc='{tone}*gt(mod(abs(sin({n}*12.99)*437.58),1),0.35)':s=48000:d=12"
+    square = "mandelbrot=s=90x90:r=30:start_scale=0.8:end_scale=0.8[o];"
+    moving = "color=gray:s=640x360:r=30[b];[b][o]overlay=x='60+40*t':y=130"
+    files = []
+    for name, picture, start in (("one", square + moving, 0), ("two", "color=blue:s=640x360:r=30", 1.5)):
+        sound = f"{event},atrim=start={start},asetpts=PTS-STARTPTS"
+        command = ["ffmpeg", "-v", "error", "-filter_complex", f"{picture}[v];{sound}[a]"]
+        command += ["-map", "[v]", "-map", "[a]", "-t", "9", "-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        files.append(folder / f"{name}.mp4")
+        subprocess.run([*command, "-c:a", "aac", str(files[-1])], check=True)
+    return files
+
+
 def open_page(browser: Browser, phone: bool = False) -> tuple[Page, list[str]]:
     size = {"width": 390, "height": 780} if phone else {"width": 1400, "height": 900}
     page = browser.new_context(viewport=size, is_mobile=phone, has_touch=phone).new_page()
@@ -241,8 +261,8 @@ def test_editing_tools(browser: Browser, speech: Path):
     page.locator(".clip").first.click()
     page.keyboard.press("Home")
     page.get_by_role("button", name="Noir").click()
-    page.locator("summary", has_text="Mask").click()
-    page.get_by_label("Shape").select_option("heart")
+    page.get_by_text("Mask", exact=True).click()
+    page.locator("details", has=page.get_by_text("Mask", exact=True)).get_by_label("Shape").select_option("heart")
     picture = page.locator(".canvas .picture").first
     filters = picture.evaluate("e => e.style.filter")
     assert "#look-" in filters and "saturate(0)" in filters
@@ -381,6 +401,66 @@ def test_a_wide_video_in_a_short_can_be_scaled(browser: Browser, video: Path, ph
     assert errors == []
 
 
+def test_cameras_looks_and_followed_objects(browser: Browser, cameras: list[Path], tmp_path: Path):
+    page, errors = open_page(browser)
+    sign_in(page)
+    page.get_by_role("button", name="New project").click()
+    page.get_by_label("Name").fill("Concert")
+    page.get_by_text("16:9 for YouTube").click()
+    page.get_by_role("button", name="Create").click()
+    look = tmp_path / "Inverted.cube"
+    look.write_text("LUT_1D_SIZE 2\n1 1 1\n0 0 0\n")
+    with page.expect_file_chooser() as chooser:
+        page.get_by_role("button", name="Add files").click()
+    chooser.value.set_files([*cameras, look])
+    for name in ("one.mp4", "two.mp4"):
+        page.get_by_role("button", name=name).click()
+    expect(page.locator(".clip")).to_have_count(2)
+
+    # The cameras are matched by their sound. One second is 60 pixels wide.
+    page.keyboard.press("Control+a")
+    page.get_by_role("button", name="Multi-camera").click()
+    expect(page.locator(".camera")).to_have_count(2, timeout=60_000)
+    cut = page.locator(".track", has_text="Cameras").locator(".clip")
+    expect(cut).to_have_count(2)
+    second = page.locator(".camera-source", has_text="Camera 2").locator(".clip")
+    left = second.evaluate("e => parseFloat(e.style.left)")
+    assert left == pytest.approx(1.5 * 60, abs=1)
+    page.keyboard.press("Home")
+    expect(page.locator(".camera").nth(1)).to_be_disabled()
+    for _ in range(3):
+        page.keyboard.press("Shift+ArrowRight")
+    page.locator(".camera").nth(1).click()
+    expect(page.locator(".camera").nth(1)).to_have_attribute("aria-pressed", "true")
+    page.keyboard.press("Shift+ArrowRight")
+    page.keyboard.press("1")
+    expect(page.locator(".camera").first).to_have_attribute("aria-pressed", "true")
+    names = [c[0] for c in clips(page)][:4]
+    assert names == ["Camera 1", "Camera 2", "Camera 1", "Camera 2"]
+
+    # An adjustment layer follows the square. It is hidden while the box is drawn.
+    page.keyboard.press("Home")
+    page.get_by_role("button", name="Text", exact=True).click()
+    page.get_by_role("button", name="Adjustment layer").click()
+    page.get_by_role("button", name="Follow an object").click()
+    area = page.locator(".picker").bounding_box()
+    assert area
+    k = area["width"] / 640
+    drag(page, area["x"] + 55 * k, area["y"] + 125 * k, 100 * k, 100 * k)
+    expect(page.locator(".picker")).to_have_count(0)
+    expect(page.get_by_text("Follow an object: done")).to_be_visible(timeout=60_000)
+    before = number(page, "X")
+    page.keyboard.press("Shift+ArrowRight")
+    assert number(page, "X") - before == pytest.approx(40 / 640 * 100, abs=0.8)
+
+    # The look from the file turns the grey background around. The preview draws it.
+    page.get_by_label("LUT").select_option(label="Inverted.cube")
+    expect(page.locator(".is-drawn").first).to_be_attached()
+    if folder := os.environ.get("RUSTYCUT_E2E_SHOTS"):
+        page.screenshot(path=Path(folder) / "cameras.png")
+    assert errors == []
+
+
 def test_a_template_can_be_exported_without_any_files(browser: Browser):
     page, errors = open_page(browser)
     sign_in(page)
@@ -464,7 +544,7 @@ def test_a_long_timeline_only_draws_what_is_near(browser: Browser):
     assert made.ok, made.text()
     page.goto(f"{URL}/#/project/{made.json()['id']}")
 
-    first, last = page.locator("[data-clip=c0]"), page.locator("[data-clip=c599]")
+    first, last = page.locator(".clip[data-clip=c0]"), page.locator(".clip[data-clip=c599]")
     expect(first).to_be_visible()
     expect(last).to_have_count(0)
     assert page.locator(".clip").count() < 150

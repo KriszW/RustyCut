@@ -347,7 +347,11 @@ fn Toolbar() -> impl IntoView {
     let no_clip = Signal::derive(move || locked() || session.clip.with(Option::is_none));
     let add_track = move |kind: TrackKind| {
         let sequence = session.sequence.get_untracked();
-        let count = sequence.tracks.iter().filter(|t| t.kind == kind).count();
+        let count = sequence
+            .tracks
+            .iter()
+            .filter(|t| t.is_counted(kind))
+            .count();
         let name = match kind {
             TrackKind::Visual => "Overlay",
             TrackKind::Audio => "Audio",
