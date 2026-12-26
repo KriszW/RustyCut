@@ -91,6 +91,31 @@ the program. Complete builds can also write captions and steady shaky videos:
 
 When it starts, the app asks GitHub whether there is a newer version, and offers to install it.
 
+### Projects in Git
+
+A project folder can be a Git repository. The project file only contains what differs from the usual
+settings, so moving a text changes one line. Preview copies, earlier versions and exports stay out of
+the repository by themselves. Install [Git LFS](https://git-lfs.com) for the videos, then:
+
+```sh
+cd trip
+git init
+rustycut git .        # or Earlier versions ? Set up for Git in the app
+git add --all
+git commit -m "First cut"
+```
+
+This writes `.gitattributes`, so that media files go to Git LFS, and tells Git to merge projects with
+RustyCut. That second part is a setting of your computer: everybody who clones the project does
+`rustycut git .` once.
+
+- Edits to different clips, or to different settings of one clip, fit together. If two clips end up at
+  the same place, one of them moves to a new track.
+- If both sides changed the same setting, `git merge` stops and lists what it was. The file is still a
+  valid project with your version in these places. Open it, correct it if necessary, then `git add` it.
+- Websites such as GitHub do not run RustyCut. If one of them reports a conflict, merge on your computer.
+- Projects on a server are in its database, not in Git. They have live collaboration instead.
+
 Building it needs [Rust](https://rustup.rs), [Trunk](https://trunkrs.dev), Node.js and the
 [system packages for Tauri](https://tauri.app/start/prerequisites/).
 
@@ -195,6 +220,7 @@ rustycut clip-tool trip '{"tool": "remove_silences", "clip_id": "clip_1"}'
 rustycut export trip -o trip.mp4
 rustycut export trip --format gif --size 360 -o trip.gif
 rustycut export trip --renderer cpu --encoder x264 -o trip.mp4   # without the graphics card
+rustycut git trip                             # prepare the folder for Git
 ```
 
 `rustycut --help` lists everything. The assistant needs `RUSTYCUT_LLM_BASE_URL`,
