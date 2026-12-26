@@ -93,21 +93,18 @@ When it starts, the app asks GitHub whether there is a newer version, and offers
 
 ### Projects in Git
 
-A project folder can be a Git repository. The project file only contains what differs from the usual
-settings, so moving a text changes one line. Preview copies, earlier versions and exports stay out of
-the repository by themselves. Install [Git LFS](https://git-lfs.com) for the videos, then:
+RustyCut does not need Git. But if you use it, a project folder can simply be a repository: the project
+file only contains what differs from the usual settings, so moving a text changes one line, and preview
+copies, earlier versions and exports stay out of it by themselves.
+
+If several people work on branches, RustyCut can also merge them. That is optional as well:
 
 ```sh
-cd trip
-git init
-rustycut git .        # or Earlier versions ? Set up for Git in the app
-git add --all
-git commit -m "First cut"
+rustycut git trip        # or Earlier versions → Set up for Git, in the app
 ```
 
-This writes `.gitattributes`, so that media files go to Git LFS, and tells Git to merge projects with
-RustyCut. That second part is a setting of your computer: everybody who clones the project does
-`rustycut git .` once.
+This tells Git on your computer to merge projects with RustyCut, and writes `.gitattributes`. If you have
+[Git LFS](https://git-lfs.com), the media files go there. Everybody who wants to merge does this once.
 
 - Edits to different clips, or to different settings of one clip, fit together. If two clips end up at
   the same place, one of them moves to a new track.
@@ -220,7 +217,7 @@ rustycut clip-tool trip '{"tool": "remove_silences", "clip_id": "clip_1"}'
 rustycut export trip -o trip.mp4
 rustycut export trip --format gif --size 360 -o trip.gif
 rustycut export trip --renderer cpu --encoder x264 -o trip.mp4   # without the graphics card
-rustycut git trip                             # prepare the folder for Git
+rustycut git trip                             # only if you use Git: let it merge projects
 ```
 
 `rustycut --help` lists everything. The assistant needs `RUSTYCUT_LLM_BASE_URL`,
@@ -303,7 +300,7 @@ Every open project needs about 8 MB of memory.
 **Export** (`loadtest/export.py`) of 16:9 footage as a vertical video. 6x means that one minute of
 video takes ten seconds.
 
-| 1080 ? 1920, 30 frames per second | With graphics card | Processor draws | Processor only, 4 cores |
+| 1080 × 1920, 30 frames per second | With graphics card | Processor draws | Processor only, 4 cores |
 |---|---|---|---|
 | 30 seconds, only cuts | 6.1x | 4.0x | 1.3x |
 | 30 seconds with titles, zooms and fades | 6.1x | 1.5x | 0.6x |
