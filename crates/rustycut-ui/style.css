@@ -1064,14 +1064,8 @@ progress {
   list-style: disc;
 }
 
-.working {
-  animation: pulse 1.4s ease-in-out infinite alternate;
-}
-
-@keyframes pulse {
-  to {
-    opacity: 0.45;
-  }
+.go-on {
+  align-self: flex-start;
 }
 
 .chat-form {
@@ -2348,18 +2342,43 @@ button.track-name:hover {
   pointer-events: none;
 }
 
-.working {
-  display: flex;
-  flex: none;
+/* Something slow that is running */
+
+.running {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 8px;
-  padding: 0 8px;
-  color: #cbd5e1;
+  gap: 4px 10px;
+  font-size: 13px;
+}
+
+.running-step {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.working progress {
-  width: 90px;
+.running-numbers {
+  color: var(--color-muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.running progress {
+  grid-column: 1 / -1;
+}
+
+.toolbar .running {
+  position: sticky;
+  right: 0;
+  flex: none;
+  grid-template-columns: minmax(0, 200px) auto auto;
+  margin-left: auto;
+  padding: 0 8px;
+  background: var(--color-card);
+}
+
+.toolbar .running progress {
+  height: 4px;
 }
 
 /* Inspector details */

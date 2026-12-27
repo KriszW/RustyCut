@@ -4,18 +4,25 @@
     pip install playwright pytest && playwright install chromium
     RUSTYCUT_E2E_URL=http://localhost:8000 pytest e2e
 
-Use a server without accounts, for example a fresh one. FFmpeg creates the test video.
+Use a server without accounts, for example a fresh one. FFmpeg creates the test video. If the server runs
+in a container, RUSTYCUT_E2E_HOST is the name under which it reaches this computer.
 """
 
+import json
 import os
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import Browser, Page, expect, sync_playwright
 
 URL = os.environ.get("RUSTYCUT_E2E_URL", "http://localhost:8000")
+HOST = os.environ.get("RUSTYCUT_E2E_HOST", "127.0.0.1")
 PASSWORD = "correct horse battery"
+# What the browser remembers about the last sign-in.
+SESSION: list[str] = []
 
 
 @pytest.fixture(scope="module")
@@ -68,6 +75,36 @@ def cameras(tmp_path_factory: pytest.TempPathFactory) -> list[Path]:
         files.append(folder / f"{name}.mp4")
         subprocess.run([*command, "-c:a", "aac", str(files[-1])], check=True)
     return files
+
+
+@pytest.fixture
+def model():
+    """Pretends to be a language model. Without prepared answers it thinks forever."""
+    answers: list[dict] = []
+    closing = threading.Event()
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if not answers:
+                closing.wait()
+                return
+            answer = answers.pop(0)
+            body = json.dumps(answer if "error" in answer else {"choices": [{"message": answer}]})
+            self.send_response(400 if "error" in answer else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("" if HOST != "127.0.0.1" else HOST, 0), Model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://{HOST}:{server.server_port}/v1", answers
+    closing.set()
+    server.shutdown()
 
 
 def open_page(browser: Browser, phone: bool = False) -> tuple[Page, list[str]]:
@@ -311,12 +348,65 @@ def test_editing_tools(browser: Browser, speech: Path):
     assert errors == []
 
 
-def sign_in(page: Page, password: str = PASSWORD) -> None:
+def sign_in(page: Page) -> str:
+    """Goes on with the session of an earlier test if there is one, because the server only allows a
+    few sign-ins in a row. Returns the token."""
     page.goto(URL)
-    page.get_by_label("Email").fill("anna@example.com")
-    page.get_by_label("Password").fill(password)
-    page.locator("form button[type=submit]").click()
-    page.get_by_role("button", name="New project").wait_for()
+    if SESSION:
+        page.evaluate("s => localStorage.setItem('rustycut.account', s)", SESSION[-1])
+        page.reload()
+    start, email = page.get_by_role("button", name="New project"), page.get_by_label("Email")
+    expect(start.or_(email)).to_be_visible()
+    if email.is_visible():
+        email.fill("anna@example.com")
+        page.get_by_label("Password").fill(PASSWORD)
+        page.locator("form button[type=submit]").click()
+        start.wait_for()
+        SESSION.append(page.evaluate("localStorage.getItem('rustycut.account')"))
+    return json.loads(SESSION[-1])["token"]
+
+
+def test_the_assistant_can_be_watched_and_stopped(browser: Browser, model: tuple[str, list[dict]]):
+    address, answers = model
+    page, errors = open_page(browser)
+    sign_in(page)
+    page.get_by_role("button", name="New project").click()
+    page.get_by_label("Name").fill("Slow")
+    page.get_by_role("button", name="Create").click()
+    page.get_by_role("button", name="Assistant", exact=True).click()
+    page.get_by_role("button", name="Set up").click()
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_label("Server address").fill(address)
+    dialog.get_by_label("Model").fill("pretend")
+    answers.append({"role": "assistant", "content": "Hello"})
+    dialog.get_by_role("button", name="Save and test").click()
+    expect(page.get_by_text("The assistant is ready.")).to_be_visible(timeout=20_000)
+
+    # A model that takes too long can be stopped, and the message is not lost.
+    message = page.get_by_label("Message to the assistant")
+    message.fill("Call it Summer")
+    message.press("Enter")
+    running = page.locator(".chat .running")
+    expect(running).to_contain_text("Thinking", timeout=20_000)
+    expect(running).to_contain_text("0:02", timeout=20_000)
+    running.get_by_role("button", name="Cancel").click()
+    expect(page.get_by_text("Stopped. Nothing was changed.")).to_be_visible(timeout=20_000)
+    expect(running).to_have_count(0)
+    expect(message).to_have_value("Call it Summer")
+
+    # If the model gives up in the middle, what it did is kept and it can go on.
+    call = {"name": "rename_project", "arguments": '{"name": "Summer"}'}
+    calls = [{"id": "1", "type": "function", "function": call}]
+    answers.append({"role": "assistant", "content": None, "tool_calls": calls})
+    answers.append({"error": {"message": "out of memory"}})
+    message.press("Enter")
+    expect(page.get_by_text("This is not finished yet")).to_be_visible(timeout=20_000)
+    expect(page.get_by_role("button", name="Undo")).to_be_enabled()
+    answers += [{"role": "assistant", "content": "That is all."}] * 3
+    page.get_by_role("button", name="Go on").click()
+    expect(page.get_by_text("That is all.")).to_be_visible(timeout=20_000)
+    expect(page.get_by_role("button", name="Go on")).to_have_count(0)
+    assert errors == []
 
 
 def test_mistakes_can_be_taken_back(browser: Browser):
@@ -501,6 +591,7 @@ def test_passwords_can_be_changed_and_reset(browser: Browser):
     # The first window is signed out by that.
     page.reload()
     expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+    SESSION.clear()
     sign_in(page)
     assert other_errors == []
     assert [e for e in errors if "401" not in e] == []
@@ -508,15 +599,9 @@ def test_passwords_can_be_changed_and_reset(browser: Browser):
 
 def test_a_long_timeline_only_draws_what_is_near(browser: Browser):
     page, errors = open_page(browser)
-    page.goto(URL)
-    page.get_by_label("Email").fill("anna@example.com")
-    page.get_by_label("Password").fill(PASSWORD)
-    page.locator("form button[type=submit]").click()
-    page.get_by_role("button", name="New project").wait_for()
+    token = sign_in(page)
 
     # Ten minutes with a new title every second.
-    account = {"email": "anna@example.com", "password": PASSWORD}
-    token = page.request.post(f"{URL}/api/auth/login", data=account).json()["token"]
     titles = [
         {
             "id": f"c{i}",

@@ -724,7 +724,7 @@ fn ClipFields(kind: Kind) -> impl IntoView {
                             type="button"
                             class="tool"
                             title="Moves the clips to where they sound the same"
-                            disabled=move || session.working.get().is_some()
+                            disabled=move || session.tool.is_running()
                             on:click=move |_| session.match_sound()
                         >
                             "Match by sound"
@@ -734,7 +734,7 @@ fn ClipFields(kind: Kind) -> impl IntoView {
                                 type="button"
                                 class="tool"
                                 title="Matches them and lets you switch between them"
-                                disabled=move || session.working.get().is_some()
+                                disabled=move || session.tool.is_running()
                                 on:click=move |_| session.make_multicam()
                             >
                                 "Multi-camera"
@@ -1268,7 +1268,7 @@ fn MaskFields(area: &'static AreaKind) -> impl IntoView {
 fn Tools() -> impl IntoView {
     let session = expect_context::<Session>();
     let usable = move |needs: Needs| session.can_use(needs);
-    let busy = move || session.working.get().is_some();
+    let busy = move || session.tool.is_running();
     view! {
         <Section title="Tools">
             <div class="tools">

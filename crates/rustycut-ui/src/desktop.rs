@@ -180,12 +180,20 @@ pub async fn save_recording(name: &str, data: Vec<u8>) -> Result<Asset, String> 
     invoke("save_recording", json!({"name": name, "data": data})).await
 }
 
-pub async fn progress() -> Result<f64, String> {
-    invoke("progress", json!({})).await
+#[derive(Clone, Debug, Deserialize)]
+pub struct Progress {
+    /// From 0 to 1.
+    pub progress: f64,
+    pub step: Option<String>,
 }
 
-pub async fn cancel_export() -> Result<(), String> {
-    invoke("cancel_export", json!({})).await
+/// How far the work of this kind is: a job, an export or a copy to a server.
+pub async fn progress(kind: &str) -> Result<Progress, String> {
+    invoke("progress", json!({ "kind": kind })).await
+}
+
+pub async fn cancel(kind: &str) -> Result<(), String> {
+    invoke("cancel", json!({ "kind": kind })).await
 }
 
 pub async fn installed() -> Result<Installed, String> {

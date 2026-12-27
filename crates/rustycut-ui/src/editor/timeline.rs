@@ -4,6 +4,7 @@ use super::menu::{Menus, Target};
 use super::stage::follow_pointer;
 use crate::session::Session;
 use crate::ui::*;
+use crate::work::Running;
 use leptos::html;
 use leptos::prelude::*;
 use rustycut::cameras::{camera_of, cameras};
@@ -442,17 +443,7 @@ fn Toolbar() -> impl IntoView {
                 <IconView icon=Icon::Add />
                 "Audio track"
             </button>
-            <Show when=move || session.working.get().is_some()>
-                <span class="working" role="status">
-                    <progress
-                        max="100"
-                        value=move || session.work_progress.get().unwrap_or(0)
-                        aria-label="Progress"
-                    ></progress>
-                    {move || session.working.get().unwrap_or_default()}
-                    "?"
-                </span>
-            </Show>
+            <Running work=session.tool />
         </div>
     }
 }

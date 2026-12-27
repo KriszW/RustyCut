@@ -97,6 +97,8 @@ pub struct Job {
     pub id: String,
     pub status: String,
     pub progress: u32,
+    /// What it is doing at the moment.
+    pub step: Option<String>,
     pub result: Option<Value>,
     pub error: Option<String>,
 }

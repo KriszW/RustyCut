@@ -5,6 +5,7 @@ mod editor;
 mod home;
 mod session;
 mod ui;
+mod work;
 
 use api::Account;
 use leptos::prelude::*;

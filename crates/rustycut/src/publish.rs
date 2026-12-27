@@ -52,7 +52,7 @@ impl Server {
         project_id: &str,
         folder: &Folder,
         asset: &Asset,
-        mut sent: impl FnMut(u64),
+        sent: impl Fn(u64),
     ) -> Result<()> {
         let source = folder.asset_path(asset)?;
         let mut file = std::fs::File::open(&source).map_err(io_err(source.display()))?;
@@ -65,6 +65,7 @@ impl Server {
         )?;
         let mut piece = Vec::new();
         while upload.asset.is_none() {
+            folder.job.cancel.check()?;
             file.seek(SeekFrom::Start(upload.received))
                 .map_err(io_err(source.display()))?;
             piece.clear();
@@ -102,14 +103,8 @@ fn read<T: serde::de::DeserializeOwned>(
 }
 
 /// Creates the project on the server and uploads its media. Returns the id it has there. If
-/// something fails, the unfinished copy is removed again.
-pub fn publish(
-    folder: &Folder,
-    project: &Project,
-    url: &str,
-    token: &str,
-    mut progress: impl FnMut(f64),
-) -> Result<String> {
+/// something fails or the job of the folder is stopped, the unfinished copy is removed again.
+pub fn publish(folder: &Folder, project: &Project, url: &str, token: &str) -> Result<String> {
     let server = Server {
         agent: ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(20)))
@@ -127,8 +122,9 @@ pub fn publish(
     let total: u64 = files.iter().map(|a| a.size_bytes).sum::<u64>().max(1);
     let mut done = 0;
     let result = files.iter().try_for_each(|asset| {
+        folder.job.step(format!("Copying “{}”", asset.name));
         server.send_file(&created.id, folder, asset, |sent| {
-            progress((done + sent) as f64 / total as f64);
+            folder.job.progress((done + sent) as f64 / total as f64);
         })?;
         done += asset.size_bytes;
         Ok(())

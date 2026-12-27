@@ -3,6 +3,7 @@
 use super::assistant::SpeechModel;
 use crate::session::Session;
 use crate::ui::*;
+use crate::work::{Running, Work};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rustycut::{AssetKind, Command, Ms, ReelInfo};
@@ -17,10 +18,16 @@ pub fn Auto() -> impl IntoView {
 }
 
 /// Runs a job, shows its progress and opens the first new sequence.
-fn run(session: Session, kind: &'static str, options: Value, progress: RwSignal<Option<u32>>) {
+fn run(session: Session, kind: &'static str, options: Value, work: Work) {
     let toasts = expect_context::<Toasts>();
+    let name = if kind == "reels" {
+        "Reels"
+    } else {
+        "Smart edit"
+    };
+    work.begin(name);
     spawn_local(async move {
-        match session.run_job(kind, options, progress).await {
+        match session.run_job(kind, options, work).await {
             Ok(result) => {
                 let ids: Vec<String> =
                     serde_json::from_value(result["sequence_ids"].clone()).unwrap_or_default();
@@ -33,10 +40,7 @@ fn run(session: Session, kind: &'static str, options: Value, progress: RwSignal<
                     _ => "The smart edit is ready. Your original is unchanged.".to_string(),
                 });
             }
-            Err(e) => {
-                progress.try_set(None);
-                toasts.error(e);
-            }
+            Err(e) => session.explain_failure(name, &e),
         }
     });
 }
@@ -44,7 +48,7 @@ fn run(session: Session, kind: &'static str, options: Value, progress: RwSignal<
 #[component]
 fn RunButton(
     #[prop(into)] label: String,
-    progress: RwSignal<Option<u32>>,
+    work: Work,
     #[prop(into)] disabled: Signal<bool>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoView {
@@ -52,21 +56,13 @@ fn RunButton(
         <button
             type="button"
             class="button primary wide"
-            disabled=move || disabled.get() || progress.get().is_some()
+            disabled=move || disabled.get() || work.is_running()
             on:click=move |_| on_press()
         >
             <IconView icon=Icon::Magic />
-            {move || {
-                if progress.get().is_some() { "Looking at your footage…".into() } else { label.clone() }
-            }}
+            {label}
         </button>
-        <Show when=move || progress.get().is_some()>
-            <progress
-                max="100"
-                value=move || progress.get().filter(|p| *p > 0).map(|p| p.to_string())
-                aria-label="Progress"
-            ></progress>
-        </Show>
+        <Running work />
     }
 }
 
@@ -87,7 +83,7 @@ fn checkbox(label: &'static str, value: RwSignal<bool>, disabled: Signal<bool>) 
 #[component]
 fn SmartEdit() -> impl IntoView {
     let session = expect_context::<Session>();
-    let progress = RwSignal::new(None);
+    let work = Work::new();
     let (silences, best, captions, transitions) = (
         RwSignal::new(true),
         RwSignal::new(false),
@@ -125,7 +121,7 @@ fn SmartEdit() -> impl IntoView {
             "captions": captions.get_untracked() && !no_speech.get_untracked(),
             "transitions": transitions.get_untracked(),
         });
-        run(session, "smart_edit", options, progress);
+        run(session, "smart_edit", options, work);
     };
     let never = Signal::derive(|| false);
     view! {
@@ -160,7 +156,7 @@ fn SmartEdit() -> impl IntoView {
                     </For>
                 </select>
             </label>
-            <RunButton label="Create smart edit" progress disabled=nothing on_press=start />
+            <RunButton label="Create smart edit" work disabled=nothing on_press=start />
         </section>
     }
 }
@@ -168,7 +164,7 @@ fn SmartEdit() -> impl IntoView {
 #[component]
 fn Reels() -> impl IntoView {
     let session = expect_context::<Session>();
-    let progress = RwSignal::new(None);
+    let work = Work::new();
     let source = RwSignal::new(String::new());
     let count = RwSignal::new("3".to_string());
     let captions = RwSignal::new(true);
@@ -199,7 +195,7 @@ fn Reels() -> impl IntoView {
             "judge_content": judge.get_untracked(),
             "follow_speaker": follow.get_untracked(),
         });
-        run(session, "reels", options, progress);
+        run(session, "reels", options, work);
     };
     let reels = Memo::new(move |_| {
         session.project.with(|p| {
@@ -248,7 +244,7 @@ fn Reels() -> impl IntoView {
                     "Without the speech model and a language model, reels are chosen only by sound, pauses and cuts."
                 </p>
             </Show>
-            <RunButton label="Create reels" progress disabled=nothing on_press=start />
+            <RunButton label="Create reels" work disabled=nothing on_press=start />
             <ol class="reels">
                 <For each=move || reels.get() key=|r| r.clone() let:reel>
                     <Reel id=reel.0 name=reel.1 length=reel.2 info=reel.3 />

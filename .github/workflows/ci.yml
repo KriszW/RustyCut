@@ -87,6 +87,8 @@ jobs:
               pytest -q -p no:cacheprovider tests'
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: playwright install --with-deps chromium && pytest e2e
+        env:
+          RUSTYCUT_E2E_HOST: host.docker.internal
       - if: failure()
         run: docker compose logs
 

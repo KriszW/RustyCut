@@ -140,7 +140,7 @@ pub fn FollowButton() -> impl IntoView {
                 class="button quiet wide"
                 title="Moves along with a face, a car or anything else in a video"
                 aria-pressed=move || session.picking.get().to_string()
-                disabled=move || session.working.get().is_some()
+                disabled=move || session.tool.is_running()
                 on:click=move |_| session.choose_object()
             >
                 <IconView icon=Icon::Follow />

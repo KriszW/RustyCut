@@ -1,10 +1,9 @@
 //! Rendering the finished video.
 
-use crate::api::Job;
 use crate::desktop;
 use crate::session::Session;
 use crate::ui::*;
-use gloo_timers::future::TimeoutFuture;
+use crate::work::{Running, Work};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::json;
@@ -20,8 +19,7 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
     let size = RwSignal::new(String::new());
     let fps = RwSignal::new(String::new());
     let is_sound = move || matches!(format.get().as_str(), "mp3" | "wav");
-    let progress = RwSignal::new(None::<u32>);
-    let job = RwSignal::new(None::<Job>);
+    let work = Work::new();
     // A link on the server, or a path on this computer.
     let finished = RwSignal::new(None::<String>);
     // What drew the video, only known on this computer.
@@ -41,16 +39,14 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
         }
         finished.set(None);
         renderer.set(None);
-        progress.set(Some(0));
+        work.begin("Export");
         spawn_local(async move {
             let result = match session.account() {
                 Some((id, account)) => {
                     async {
                         options["sequence"] = json!(sequence);
-                        let started = session.start_job(&id, &account, "export", options).await?;
-                        job.set(Some(started.clone()));
                         let done = session
-                            .wait_for_job(&id, &account, started, progress)
+                            .run_on_server(&id, &account, "export", options, work)
                             .await?;
                         // Fresh, because links expire.
                         let access: crate::api::ProjectAccess =
@@ -65,20 +61,9 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                     .await
                 }
                 None => {
-                    spawn_local(async move {
-                        while progress.try_get_untracked().flatten().is_some() {
-                            TimeoutFuture::new(300).await;
-                            if let Ok(p) = desktop::progress().await {
-                                progress.try_update(|old| {
-                                    if old.is_some() {
-                                        *old = Some((p * 100.0) as u32);
-                                    }
-                                });
-                            }
-                        }
-                    });
                     options["encoder"] = json!(encoder.get_untracked());
-                    desktop::export(&sequence, &options).await.map(|done| {
+                    let export = desktop::export(&sequence, &options);
+                    session.watch("export", work, export).await.map(|done| {
                         let done = done?;
                         renderer.try_set(Some(match done.gpu_error {
                             Some(e) => format!("The graphics card could not be used: {e}"),
@@ -88,29 +73,12 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                     })
                 }
             };
-            progress.try_set(None);
-            job.try_set(None);
+            work.end();
             match result {
                 Ok(file) => {
                     finished.try_set(file);
                 }
-                Err(e) if e == "cancelled" => toasts.info("Export cancelled"),
-                Err(e) => toasts.error(e),
-            }
-        });
-    };
-    let cancel = move |_| {
-        spawn_local(async move {
-            let result = match (session.account(), job.get_untracked()) {
-                (Some((id, account)), Some(job)) => {
-                    let path = format!("/projects/{id}/jobs/{}", job.id);
-                    account.delete(&path).await
-                }
-                (Some(_), None) => Ok(()),
-                (None, _) => desktop::cancel_export().await,
-            };
-            if let Err(e) = result {
-                toasts.error(e);
+                Err(e) => session.explain_failure("Export", &e),
             }
         });
     };
@@ -127,7 +95,7 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
         })
     };
     let empty = move || session.sequence.with(|s| s.duration_ms() == 0);
-    let running = move || progress.get().is_some();
+    let running = move || work.is_running();
     let choice = move |signal: RwSignal<String>,
                        options: &'static [(&'static str, &'static str)]| {
         view! {
@@ -219,14 +187,7 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                             </label>
                         }
                     })}
-                <Show when=running>
-                    <progress
-                        max="100"
-                        value=move || progress.get().unwrap_or(0)
-                        aria-label="Export progress"
-                    ></progress>
-                    <p role="status">{move || format!("{} %", progress.get().unwrap_or(0))}</p>
-                </Show>
+                <Running work />
                 <Show when=move || finished.get().is_some()>
                     <p class="success" role="status">
                         <IconView icon=Icon::Check />
@@ -243,11 +204,6 @@ pub fn Export(open: RwSignal<bool>) -> impl IntoView {
                     </Show>
                 </Show>
                 <div class="actions">
-                    <Show when=running>
-                        <button type="button" class="button" on:click=cancel>
-                            "Cancel"
-                        </button>
-                    </Show>
                     <Show when=move || cloud && finished.get().is_some()>
                         <a
                             class="button"

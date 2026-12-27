@@ -66,7 +66,7 @@ pub fn run() {
             local::export,
             local::save_recording,
             local::progress,
-            local::cancel_export,
+            local::cancel,
             local::installed,
             local::speech_models,
             local::choose_speech_model,

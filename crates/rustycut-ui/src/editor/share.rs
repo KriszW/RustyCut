@@ -4,6 +4,7 @@ use crate::api::{Account, ProjectMember};
 use crate::desktop;
 use crate::session::Session;
 use crate::ui::*;
+use crate::work::{Running, Work};
 use crate::{App, Route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -190,19 +191,20 @@ fn Members(id: String, account: Account) -> impl IntoView {
 #[component]
 fn Publish() -> impl IntoView {
     let app = expect_context::<App>();
-    let toasts = expect_context::<Toasts>();
-    let busy = RwSignal::new(false);
+    let session = expect_context::<Session>();
+    let work = Work::new();
     let publish = move |_| {
         let Some(account) = app.account.get_untracked() else {
             return;
         };
-        busy.set(true);
+        work.begin("Copy");
         spawn_local(async move {
-            let result = desktop::publish(&account.server, &account.token).await;
-            busy.try_set(false);
+            let copy = desktop::publish(&account.server, &account.token);
+            let result = session.watch("publish", work, copy).await;
+            work.end();
             match result {
                 Ok(id) => Route::Cloud(id).go(),
-                Err(e) => toasts.error(e),
+                Err(e) => session.explain_failure("Copy", &e),
             }
         });
     };
@@ -220,10 +222,11 @@ fn Publish() -> impl IntoView {
             <p>
                 "This copies the project and all its media to your server. The copy opens afterwards; the folder on this computer stays as it is."
             </p>
-            <button type="button" class="button primary wide" on:click=publish disabled=busy>
+            <button type="button" class="button primary wide" on:click=publish disabled=move || work.is_running()>
                 <IconView icon=Icon::Cloud />
-                {move || if busy.get() { "Copying…" } else { "Copy to the server" }}
+                "Copy to the server"
             </button>
+            <Running work />
         </Show>
     }
 }

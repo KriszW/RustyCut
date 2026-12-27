@@ -453,12 +453,12 @@ impl Session {
 
     /// Runs a tool in the background and applies its result as one edit.
     pub fn run_tool(self, label: &'static str, options: Value) {
-        if let Some(running) = self.working.get_untracked() {
+        if let Some(running) = self.tool.running() {
             self.toasts
                 .info(format!("Please wait for \"{running}\" to finish"));
             return;
         }
-        self.working.set(Some(label));
+        self.tool.begin(label);
         let clip_id = options["clip_id"].as_str().unwrap_or_default().to_string();
         let subject = move || {
             let clip = self
@@ -473,24 +473,8 @@ impl Session {
             ))
         };
         let before = subject();
-        if self.account().is_none() {
-            // The desktop app only tells its progress when it is asked.
-            spawn_local(async move {
-                while self.working.try_get_untracked().flatten().is_some() {
-                    TimeoutFuture::new(400).await;
-                    if let Ok(p) = crate::desktop::progress().await {
-                        self.work_progress.try_set(Some((p * 100.0) as u32));
-                    }
-                }
-            });
-        }
         spawn_local(async move {
-            let result = self.run_job("clip_tool", options, self.work_progress).await;
-            if self.working.try_set(None).is_some() {
-                // The editor was closed.
-                return;
-            }
-            match result {
+            match self.run_job("clip_tool", options, self.tool).await {
                 Ok(_) if subject() != before => {
                     let text = "the clip was changed in the meantime. Please try again.";
                     self.toasts.error(format!("{label}: {text}"));
@@ -500,7 +484,7 @@ impl Session {
                         self.toasts.info(format!("{label}: done"));
                     }
                 }
-                Err(e) => self.toasts.error(format!("{label}: {e}")),
+                Err(e) => self.explain_failure(label, &e),
             }
         });
     }

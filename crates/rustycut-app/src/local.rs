@@ -2,6 +2,7 @@
 
 use rustycut::assistant;
 use rustycut::folder::Folder;
+use rustycut::job::{Job, Report};
 use rustycut::llm::LlmConfig;
 use rustycut::media::{Cancel, Error};
 use rustycut::render::{self, ExportOptions, Rendered};
@@ -13,9 +14,9 @@ use rustycut::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
@@ -27,13 +28,27 @@ type Reply<T> = Result<T, String>;
 pub struct State {
     /// The project that is open in the window.
     workspace: Mutex<Option<Workspace>>,
-    progress: Mutex<f64>,
-    cancel: Mutex<Cancel>,
+    /// The newest work of each kind, such as "assistant" or "export".
+    running: Mutex<HashMap<String, Running>>,
     /// Assets whose preview copy is being made or could not be made.
     busy: Mutex<HashSet<String>>,
     failed: Mutex<HashSet<String>>,
     /// Preview copies are made one at a time, so the computer stays usable.
     proxies: Mutex<()>,
+}
+
+/// Work that the window can ask about.
+#[derive(Clone, Default)]
+struct Running {
+    cancel: Cancel,
+    progress: Arc<Mutex<Progress>>,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct Progress {
+    /// From 0 to 1.
+    progress: f64,
+    step: Option<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -46,6 +61,21 @@ impl State {
             Some(ws) => f(ws).map_err(text),
             None => Err("no project is open".into()),
         }
+    }
+
+    /// Starts work of this kind. Nobody waits any more for the result of the one before.
+    fn begin(&self, kind: &str) -> Job {
+        let running = Running::default();
+        let progress = running.progress.clone();
+        let mut job = Job::new(move |report| match report {
+            Report::Step(step) => lock(&progress).step = Some(step),
+            Report::Progress(share) => lock(&progress).progress = share,
+        });
+        job.cancel = running.cancel.clone();
+        if let Some(before) = lock(&self.running).insert(kind.into(), running) {
+            before.cancel.cancel();
+        }
+        job
     }
 
     /// A copy for work that takes long, so that editing can go on meanwhile.
@@ -386,6 +416,7 @@ pub async fn run(app: AppHandle, kind: String, options: Value) -> Reply<Value> {
     in_background(app, move |app, state| {
         let mut ws = state.copy()?;
         ws.llm = Settings::llm(app);
+        ws.folder.job = state.begin(&kind);
         match kind.as_str() {
             "assistant" => {
                 let reply = assistant::run(&ws, &ws.llm, &parse(options)?).map_err(text)?;
@@ -440,17 +471,15 @@ pub async fn export(
             return Ok(None);
         };
         let target = target.into_path().map_err(text)?;
-        let cancel = Cancel::default();
-        *lock(&state.cancel) = cancel.clone();
-        *lock(&state.progress) = 0.0;
+        let job = state.begin("export");
         let how = render::export(
             &ws.folder,
             ws.project(),
             sequence,
             &options,
             &target,
-            &cancel,
-            |p| *lock(&state.progress) = p,
+            &job.cancel,
+            |p| job.progress(p),
         )
         .map_err(text)?;
         Ok(Some(Exported {
@@ -478,13 +507,19 @@ pub async fn save_recording(app: AppHandle, name: String, data: Vec<u8>) -> Repl
 }
 
 #[tauri::command]
-pub fn progress(state: tauri::State<State>) -> f64 {
-    *lock(&state.progress)
+pub fn progress(state: tauri::State<State>, kind: String) -> Progress {
+    let running = lock(&state.running);
+    running
+        .get(&kind)
+        .map(|r| lock(&r.progress).clone())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-pub fn cancel_export(state: tauri::State<State>) {
-    lock(&state.cancel).cancel();
+pub fn cancel(state: tauri::State<State>, kind: String) {
+    if let Some(running) = lock(&state.running).get(&kind) {
+        running.cancel.cancel();
+    }
 }
 
 #[tauri::command]
@@ -538,12 +573,9 @@ pub async fn check_llm(app: AppHandle) -> Reply<()> {
 #[tauri::command]
 pub async fn publish(app: AppHandle, server: String, token: String) -> Reply<String> {
     in_background(app, move |_, state| {
-        let ws = state.copy()?;
-        *lock(&state.progress) = 0.0;
-        server::publish(&ws.folder, ws.project(), &server, &token, |p| {
-            *lock(&state.progress) = p;
-        })
-        .map_err(text)
+        let mut ws = state.copy()?;
+        ws.folder.job = state.begin("publish");
+        server::publish(&ws.folder, ws.project(), &server, &token).map_err(text)
     })
     .await
 }

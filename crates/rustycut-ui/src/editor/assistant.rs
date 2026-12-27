@@ -5,6 +5,7 @@ use crate::api::{self, Account};
 use crate::desktop;
 use crate::session::Session;
 use crate::ui::*;
+use crate::work::{CANCELLED, Running, Work};
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -22,6 +23,8 @@ struct Turn {
     changes: Vec<String>,
     /// What the model did. It gets it back with the next message.
     steps: Vec<Value>,
+    /// Whether the model had to stop before it was done.
+    unfinished: bool,
 }
 
 #[component]
@@ -30,7 +33,7 @@ pub fn Assistant() -> impl IntoView {
     let toasts = expect_context::<Toasts>();
     let turns = RwSignal::new(Vec::<Turn>::new());
     let draft = RwSignal::new(String::new());
-    let busy = RwSignal::new(None::<u32>);
+    let work = Work::new();
     let managing = RwSignal::new(false);
     let settings = RwSignal::new(false);
     let input = NodeRef::<html::Textarea>::new();
@@ -74,15 +77,14 @@ pub fn Assistant() -> impl IntoView {
     };
     Effect::new(move |_| {
         turns.track();
-        busy.track();
         if let Some(log) = log.get_untracked() {
             request_animation_frame(move || log.set_scroll_top(log.scroll_height()));
         }
     });
 
-    let send = move || {
-        let message = draft.get_untracked().trim().to_string();
-        if message.is_empty() || busy.get_untracked().is_some() {
+    let send = move |message: String| {
+        let message = message.trim().to_string();
+        if message.is_empty() || work.running().is_some() {
             return;
         }
         let history: Vec<_> = turns.with_untracked(|t| {
@@ -110,9 +112,9 @@ pub fn Assistant() -> impl IntoView {
             "playhead_ms": session.playhead.get_untracked(),
             "clip_id": session.selected.get_untracked(),
         });
+        work.begin("Thinking");
         spawn_local(async move {
-            let answer = session.run_job("assistant", request, busy).await;
-            busy.try_set(None);
+            let answer = session.run_job("assistant", request, work).await;
             match answer {
                 Ok(answer) => {
                     let done = session.apply_result(&answer).await;
@@ -132,14 +134,23 @@ pub fn Assistant() -> impl IntoView {
                         text: answer["reply"].as_str().unwrap_or("Done.").to_string(),
                         changes: changes.filter_map(|c| Some(c.as_str()?.into())).collect(),
                         steps: list("steps"),
+                        unfinished: answer["unfinished"] == true,
                         ..Default::default()
                     });
                 }
                 Err(e) => {
                     // Keep the message so it can be sent again.
                     turns.try_update(Vec::pop);
-                    draft.try_set(message);
-                    toasts.error(e);
+                    draft.try_update(|d| {
+                        if d.trim().is_empty() {
+                            *d = message;
+                        }
+                    });
+                    if e == CANCELLED {
+                        toasts.info("Stopped. Nothing was changed.");
+                    } else {
+                        session.explain_failure("Assistant", &e);
+                    }
                 }
             }
         });
@@ -157,7 +168,7 @@ pub fn Assistant() -> impl IntoView {
                 }
             }
             // Not while an input method is composing a character.
-            "Enter" if !ev.shift_key() && !ev.is_composing() => send(),
+            "Enter" if !ev.shift_key() && !ev.is_composing() => send(draft.get_untracked()),
             _ => return,
         }
         ev.prevent_default();
@@ -196,10 +207,19 @@ pub fn Assistant() -> impl IntoView {
                         {(!turn.from_user).then(|| view! { <Changes list=turn.changes.clone() /> })}
                     </div>
                 </For>
-                <Show when=move || busy.get().is_some()>
-                    <p class="muted working">"Working…"</p>
+                <Show when=move || {
+                    !work.is_running() && turns.with(|t| t.last().is_some_and(|t| t.unfinished))
+                }>
+                    <button
+                        type="button"
+                        class="button small go-on"
+                        on:click=move |_| send("Go on with the rest.".into())
+                    >
+                        "Go on"
+                    </button>
                 </Show>
             </div>
+            <Running work />
             <Show when=not_set_up>
                 <div class="hint">
                     <p>
@@ -254,7 +274,7 @@ pub fn Assistant() -> impl IntoView {
                 class="chat-form"
                 on:submit=move |ev| {
                     ev.prevent_default();
-                    send();
+                    send(draft.get_untracked());
                 }
             >
                 <textarea
@@ -274,7 +294,7 @@ pub fn Assistant() -> impl IntoView {
                     aria-label="Send"
                     title="Send"
                     disabled=move || {
-                        busy.get().is_some() || draft.with(|d| d.trim().is_empty())
+                        work.is_running() || draft.with(|d| d.trim().is_empty())
                     }
                 >
                     <IconView icon=Icon::Send />

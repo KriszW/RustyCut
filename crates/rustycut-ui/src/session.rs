@@ -4,8 +4,10 @@
 use crate::api::{Account, Installed, Job, ProjectAccess};
 use crate::desktop;
 use crate::ui::Toasts;
+use crate::work::{CANCELLED, Work};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::future::{Either, select};
+use futures::pin_mut;
 use futures::{SinkExt, StreamExt};
 use gloo_net::websocket::{Message, WebSocketError, futures::WebSocket};
 use gloo_timers::future::TimeoutFuture;
@@ -16,6 +18,7 @@ use rustycut::replica::{ClientMessage, Member, Outgoing, Presence, ServerMessage
 use rustycut::{Asset, Clip, Command, Ms, Project, ProjectKind, Replica, Sequence, Track};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
 /// Steps for undo are stored in the browser under this and the project.
@@ -25,6 +28,9 @@ const MOST_UNDO: usize = 300_000;
 
 /// The server closes a connection with this code if trying again is pointless.
 const NOT_ALLOWED: u16 = 4403;
+
+/// Error of work whose project is not open any more.
+const CLOSED: &str = "the project was closed";
 
 #[derive(Clone, PartialEq)]
 pub enum Source {
@@ -85,9 +91,8 @@ pub struct Session {
     pub waveforms: RwSignal<HashMap<String, Arc<Vec<u8>>>>,
     /// Whether something in the picture is being chosen for the selected clip to follow.
     pub picking: RwSignal<bool>,
-    /// Name of the clip tool that is running, and how far it is.
-    pub working: RwSignal<Option<&'static str>>,
-    pub work_progress: RwSignal<Option<u32>>,
+    /// The clip tool that is running. There is only one at a time.
+    pub tool: Work,
     pub installed: RwSignal<Installed>,
     sender: StoredValue<Option<UnboundedSender<Send>>>,
     undo_key: StoredValue<String>,
@@ -164,8 +169,7 @@ impl Session {
             media: RwSignal::new(HashMap::new()),
             waveforms: RwSignal::new(HashMap::new()),
             picking: RwSignal::new(false),
-            working: RwSignal::new(None),
-            work_progress: RwSignal::new(None),
+            tool: Work::new(),
             installed: RwSignal::new(Installed::default()),
             sender: StoredValue::new(Some(sender)),
             undo_key: StoredValue::new(undo_key),
@@ -781,24 +785,21 @@ impl Session {
 
     /// Runs the assistant, a clip tool, a smart edit or reels. New sequences are part of the project when this
     /// returns. The edits of the assistant and of clip tools still have to be applied.
-    pub async fn run_job(
-        self,
-        kind: &str,
-        options: Value,
-        progress: RwSignal<Option<u32>>,
-    ) -> Result<Value, String> {
-        progress.set(Some(0));
+    pub async fn run_job(self, kind: &str, options: Value, work: Work) -> Result<Value, String> {
         let result = match self.account() {
             Some((id, account)) => {
-                self.run_on_server(&id, &account, kind, options, progress)
+                let job = self.run_on_server(&id, &account, kind, options, work).await;
+                job.map(|j| j.result.unwrap_or_default())
+            }
+            None => {
+                self.watch(kind, work, desktop::run::<Value>(kind, &options))
                     .await
             }
-            None => desktop::run::<Value>(kind, &options).await,
         };
+        work.end();
         if !self.is_open() {
-            return Err("the project was closed".into());
+            return Err(CLOSED.into());
         }
-        progress.set(None);
         let result = result?;
         if self.account().is_some() || matches!(kind, "assistant" | "clip_tool") {
             return Ok(result);
@@ -813,53 +814,63 @@ impl Session {
         }
     }
 
-    async fn run_on_server(
+    /// Waits for something that the desktop app does, which only tells about it when it is asked.
+    pub async fn watch<T>(
         self,
-        id: &str,
-        account: &Account,
         kind: &str,
-        options: Value,
-        progress: RwSignal<Option<u32>>,
-    ) -> Result<Value, String> {
-        let job = self.start_job(id, account, kind, options).await?;
-        let job = self.wait_for_job(id, account, job, progress).await?;
-        Ok(job.result.unwrap_or_default())
+        work: Work,
+        task: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        // The results of these get lost without the project. The others still make a file or a copy.
+        let is_edit = !matches!(kind, "export" | "publish");
+        let watching = async {
+            let mut stopped = false;
+            loop {
+                TimeoutFuture::new(300).await;
+                if !stopped && (work.is_stopping() || is_edit && !self.is_open()) {
+                    stopped = desktop::cancel(kind).await.is_ok();
+                }
+                if let Ok(now) = desktop::progress(kind).await {
+                    work.report(now.step, (now.progress * 100.0) as u32);
+                }
+            }
+        };
+        pin_mut!(task, watching);
+        match select(task, watching).await {
+            Either::Left((result, _)) | Either::Right((result, _)) => result,
+        }
     }
 
-    pub async fn start_job(
+    pub async fn run_on_server(
         self,
         id: &str,
         account: &Account,
         kind: &str,
         options: Value,
+        work: Work,
     ) -> Result<Job, String> {
+        let jobs = format!("/projects/{id}/jobs");
         let body = json!({"kind": kind, "options": options});
-        account.post(&format!("/projects/{id}/jobs"), body).await
-    }
-
-    pub async fn wait_for_job(
-        self,
-        id: &str,
-        account: &Account,
-        mut job: Job,
-        progress: RwSignal<Option<u32>>,
-    ) -> Result<Job, String> {
+        let mut job: Job = account.post(&jobs, body).await?;
+        let path = format!("{jobs}/{}", job.id);
+        let mut stopped = false;
         let mut failures = 0;
         loop {
             match job.status.as_str() {
                 "done" => return Ok(job),
-                "queued" | "running" => progress.set(Some(job.progress)),
-                "cancelled" => return Err("cancelled".into()),
+                "queued" => work.report(Some("Waiting for other work on the server".into()), 0),
+                "running" => work.report(job.step.take(), job.progress),
+                "cancelled" => return Err(CANCELLED.into()),
                 _ => return Err(job.error.unwrap_or_else(|| "this did not work".into())),
             }
             TimeoutFuture::new(600).await;
             if !self.is_open() {
-                return Err("the project was closed".into());
+                return Err(CLOSED.into());
             }
-            match account
-                .get(&format!("/projects/{id}/jobs/{}", job.id))
-                .await
-            {
+            if work.is_stopping() && !stopped {
+                stopped = account.delete(&path).await.is_ok();
+            }
+            match account.get(&path).await {
                 Ok(next) => {
                     job = next;
                     failures = 0;
@@ -867,6 +878,15 @@ impl Session {
                 Err(e) if failures > 10 => return Err(e),
                 Err(_) => failures += 1,
             }
+        }
+    }
+
+    /// Tells why something that was running has no result.
+    pub fn explain_failure(self, name: &str, error: &str) {
+        match error {
+            CLOSED => {}
+            CANCELLED => self.toasts.info(format!("{name}: stopped")),
+            _ => self.toasts.error(format!("{name}: {error}")),
         }
     }
 

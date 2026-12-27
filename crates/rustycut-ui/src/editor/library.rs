@@ -542,7 +542,7 @@ fn Captions() -> impl IntoView {
             type="button"
             class="button wide"
             disabled=move || {
-                no_model() || !session.can_edit.get() || session.working.get().is_some()
+                no_model() || !session.can_edit.get() || session.tool.is_running()
             }
             on:click=start
         >
