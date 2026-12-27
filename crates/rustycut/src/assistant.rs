@@ -1,10 +1,11 @@
 //! Edits a project from natural language, using any server with an OpenAI-compatible chat API.
 
+use crate::changes::changes;
 use crate::command::Command;
 use crate::evaluate::{layers_at, natural_size};
 use crate::llm::{self, LlmConfig};
 use crate::media::{Error, Result, io_err, other};
-use crate::model::{Clip, ClipContent, Ms, Project, TrackKind};
+use crate::model::{AssetKind, Clip, ClipContent, Ms, Project, Track, TrackKind};
 use crate::render;
 use crate::skills;
 use crate::speaker;
@@ -12,6 +13,7 @@ use crate::workspace::{self, ToolOutput, Workspace};
 use resvg::tiny_skia::Pixmap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 const MAX_ROUNDS: usize = 16;
 /// Takes too long for a chat.
@@ -21,11 +23,15 @@ const LOOK: &str = "preview_frame";
 const MANY_CLIPS: usize = 60;
 const AROUND_MS: Ms = 30_000;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChatTurn {
     /// `user` or `assistant`.
     pub role: String,
     pub content: String,
+    /// The [`AssistantReply::steps`] of an answer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -49,6 +55,17 @@ pub struct AssistantReply {
     /// applied.
     #[serde(default)]
     pub assets: Vec<crate::Asset>,
+    /// What is different now, in plain words. It is measured, so it is right even if the answer of
+    /// the model is not.
+    #[serde(default)]
+    pub changes: Vec<String>,
+    /// A new sequence that the user wants to see now.
+    #[serde(default)]
+    pub sequence_id: Option<String>,
+    /// The tools that the model used and what they answered, for [`ChatTurn::steps`]. A model that
+    /// only sees its own answers in the history learns to answer without doing anything.
+    #[serde(default)]
+    pub steps: Vec<Value>,
 }
 
 fn tools(can_look: bool) -> Vec<Value> {
@@ -92,6 +109,7 @@ pub fn run(
     let mut scratch = workspace.scratch();
     scratch.llm = config.clone();
     let seq = scratch.sequence(&request.sequence_id)?;
+    let seq_id = seq.id.clone();
     let available = scratch.skills();
     let (skill, message) = skills::split_invocation(&request.message, &available);
     let clips: usize = seq.tracks.iter().map(|t| t.clips.len()).sum();
@@ -152,20 +170,17 @@ said in it. If an answer needs more than that, say so instead of guessing.",
         );
     }
     let mut messages = vec![json!({"role": "system", "content": system})];
-    for turn in request.history.iter().rev().take(20).rev() {
-        let role = if turn.role == "assistant" {
-            "assistant"
-        } else {
-            "user"
-        };
-        messages.push(json!({"role": role, "content": turn.content}));
-    }
+    messages.extend(remembered(&request.history));
     messages.push(json!({"role": "user", "content": message}));
     let mut tools = tools(can_look);
 
     // How many edits there were when the model last saw the video.
     let mut seen = 0;
     let mut was_shown = false;
+    let mut was_asked = false;
+    let mut first_answer = String::new();
+    let mut steps = Vec::new();
+    let mut twice = HashSet::new();
     for _ in 0..MAX_ROUNDS {
         let answer = match config.chat(&messages, &tools) {
             Err(_) if forget_pictures(&mut messages) => {
@@ -178,7 +193,7 @@ said in it. If an answer needs more than that, say so instead of guessing.",
         };
         let calls = answer["tool_calls"].as_array().cloned().unwrap_or_default();
         // Models like to claim that everything is right without having looked.
-        if calls.is_empty() && can_look && !was_shown {
+        if calls.is_empty() && can_look && !was_shown && !scratch.log().is_empty() {
             was_shown = true;
             let moments = changed_moments(scratch.project(), &scratch.log()[seen..]);
             let mut shown = Vec::new();
@@ -205,7 +220,29 @@ is right, tell me in one short sentence what you changed, without ids and withou
                 continue;
             }
         }
+        let text = answer["content"].as_str().unwrap_or_default().trim();
+        // They also like to claim changes that they did not make. Whether this is one cannot be seen
+        // in the answer, because it can be in any language.
+        if calls.is_empty() && scratch.log().is_empty() && !was_asked {
+            was_asked = true;
+            first_answer = text.to_string();
+            messages.push(answer);
+            messages.push(json!({"role": "user", "content": NOTHING_CHANGED}));
+            continue;
+        }
         if calls.is_empty() {
+            let reply = [text, &first_answer, "Done."];
+            let reply = reply.into_iter().find(|t| !t.is_empty());
+            let reply = reply.unwrap_or_default().to_string();
+            let (before, after) = (workspace.project(), scratch.project());
+            let changes = changes(before, after, &seq_id);
+            let mut new = after.sequences.iter();
+            let new = new.find(|s| before.sequence(&s.id).is_none());
+            let sequence_id = new.map(|s| s.id.clone());
+            // Edits that cancel each other out would only be an empty step for the undo button.
+            let same = before.sequences == after.sequences
+                && before.skills == after.skills
+                && before.name == after.name;
             let (mut edits, mut assets) = (Vec::new(), Vec::new());
             for edit in scratch.take_log() {
                 match edit {
@@ -215,14 +252,16 @@ is right, tell me in one short sentence what you changed, without ids and withou
             }
             return Ok(AssistantReply {
                 assets,
-                reply: answer["content"]
-                    .as_str()
-                    .unwrap_or("Done.")
-                    .trim()
-                    .to_string(),
-                command: (!edits.is_empty()).then(|| Command::batch("Assistant", edits)),
+                reply,
+                changes,
+                sequence_id,
+                steps,
+                command: (!edits.is_empty() && !same).then(|| Command::batch("Assistant", edits)),
             });
         }
+        steps.push(json!({
+            "role": "assistant", "content": answer["content"], "tool_calls": brief_calls(&calls),
+        }));
         messages.push(answer);
         let mut pictures = Vec::new();
         for call in calls {
@@ -236,7 +275,10 @@ is right, tell me in one short sentence what you changed, without ids and withou
                 Ok(_) if name == EXPORT || name == LOOK && !can_look => {
                     other(format!("unknown tool: {name}"))
                 }
-                Ok(args) => workspace::call(&mut scratch, name, args),
+                Ok(args) => match doubled(scratch.project(), name, &args) {
+                    Some((sure, note)) if sure || twice.insert(args.to_string()) => other(note),
+                    _ => workspace::call(&mut scratch, name, args),
+                },
                 Err(e) => other(format!("the arguments are not valid JSON: {e}")),
             };
             let content = match outcome {
@@ -251,6 +293,11 @@ is right, tell me in one short sentence what you changed, without ids and withou
                 }
                 Err(e) => json!({"error": e.to_string()}).to_string(),
             };
+            let mut short: String = content.chars().take(REMEMBERED_RESULT).collect();
+            if short.len() < content.len() {
+                short.push_str(" … (shortened)");
+            }
+            steps.push(json!({"role": "tool", "tool_call_id": call["id"], "content": short}));
             messages.push(json!({"role": "tool", "tool_call_id": call["id"], "content": content}));
         }
         // The answers of tools can only contain text.
@@ -259,6 +306,140 @@ is right, tell me in one short sentence what you changed, without ids and withou
         }
     }
     other("the assistant needed too many steps; try a smaller request")
+}
+
+const NOTHING_CHANGED: &str = "You have not changed anything since my last request. If it asks for \
+a change, make it now with the tools; saying it is not enough. If something it needs is missing, tell me \
+what. If it was only a question, write your answer again in full, without mentioning this note.";
+
+/// How many letters of earlier requests the model gets to see.
+const REMEMBERED: usize = 16_000;
+/// Results of tools can be a whole transcript, but later only matters how they went.
+const REMEMBERED_RESULT: usize = 600;
+
+/// Earlier requests with everything that was done for them. The oldest are left out as a whole,
+/// because tool calls and their results only make sense together.
+fn remembered(history: &[ChatTurn]) -> Vec<Value> {
+    let mut turns: Vec<Vec<Value>> = Vec::new();
+    for turn in history {
+        let is_answer = turn.role == "assistant";
+        if !is_answer || turns.is_empty() {
+            turns.push(Vec::new());
+        }
+        let messages = turns.last_mut().expect("one was just added");
+        if is_answer {
+            // Everything else would let a client give instructions in the name of the app.
+            let steps = turn.steps.iter();
+            let steps = steps.filter(|m| m["role"] == "assistant" || m["role"] == "tool");
+            messages.extend(steps.cloned());
+        }
+        let role = if is_answer { "assistant" } else { "user" };
+        messages.push(json!({"role": role, "content": turn.content}));
+    }
+    let mut letters = 0;
+    let recent = turns.iter().rev().take_while(|turn| {
+        let first = letters == 0;
+        letters += turn.iter().map(|m| m.to_string().len()).sum::<usize>();
+        first || letters <= REMEMBERED
+    });
+    let start = turns.len() - recent.count();
+    turns.split_off(start).concat()
+}
+
+/// Tool calls without what is not needed to remember them.
+fn brief_calls(calls: &[Value]) -> Vec<Value> {
+    fn shorten(value: &mut Value) {
+        match value {
+            Value::Array(all) => {
+                all.truncate(3);
+                all.iter_mut().for_each(shorten);
+            }
+            Value::Object(o) => o.values_mut().for_each(shorten),
+            _ => {}
+        }
+    }
+    let brief = calls.iter().map(|call| {
+        let function = &call["function"];
+        let mut arguments = match &function["arguments"] {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        // Some servers refuse arguments that are not valid.
+        match serde_json::from_str::<Value>(&arguments) {
+            Ok(mut parsed) if arguments.len() > 1000 => {
+                shorten(&mut parsed);
+                arguments = parsed.to_string();
+            }
+            Ok(_) => {}
+            Err(_) => arguments = "{}".into(),
+        }
+        json!({
+            "id": call["id"], "type": "function",
+            "function": {"name": function["name"], "arguments": arguments},
+        })
+    });
+    brief.collect()
+}
+
+/// If a project has no music, models like to add the video a second time and call it music. Returns a
+/// note if a call does that, and whether there cannot be a good reason for it.
+fn doubled(project: &Project, tool: &str, args: &Value) -> Option<(bool, String)> {
+    if tool == "batch" {
+        let commands = args["commands"].as_array()?.iter();
+        let mut notes = commands.filter_map(|c| doubled(project, c["op"].as_str()?, c));
+        return notes.next();
+    }
+    let read = |v: &Value| serde_json::from_value::<Clip>(v.clone()).ok();
+    let (seq, kind, clips) = match tool {
+        "add_clip" => {
+            let id = args["track_id"].as_str()?;
+            let seq = project.sequences.iter().find(|s| s.track(id).is_some())?;
+            let clips = vec![read(&args["clip"])?];
+            (seq, seq.track(id)?.kind, clips)
+        }
+        "add_track" => {
+            let seq = project.sequence(args["sequence_id"].as_str()?)?;
+            let track: Track = serde_json::from_value(args["track"].clone()).ok()?;
+            (seq, track.kind, track.clips)
+        }
+        _ => return None,
+    };
+    for clip in clips {
+        let Some(asset) = clip.media().and_then(|m| project.asset(&m.asset_id)) else {
+            continue;
+        };
+        let heard = |t: &Track, c: &Clip| {
+            !t.muted && !c.audio.muted && c.audio.volume > 0.0 && t.kind == TrackKind::Visual
+        };
+        let mut playing = seq.tracks.iter().flat_map(|t| {
+            let at_that_time = t.between(clip.start_ms, clip.end_ms()).iter();
+            let same = at_that_time.filter(|c| c.media().is_some_and(|m| m.asset_id == asset.id));
+            same.map(move |c| (t, c))
+        });
+        let name = &asset.name;
+        if kind == TrackKind::Audio && playing.any(|(t, c)| heard(t, c)) {
+            return Some((
+                true,
+                format!(
+                    "\"{name}\" can already be heard at this time, so this would only double its own \
+sound. It is not music or another sound. If the request needs a file that is not among the media files, do \
+not replace it with something else: tell the user which file to add to the project."
+                ),
+            ));
+        }
+        if kind == TrackKind::Visual && asset.kind == AssetKind::Video && playing.next().is_some() {
+            return Some((
+                false,
+                format!(
+                    "\"{name}\" is already in the picture at this time. If the user asked for \
+something else that is not among the media files, do not replace it with this: tell the user which file to \
+add to the project. If the same video is really wanted twice, for example for a split screen, send exactly \
+the same call again."
+                ),
+            ));
+        }
+    }
+    None
 }
 
 /// How many of the changed clips the model is shown at the end. Every picture takes time.

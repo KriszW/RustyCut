@@ -24,6 +24,8 @@ pub mod analysis;
 #[cfg(feature = "native")]
 pub mod assistant;
 #[cfg(feature = "native")]
+mod changes;
+#[cfg(feature = "native")]
 pub mod clip_tools;
 #[cfg(feature = "native")]
 mod document;
