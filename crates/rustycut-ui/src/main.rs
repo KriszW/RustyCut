@@ -4,6 +4,7 @@ mod desktop;
 mod editor;
 mod home;
 mod session;
+mod setup;
 mod ui;
 mod work;
 

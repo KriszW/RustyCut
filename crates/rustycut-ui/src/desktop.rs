@@ -2,6 +2,10 @@
 //! here is used.
 
 use crate::api::{Installed, SpeechModel};
+use crate::work::Work;
+use futures::future::{Either, select};
+use futures::pin_mut;
+use gloo_timers::future::TimeoutFuture;
 use rustycut::versions::Version;
 use rustycut::{Asset, Command, Project, ProjectKind};
 use serde::de::DeserializeOwned;
@@ -194,6 +198,50 @@ pub async fn progress(kind: &str) -> Result<Progress, String> {
 
 pub async fn cancel(kind: &str) -> Result<(), String> {
     invoke("cancel", json!({ "kind": kind })).await
+}
+
+/// Waits for slow work, which only tells about its progress when it is asked. It is stopped if the
+/// user wants that or if the result is no longer needed.
+pub async fn watch<T>(
+    kind: &str,
+    work: Work,
+    is_needed: impl Fn() -> bool,
+    task: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let watching = async {
+        let mut stopped = false;
+        loop {
+            TimeoutFuture::new(300).await;
+            if !stopped && (work.is_stopping() || !is_needed()) {
+                stopped = cancel(kind).await.is_ok();
+            }
+            if let Ok(now) = progress(kind).await {
+                work.report(now.step, (now.progress * 100.0) as u32);
+            }
+        }
+    };
+    pin_mut!(task, watching);
+    match select(task, watching).await {
+        Either::Left((result, _)) | Either::Right((result, _)) => result,
+    }
+}
+
+/// The program that reads and writes media.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Ffmpeg {
+    /// "ready", "missing" or "too_old"
+    pub state: String,
+    /// What to enter in a terminal to install it.
+    pub command: String,
+    pub can_install: bool,
+}
+
+pub async fn ffmpeg() -> Result<Ffmpeg, String> {
+    invoke("ffmpeg", json!({})).await
+}
+
+pub async fn install_ffmpeg() -> Result<(), String> {
+    invoke("install_ffmpeg", json!({})).await
 }
 
 pub async fn installed() -> Result<Installed, String> {

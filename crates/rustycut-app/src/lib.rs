@@ -68,6 +68,8 @@ pub fn run() {
             local::progress,
             local::cancel,
             local::installed,
+            local::ffmpeg,
+            local::install_ffmpeg,
             local::speech_models,
             local::choose_speech_model,
             local::llm_settings,

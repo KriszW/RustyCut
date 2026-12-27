@@ -1,7 +1,9 @@
 //! Small building blocks shared by all screens.
 
+use crate::desktop;
 use leptos::html;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
 
@@ -124,6 +126,32 @@ pub fn IconButton(
         >
             <IconView icon />
         </button>
+    }
+}
+
+/// A link to another website.
+#[component]
+pub fn WebLink(href: &'static str, text: &'static str) -> impl IntoView {
+    let toasts = expect_context::<Toasts>();
+    view! {
+        <a
+            href=href
+            target="_blank"
+            rel="noopener"
+            on:click=move |ev| {
+                // Apps would show it in their own window.
+                if desktop::is_app() {
+                    ev.prevent_default();
+                    spawn_local(async move {
+                        if let Err(e) = desktop::open_link(href).await {
+                            toasts.error(e);
+                        }
+                    });
+                }
+            }
+        >
+            {text}
+        </a>
     }
 }
 

@@ -6,6 +6,7 @@ use rustycut::job::{Job, Report};
 use rustycut::llm::LlmConfig;
 use rustycut::media::{Cancel, Error};
 use rustycut::render::{self, ExportOptions, Rendered};
+use rustycut::setup;
 use rustycut::versions::Version;
 use rustycut::workspace::Workspace;
 use rustycut::{
@@ -530,6 +531,19 @@ pub async fn installed(app: AppHandle) -> Reply<Value> {
             "assistant": Settings::llm(app).is_complete(),
             "speech_model": transcribe::installed_model().is_some(),
         }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ffmpeg(app: AppHandle) -> Reply<setup::Ffmpeg> {
+    in_background(app, |_, _| Ok(setup::ffmpeg())).await
+}
+
+#[tauri::command]
+pub async fn install_ffmpeg(app: AppHandle) -> Reply<()> {
+    in_background(app, |_, state| {
+        setup::install_ffmpeg(&state.begin("ffmpeg")).map_err(text)
     })
     .await
 }

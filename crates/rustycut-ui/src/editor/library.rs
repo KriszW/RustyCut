@@ -4,6 +4,7 @@ use super::assistant::SpeechModel;
 use super::record::Recorder;
 use crate::desktop;
 use crate::session::Session;
+use crate::setup::FfmpegHint;
 use crate::ui::*;
 use leptos::html;
 use leptos::prelude::*;
@@ -144,6 +145,7 @@ pub fn MediaLibrary() -> impl IntoView {
             }
         >
             <h2>"Media"</h2>
+            {session.account().is_none().then(|| view! { <FfmpegHint /> })}
             <button
                 type="button"
                 class="button wide"

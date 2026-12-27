@@ -7,7 +7,6 @@ use crate::ui::Toasts;
 use crate::work::{CANCELLED, Work};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::future::{Either, select};
-use futures::pin_mut;
 use futures::{SinkExt, StreamExt};
 use gloo_net::websocket::{Message, WebSocketError, futures::WebSocket};
 use gloo_timers::future::TimeoutFuture;
@@ -380,6 +379,7 @@ impl Session {
 
     async fn run_local(self, path: String, mut edits: UnboundedReceiver<Send>) {
         let mut revision = 0;
+        let mut problem = None;
         match desktop::open_project(&path).await {
             Ok(project) if self.is_open() => self.load(project, revision),
             Ok(_) => return,
@@ -419,9 +419,18 @@ impl Session {
                     if !self.is_open() {
                         continue;
                     }
-                    if let Ok(Some(project)) = changed {
-                        revision += 1;
-                        self.load(project, revision);
+                    match changed {
+                        Ok(Some(project)) => {
+                            revision += 1;
+                            self.load(project, revision);
+                        }
+                        // For example because the folder was moved. Once is enough.
+                        Err(e) if problem.as_ref() != Some(&e) => {
+                            self.toasts.error(e.clone());
+                            problem = Some(e);
+                        }
+                        Ok(None) => problem = None,
+                        Err(_) => {}
                     }
                 }
             }
@@ -823,22 +832,7 @@ impl Session {
     ) -> Result<T, String> {
         // The results of these get lost without the project. The others still make a file or a copy.
         let is_edit = !matches!(kind, "export" | "publish");
-        let watching = async {
-            let mut stopped = false;
-            loop {
-                TimeoutFuture::new(300).await;
-                if !stopped && (work.is_stopping() || is_edit && !self.is_open()) {
-                    stopped = desktop::cancel(kind).await.is_ok();
-                }
-                if let Ok(now) = desktop::progress(kind).await {
-                    work.report(now.step, (now.progress * 100.0) as u32);
-                }
-            }
-        };
-        pin_mut!(task, watching);
-        match select(task, watching).await {
-            Either::Left((result, _)) | Either::Right((result, _)) => result,
-        }
+        desktop::watch(kind, work, || !is_edit || self.is_open(), task).await
     }
 
     pub async fn run_on_server(
