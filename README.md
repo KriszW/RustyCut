@@ -74,9 +74,11 @@ Settings are optional. Copy `.env.example` to `.env` to change the port or the l
 - **Update:** `git pull && docker compose up -d --build`. The database is updated automatically.
   Update the apps at the same time, because older ones may not understand a newer server.
 - **Size:** 4 cores and 4 GB of memory are enough for a team, including exports.
-- **Assistant:** the administrator chooses a language model with the gear on the start page. Any
-  server with the OpenAI chat format works. With Ollama, set `OLLAMA_CONTEXT_LENGTH` to 16384 or
-  more, because its default is too little.
+- **Assistant:** the administrator chooses a language model with the gear on the start page:
+  [Ollama](https://ollama.com) or LM Studio on the same computer, OpenAI, Google Gemini, OpenRouter, or
+  any other server with the OpenAI chat format. On Linux, Ollama only listens to its own computer and
+  not to containers. Start it with `OLLAMA_HOST=0.0.0.0` to change that, and do not open its port 11434
+  to the internet.
 - **Captions** need a speech model, which runs on your server. The administrator can download it in
   the editor under *Auto*. For languages other than English, choose at least the balanced one.
 - **Forgotten passwords:** the administrator creates a link for somebody under *People*. If it is the
@@ -104,6 +106,11 @@ on Windows (with winget) and macOS (with Homebrew). You can also do it yourself:
   videos)
 - Linux: the package of your distribution, and `whisper-cli` from whisper.cpp for captions
 - Any other build: on the `PATH`, or next to the program
+
+**Assistant:** press *Set up* in the *Assistant* panel. For a free and private one, install
+[Ollama](https://ollama.com/download); the app finds it and downloads a model. The recommended one has
+6.2 GB and was tested with 12 GB of graphics memory. With a key, you can also use OpenAI, Google Gemini,
+OpenRouter or any other server with the OpenAI chat format.
 
 When it starts, the app asks GitHub whether there is a newer version, and offers to install it.
 
@@ -239,7 +246,8 @@ rustycut git trip                             # only if you use Git: let it merg
 `rustycut --help` lists everything. The assistant needs `RUSTYCUT_LLM_BASE_URL`,
 `RUSTYCUT_LLM_MODEL` and, depending on the provider, `RUSTYCUT_LLM_API_KEY`. With
 `RUSTYCUT_LLM_PICTURES=true` it may look at pictures of the video. `rustycut check-assistant` tests
-the settings, and `rustycut download-model` gets a speech model.
+the settings. `rustycut local-models` lists what Ollama and LM Studio have to offer on this computer,
+`rustycut use-local-model` gets one ready, and `rustycut download-model` gets a speech model.
 
 ## How it is built
 
