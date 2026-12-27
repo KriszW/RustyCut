@@ -222,11 +222,11 @@ fn Publish() -> impl IntoView {
             <p>
                 "This copies the project and all its media to your server. The copy opens afterwards; the folder on this computer stays as it is."
             </p>
+            <Running work />
             <button type="button" class="button primary wide" on:click=publish disabled=move || work.is_running()>
                 <IconView icon=Icon::Cloud />
                 "Copy to the server"
             </button>
-            <Running work />
         </Show>
     }
 }

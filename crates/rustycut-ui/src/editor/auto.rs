@@ -53,6 +53,8 @@ fn RunButton(
     on_press: impl Fn() + 'static,
 ) -> impl IntoView {
     view! {
+        // In front of the button, where people look at that moment. Below it could be out of sight.
+        <Running work />
         <button
             type="button"
             class="button primary wide"
@@ -62,7 +64,6 @@ fn RunButton(
             <IconView icon=Icon::Magic />
             {label}
         </button>
-        <Running work />
     }
 }
 
