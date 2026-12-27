@@ -3,7 +3,7 @@
 use rustycut::assistant::{self, AssistantRequest, ChatTurn};
 use rustycut::job::{Job, Report};
 use rustycut::llm::LlmConfig;
-use rustycut::media::Error;
+use rustycut::media::{Cancel, Error};
 use rustycut::skills::Skill;
 use rustycut::workspace::Workspace;
 use rustycut::{Command, ProjectKind};
@@ -452,9 +452,11 @@ fn wrong_settings_are_found_by_a_test() {
         json!({"error": "model 'fake' does not support tools"}),
     ]);
     config.pictures = true;
-    assistant::check(&config).unwrap();
+    assistant::check(&config, &Cancel::default()).unwrap();
     assert!(requests.recv().unwrap()["messages"][0]["content"][1]["image_url"].is_object());
-    let error = assistant::check(&config).unwrap_err().to_string();
+    let error = assistant::check(&config, &Cancel::default())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("does not support tools"), "{error}");
 }
 

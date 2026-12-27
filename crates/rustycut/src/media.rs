@@ -28,6 +28,8 @@ pub enum Error {
     Edit(#[from] crate::command::EditError),
     #[error("the language model did not answer in the expected form")]
     Form,
+    #[error("there is no language model at {0}. The address usually ends in /v1")]
+    NoLlm(String),
     #[error("{0}")]
     Other(String),
     #[error("cancelled")]

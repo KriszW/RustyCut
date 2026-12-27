@@ -2,8 +2,10 @@
 //! filter that some builds of FFmpeg 8 and newer contain.
 
 use crate::analysis::Segment;
+use crate::job::Job;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::Ms;
+use crate::net;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -108,7 +110,7 @@ pub fn models() -> Vec<ModelInfo> {
 }
 
 /// Uses a model from now on, and downloads it if necessary.
-pub fn choose_model(id: &str) -> Result<PathBuf> {
+pub fn choose_model(id: &str, job: &Job) -> Result<PathBuf> {
     if own_model().is_some() {
         return other("the speech model is set by RUSTYCUT_WHISPER_MODEL");
     }
@@ -122,23 +124,15 @@ pub fn choose_model(id: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(&dir).map_err(io_err(dir.display()))?;
     let target = dir.join(model.file);
     if !target.is_file() {
-        download(&format!("{SOURCE}/{}", model.file), &target)?;
+        job.step(format!(
+            "Downloading the speech model ({} MB)",
+            model.megabytes
+        ));
+        net::download(&format!("{SOURCE}/{}", model.file), &target, job)?;
     }
     let choice = dir.join(CHOICE);
     std::fs::write(&choice, model.id).map_err(io_err(choice.display()))?;
     Ok(target)
-}
-
-fn download(url: &str, target: &Path) -> Result<()> {
-    let mut response = ureq::get(url)
-        .call()
-        .map_err(|e| Error::Other(format!("cannot download the speech model: {e}")))?;
-    let partial = target.with_extension("partial");
-    let mut file = std::fs::File::create(&partial).map_err(io_err(partial.display()))?;
-    std::io::copy(&mut response.body_mut().as_reader(), &mut file)
-        .map_err(io_err("downloading the speech model"))?;
-    drop(file);
-    std::fs::rename(&partial, target).map_err(io_err(target.display()))
 }
 
 const NO_ENGINE: &str = "speech recognition needs an FFmpeg build with Whisper, or the program whisper-cli from whisper.cpp";

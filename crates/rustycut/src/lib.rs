@@ -50,6 +50,8 @@ pub mod media;
 #[cfg(feature = "native")]
 mod merge;
 #[cfg(feature = "native")]
+mod net;
+#[cfg(feature = "native")]
 pub mod publish;
 #[cfg(feature = "native")]
 pub mod render;

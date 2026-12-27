@@ -84,8 +84,9 @@ fn tools(can_look: bool) -> Vec<Value> {
 }
 
 /// Asks for a short answer the way the assistant does, so that wrong settings are found right away.
-/// That includes models that cannot use tools or do not remember enough.
-pub fn check(config: &LlmConfig) -> Result<()> {
+/// That includes models that cannot use tools or do not remember enough. Returns the settings with
+/// the address that worked.
+pub fn check(config: &LlmConfig, cancel: &Cancel) -> Result<LlmConfig> {
     if !config.is_complete() {
         return other("enter the address of the server and the name of the model");
     }
@@ -98,8 +99,8 @@ pub fn check(config: &LlmConfig) -> Result<()> {
     };
     let message = json!({"role": "user", "content": content});
     let tools = tools(config.pictures);
-    let answer = config.chat(&[message], &tools, &Cancel::default());
-    answer.map(|_| ())
+    let (config, _) = config.find(|c| c.chat(std::slice::from_ref(&message), &tools, cancel))?;
+    Ok(config)
 }
 
 /// Plans edits on a copy of the project. The caller applies the returned command. The job of the
@@ -110,7 +111,7 @@ pub fn run(
     request: &AssistantRequest,
 ) -> Result<AssistantReply> {
     if !config.is_complete() {
-        return other("the assistant is not set up; enter the address and model of an LLM server");
+        return other("the assistant is not set up yet; choose a language model in its settings");
     }
     let mut scratch = workspace.scratch();
     scratch.llm = config.clone();

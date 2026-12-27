@@ -555,8 +555,11 @@ pub async fn speech_models(app: AppHandle) -> Reply<Value> {
 
 #[tauri::command]
 pub async fn choose_speech_model(app: AppHandle, model: String) -> Reply<()> {
-    in_background(app, move |_, _| {
-        transcribe::choose_model(&model).map(|_| ()).map_err(text)
+    in_background(app, move |_, state| {
+        let job = state.begin("speech_model");
+        transcribe::choose_model(&model, &job)
+            .map(|_| ())
+            .map_err(text)
     })
     .await
 }
@@ -575,11 +578,44 @@ pub fn save_llm_settings(app: AppHandle, settings: LlmConfig) -> Reply<()> {
     Settings::change(&app, |s| s.llm = settings)
 }
 
-/// Asks the model for a short answer.
+/// Asks the model for a short answer, and repairs the address if only its end is missing.
 #[tauri::command]
 pub async fn check_llm(app: AppHandle) -> Reply<()> {
-    in_background(app, |app, _| {
-        assistant::check(&Settings::llm(app)).map_err(text)
+    in_background(app, |app, state| {
+        let used = Settings::llm(app);
+        let found = assistant::check(&used, &state.begin("model").cancel).map_err(text)?;
+        if found.base_url == used.base_url {
+            return Ok(());
+        }
+        Settings::change(app, |s| {
+            // They can come from the environment, or be different by now.
+            if s.llm.base_url == used.base_url {
+                s.llm.base_url = found.base_url;
+            }
+        })
+    })
+    .await
+}
+
+/// What the server with this address offers. Nothing is stored.
+#[tauri::command]
+pub async fn llm_models(app: AppHandle, settings: LlmConfig) -> Reply<Vec<String>> {
+    in_background(app, move |_, _| settings.models().map_err(text)).await
+}
+
+/// The language models of this computer.
+#[tauri::command]
+pub async fn local_models(app: AppHandle) -> Reply<Vec<setup::LocalModel>> {
+    in_background(app, |_, _| Ok(setup::local_models())).await
+}
+
+/// Gets a model of this computer ready and uses it from now on.
+#[tauri::command]
+pub async fn use_local_model(app: AppHandle, program: setup::Program, name: String) -> Reply<()> {
+    in_background(app, move |app, state| {
+        let job = state.begin("model");
+        let llm = setup::use_local_model(program, &name, &job).map_err(text)?;
+        Settings::change(app, |s| s.llm = llm)
     })
     .await
 }

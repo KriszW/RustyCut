@@ -11,6 +11,7 @@ use rustycut::job::{Job, Report};
 use rustycut::llm::LlmConfig;
 use rustycut::media::{Cancel, Error, Result};
 use rustycut::render::{self, Encoder, ExportOptions, Format, Quality, Renderer};
+use rustycut::setup::{self, Program};
 use rustycut::smart::{ReelOptions, SmartEditOptions};
 use rustycut::workspace::Workspace;
 use rustycut::{Asset, Command as Edit, Ms, ProjectKind, mcp, media, transcribe};
@@ -164,8 +165,20 @@ enum Cmd {
         /// The instruction, which can start with /skill-name, or - to read a JSON request from standard input
         message: String,
     },
-    /// Ask the language model for a short answer to see whether the settings are right
+    /// Ask the language model for a short answer, and print the address that worked as JSON
     CheckAssistant,
+    /// Print the models of the server that RUSTYCUT_LLM_BASE_URL names as JSON
+    AssistantModels,
+    /// Print the language models of this computer that can edit as JSON
+    LocalModels,
+    /// Get a language model of this computer ready and print the settings for it as JSON
+    UseLocalModel {
+        /// ollama or lm_studio
+        #[arg(value_parser = program)]
+        program: Program,
+        /// For example qwen3-vl:8b-instruct. Ollama downloads it if necessary
+        model: String,
+    },
     /// Print the installed skills as JSON
     Skills,
     /// Print the details of a media file
@@ -244,6 +257,10 @@ fn job() -> Job {
             }
         }
     })
+}
+
+fn program(name: &str) -> std::result::Result<Program, String> {
+    serde_json::from_value(json!(name)).map_err(|_| "enter ollama or lm_studio".into())
 }
 
 fn run(command: Cmd) -> Result<()> {
@@ -345,7 +362,15 @@ fn run(command: Cmd) -> Result<()> {
             }
             print(json!(answer));
         }
-        Cmd::CheckAssistant => assistant::check(&LlmConfig::from_env())?,
+        Cmd::CheckAssistant => {
+            let config = assistant::check(&LlmConfig::from_env(), &Cancel::default())?;
+            print(json!({"base_url": config.base_url}));
+        }
+        Cmd::AssistantModels => print(json!(LlmConfig::from_env().models()?)),
+        Cmd::LocalModels => print(json!(setup::local_models())),
+        Cmd::UseLocalModel { program, model } => {
+            print(json!(setup::use_local_model(program, &model, &job())?));
+        }
         Cmd::Skills => print(json!(rustycut::skills::installed())),
         Cmd::Probe { file, relative } => {
             let relative = relative.unwrap_or_else(|| {
@@ -376,7 +401,7 @@ fn run(command: Cmd) -> Result<()> {
         }
         Cmd::SpeechModels => print(json!(transcribe::models())),
         Cmd::DownloadModel { model } => {
-            print(json!({"file": transcribe::choose_model(&model)?}));
+            print(json!({"file": transcribe::choose_model(&model, &job())?}));
         }
         Cmd::Mcp { project } => {
             let mut server = mcp::Server::new(project.as_deref())?;
