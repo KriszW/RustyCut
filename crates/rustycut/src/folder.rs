@@ -492,6 +492,7 @@ pub fn parse_project(json: &str) -> Result<Project> {
 
 /// Reads a file unless that failed before. The app scans every second or so, and a damaged file
 /// should not be examined each time. A file that is still being copied changes, so it is retried.
+/// So is every file while FFmpeg is missing, because it can be installed at any time.
 fn probe_once(file: &Path, relative: &str) -> Option<Asset> {
     type Failed = HashSet<(PathBuf, u64, Option<SystemTime>)>;
     static FAILED: Mutex<Option<Failed>> = Mutex::new(None);
@@ -501,11 +502,14 @@ fn probe_once(file: &Path, relative: &str) -> Option<Asset> {
     if failed().get_or_insert_default().contains(&key) {
         return None;
     }
-    let asset = media::probe(file, relative).ok();
-    if asset.is_none() {
-        failed().get_or_insert_default().insert(key);
+    match media::probe(file, relative) {
+        Ok(asset) => Some(asset),
+        Err(Error::MissingTool(..)) => None,
+        Err(_) => {
+            failed().get_or_insert_default().insert(key);
+            None
+        }
     }
-    asset
 }
 
 fn collect(root: &Path, prefix: &str, out: &mut Vec<(String, u64)>) -> Result<()> {

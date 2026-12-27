@@ -54,6 +54,8 @@ pub mod publish;
 #[cfg(feature = "native")]
 pub mod render;
 #[cfg(feature = "native")]
+pub mod setup;
+#[cfg(feature = "native")]
 pub mod smart;
 #[cfg(feature = "native")]
 mod speaker;

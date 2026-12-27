@@ -3,6 +3,7 @@
 use crate::hdr::Hdr;
 use crate::lut::Lut;
 use crate::model::*;
+use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -107,15 +108,47 @@ mod launcher {
         static KNOWN: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
         let known = known.get_or_insert_default();
-        let find = || {
-            let folders = std::env::var_os("PATH")?;
-            let mut places = std::env::split_paths(&folders).map(|dir| dir.join(file));
-            let found = places.find(|p| p.is_file())?;
-            Some(behind(&found).filter(|p| p.is_file()).unwrap_or(found))
+        if let Some(path) = known.get(file) {
+            return path.clone();
+        }
+        let folders = std::env::var_os("PATH").unwrap_or_default();
+        let mut places = std::env::split_paths(&folders)
+            .chain(installed_by_winget())
+            .map(|dir| dir.join(file));
+        // It can be installed while the app is running, so a miss is not remembered.
+        let Some(found) = places.find(|p| p.is_file()) else {
+            return file.into();
         };
-        let path = known.entry(file.into());
-        path.or_insert_with(|| find().unwrap_or_else(|| file.into()))
-            .clone()
+        let path = behind(&found).filter(|p| p.is_file()).unwrap_or(found);
+        known.insert(file.into(), path.clone());
+        path
+    }
+
+    /// Programs that are already running do not hear that the path was extended.
+    fn installed_by_winget() -> Vec<PathBuf> {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return Vec::new();
+        };
+        winget_folders(&Path::new(&local).join(r"Microsoft\WinGet"))
+    }
+
+    fn winget_folders(winget: &Path) -> Vec<PathBuf> {
+        let inside = |dir: &Path| {
+            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            entries.map(|e| e.path()).collect::<Vec<_>>()
+        };
+        let is_ffmpeg = |p: &PathBuf| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with("Gyan.FFmpeg")
+        };
+        let packages = inside(&winget.join("Packages"));
+        let builds = packages
+            .iter()
+            .filter(|p| is_ffmpeg(p))
+            .flat_map(|p| inside(p));
+        std::iter::once(winget.join("Links"))
+            .chain(builds.map(|build| build.join("bin")))
+            .collect()
     }
 
     fn behind(launcher: &Path) -> Option<PathBuf> {
@@ -161,6 +194,20 @@ mod launcher {
             let expected = PathBuf::from(r"C:\tools\ffmpeg.exe");
             assert_eq!(chocolatey_target(chocolatey), Some(expected));
             assert_eq!(chocolatey_target("ffmpeg version 9.1"), None);
+        }
+
+        #[test]
+        fn ffmpeg_is_found_where_winget_puts_it() {
+            let winget = tempfile::tempdir().unwrap();
+            let package = winget
+                .path()
+                .join("Packages")
+                .join("Gyan.FFmpeg_Source_8wekyb");
+            let bin = package.join("ffmpeg-9.1-full_build").join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(winget.path().join("Packages").join("Other.Tool")).unwrap();
+            let expected = [winget.path().join("Links"), bin];
+            assert_eq!(winget_folders(winget.path()), expected);
         }
     }
 }
@@ -218,6 +265,45 @@ pub(crate) fn command(name: &str, env: &'static str) -> Command {
     #[cfg(windows)]
     hide_window(&mut c);
     c
+}
+
+/// Whether the programs are there that read and write media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tools {
+    Ready,
+    Missing,
+    TooOld,
+}
+
+const OLDEST_FFMPEG: u32 = 7;
+
+pub fn tools() -> Tools {
+    let version = |name, env| {
+        let output = command(name, env).arg("-version").output().ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        output.status.success().then_some(text)
+    };
+    let programs = [
+        version("ffmpeg", "RUSTYCUT_FFMPEG"),
+        version("ffprobe", "RUSTYCUT_FFPROBE"),
+    ];
+    if programs.iter().any(Option::is_none) {
+        Tools::Missing
+    } else if programs.iter().flatten().any(|text| is_too_old(text)) {
+        Tools::TooOld
+    } else {
+        Tools::Ready
+    }
+}
+
+/// Builds from the newest source have a name instead of a number, for example `N-118000-g1a2b3c`.
+fn is_too_old(version: &str) -> bool {
+    let number = version.split_whitespace().nth(2).unwrap_or_default();
+    let major = number.trim_start_matches('n').split(['.', '-']).next();
+    major
+        .and_then(|m| m.parse::<u32>().ok())
+        .is_some_and(|m| m < OLDEST_FFMPEG)
 }
 
 pub fn ffmpeg() -> Command {
@@ -691,4 +777,30 @@ pub fn scene_cuts(source: &Path, cancel: &Cancel) -> Result<Vec<Ms>> {
             Some((seconds * 1000.0).round() as Ms)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_versions_of_ffmpeg_are_recognised() {
+        for old in ["6.1.1-3ubuntu5", "4.4", "n5.0"] {
+            assert!(
+                is_too_old(&format!("ffmpeg version {old} Copyright")),
+                "{old}"
+            );
+        }
+        for new in [
+            "9.1-full_build-www.gyan.dev",
+            "7",
+            "n7.1",
+            "N-118000-g1a2b3c",
+        ] {
+            assert!(
+                !is_too_old(&format!("ffmpeg version {new} Copyright")),
+                "{new}"
+            );
+        }
+    }
 }
