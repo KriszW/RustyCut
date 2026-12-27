@@ -76,6 +76,7 @@ fn the_end_of_the_address_can_be_forgotten() {
                 {"id": "old", "created": 1},
                 {"id": "models/new", "created": 3},
                 {"id": "text-embedding-9", "created": 4},
+                {"id": "new:batch", "created": 4},
                 {"id": "chatty", "created": 2, "supported_parameters": ["temperature"]},
             ]});
             (200, models.to_string())
@@ -109,8 +110,11 @@ fn errors_say_what_has_to_be_repaired() {
     );
     let unknown = error(404, r#"{"error": {"message": "model 'tiny' not found"}}"#);
     assert!(unknown.starts_with("there is no model “tiny” on this server"));
-    let google = error(400, r#"[{"error": {"message": "API key not valid."}}]"#);
-    assert!(google.ends_with("400 Bad Request: API key not valid."));
+    let google = error(
+        400,
+        r#"[{"error": {"message": "Please pass a valid API key"}}]"#,
+    );
+    assert!(google.starts_with("the API key is missing or wrong"));
     let little = error(400, r#"{"error": "the prompt exceeds the context length"}"#);
     assert!(little.contains("at least 24576"));
     let broke = error(429, r#"{"error": {"message": "You exceeded your quota"}}"#);

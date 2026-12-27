@@ -100,6 +100,7 @@ impl LlmConfig {
         let has = |word: &str| said.to_lowercase().contains(word);
         other(match status.as_u16() {
             401 | 403 => format!("the API key is missing or wrong{said}"),
+            400 if has("api key") => format!("the API key is missing or wrong{said}"),
             402 | 429 => format!("your account cannot send more requests right now{said}"),
             404 if has("model") => {
                 format!("there is no model “{}” on this server{said}", self.model)
@@ -161,8 +162,10 @@ impl LlmConfig {
 
 /// Services also list models for other purposes, and hardly say so.
 fn can_edit(model: &Value) -> bool {
-    const OTHERS: [&str; 12] = [
+    const OTHERS: [&str; 13] = [
         "audio",
+        // Answers hours later.
+        ":batch",
         "dall-e",
         "embed",
         "image",

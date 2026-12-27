@@ -126,6 +126,8 @@ pub enum Program {
 pub struct LocalModel {
     pub program: Program,
     pub name: String,
+    /// Whether it was tried with RustyCut.
+    pub recommended: bool,
     /// How much has to be downloaded first.
     pub gigabytes: Option<f32>,
 }
@@ -146,6 +148,7 @@ pub fn local_models() -> Vec<LocalModel> {
     let others = others.into_iter().map(|name| LocalModel {
         program: Program::LmStudio,
         name,
+        recommended: false,
         gigabytes: None,
     });
     ollama.into_iter().chain(others).collect()
@@ -245,6 +248,7 @@ impl Ollama {
         let model = |name: &str, gigabytes| LocalModel {
             program: Program::Ollama,
             name: name.into(),
+            recommended: RECOMMENDED.iter().any(|(n, _)| *n == name),
             gigabytes,
         };
         let installed = self.installed()?;

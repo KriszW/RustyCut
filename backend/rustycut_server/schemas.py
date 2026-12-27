@@ -100,6 +100,18 @@ class AssistantIn(BaseModel):
     """Missing to keep the key that is stored."""
 
 
+class LocalModelIn(BaseModel):
+    program: Literal["ollama", "lm_studio"]
+    # Not something that the command line would take for an option.
+    name: Annotated[str, StringConstraints(max_length=200, pattern=r"^[^-\s]\S*$")]
+
+
+class LocalModel(LocalModelIn):
+    recommended: bool
+    gigabytes: float | None
+    """How much has to be downloaded first."""
+
+
 class AssistantOut(BaseModel):
     base_url: str
     model: str

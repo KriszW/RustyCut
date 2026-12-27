@@ -2,7 +2,11 @@ import asyncio
 import base64
 import gzip
 import hashlib
+import json
+import threading
+from collections.abc import Iterator
 from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -196,12 +200,70 @@ def test_the_administrator_sets_up_the_assistant(
     # Without a new key the old one stays, but only for the same provider.
     anna.request("PUT", path, 204, json={**model, "model": "large"})
     assert anna.request("GET", path)["has_key"] is True
-    assert "cannot reach" in anna.request("POST", f"{path}/check", 502)["detail"]
+    assert "nothing answers at" in anna.request("POST", f"{path}/check", 502)["detail"]
     anna.request("PUT", path, 204, json={**model, "base_url": "http://127.0.0.1:8/v1"})
     assert anna.request("GET", path)["has_key"] is False
     # Empty fields switch it off, even if the settings file has a model.
     anna.request("PUT", path, 204, json={"base_url": "", "model": ""})
     assert client.get("/api/server").json()["assistant"] is False
+
+
+@pytest.fixture
+def ollama(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Pretends to be Ollama with one model that can edit."""
+    answers = {
+        "/api/tags": {"models": [{"name": "editor:7b"}, {"name": "poet:1b"}]},
+        "/api/create": {"status": "success"},
+        "/v1/models": {"data": [{"id": "editor:7b"}]},
+        "/v1/chat/completions": {"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+            answer = answers.get(self.path)
+            if self.path == "/api/show":
+                answer = {"capabilities": ["tools"] if body["model"] == "editor:7b" else []}
+            self.send_response(200 if answer else 404)
+            self.end_headers()
+            self.wfile.write(json.dumps(answer).encode())
+
+        do_POST = do_GET
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    address = f"http://127.0.0.1:{server.server_port}"
+    monkeypatch.setenv("OLLAMA_HOST", address)
+    yield address
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_model_on_the_computer_of_the_server_can_be_used(anna: Person, ollama: str):
+    path = "/settings/assistant"
+    ben = anna.invite("Ben")
+    model = {"program": "ollama", "name": "editor:7b"}
+    for method, address in (("GET", "local"), ("POST", "local"), ("POST", "models")):
+        ben.request(method, f"{path}/{address}", 403, json={**model, "base_url": "", "model": ""})
+    offered = [m for m in anna.request("GET", f"{path}/local") if m["program"] == "ollama"]
+    assert offered[0] == {**model, "recommended": False, "gigabytes": None}
+    assert offered[1]["gigabytes"] > 1
+    # Nobody could wait for a download here, and this name must not become an option.
+    anna.request("POST", f"{path}/local", 404, json={**model, "name": offered[1]["name"]})
+    anna.request("POST", f"{path}/local", 422, json={**model, "name": "--help"})
+    anna.request("POST", f"{path}/local", 204, json=model)
+    right = {"base_url": f"{ollama}/v1", "model": "rustycut/editor:7b", "pictures": False}
+    assert anna.request("GET", path) == {**right, "has_key": False}
+
+    # The end of an address is easy to forget.
+    entered = {**right, "base_url": ollama, "api_key": "secret"}
+    assert anna.request("POST", f"{path}/models", json=entered) == ["editor:7b"]
+    anna.request("PUT", path, 204, json=entered)
+    anna.request("POST", f"{path}/check", 204)
+    assert anna.request("GET", path) == {**right, "has_key": True}
 
 
 def test_speech_models_can_be_chosen_by_the_administrator(anna: Person, settings: Settings):
