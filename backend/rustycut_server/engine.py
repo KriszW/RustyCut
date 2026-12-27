@@ -84,11 +84,14 @@ async def run_cli(
     settings: Settings,
     *arguments: str,
     stdin: str | None = None,
-    progress: Callable[[int], None] | None = None,
+    report: Callable[[dict[str, Any]], None] | None = None,
     temp: Path | None = None,
     environment: dict[str, str] | None = None,
 ) -> Any:
-    """Runs one command and returns the JSON it prints. Cancelling the task stops the program."""
+    """Runs one command and returns the JSON it prints. Cancelling the task stops the program.
+
+    `report` hears about new steps and the progress in percent.
+    """
     process = await asyncio.create_subprocess_exec(
         settings.cli,
         *arguments,
@@ -116,8 +119,9 @@ async def run_cli(
                 message = json.loads(line)
             except ValueError:
                 message = {"error": line.decode(errors="replace").strip()}
-            if progress and "progress" in message:
-                progress(message["progress"])
+            news = {name: message[name] for name in ("progress", "step") if name in message}
+            if report and news:
+                report(news)
             error = message.get("error", error)
 
     async def write_input() -> None:

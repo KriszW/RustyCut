@@ -202,6 +202,7 @@ class JobOut(Out):
     kind: str
     status: str
     progress: int
+    step: str | None
     result: dict[str, Any] | None
     error: str | None
     created_at: datetime

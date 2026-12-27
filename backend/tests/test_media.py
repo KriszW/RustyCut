@@ -289,16 +289,17 @@ def test_smart_edit_and_reels_become_editable_sequences(anna: Person, video: Pat
         assert a.receive("applied")
 
 
-def test_a_job_can_finish_right_after_reporting_progress(
-    anna: Person, monkeypatch: pytest.MonkeyPatch
-):
-    async def quick(*_, progress, **__):
-        progress(50)
-        progress(95)
+def test_a_job_tells_what_it_is_doing(anna: Person, monkeypatch: pytest.MonkeyPatch):
+    async def quick(*_, report, **__):
+        report({"step": "Looking through “clip.mp4”"})
+        report({"progress": 50})
+        # It can finish right after that.
+        report({"progress": 95})
 
     monkeypatch.setattr(jobs, "run_cli", quick)
     job = anna.finish_job(anna.create_project(), "export")
     assert (job["status"], job["progress"]) == ("done", 100)
+    assert job["step"] == "Looking through “clip.mp4”"
 
 
 def test_failed_jobs_explain_why(anna: Person):

@@ -185,7 +185,7 @@ class JobRunner:
         document = await self._actors.ask(project_id, Snapshot())
         async with self._sessions() as db:
             assistant = await assistant_settings(self._settings, db)
-        reports: asyncio.Queue[int | None] = asyncio.Queue()
+        reports: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
         async def store_progress() -> None:
             finished = False
@@ -194,8 +194,11 @@ class JobRunner:
                 while not reports.empty():
                     batch.append(reports.get_nowait())
                 finished = batch[-1] is None
-                if percents := [p for p in batch if p is not None]:
-                    await self._update(job_id, progress=percents[-1])
+                latest: dict[str, Any] = {}
+                for news in batch:
+                    latest.update(news or {})
+                if latest:
+                    await self._update(job_id, **latest)
 
         # Also holds the files of the renderer. It is removed even if that had to be killed.
         with tempfile.TemporaryDirectory(
@@ -233,7 +236,7 @@ class JobRunner:
                     self._settings,
                     *arguments,
                     stdin=stdin,
-                    progress=reports.put_nowait,
+                    report=reports.put_nowait,
                     temp=Path(temp),
                     environment=assistant_environment(assistant),
                 )

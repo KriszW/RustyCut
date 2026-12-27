@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, String, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
@@ -170,6 +170,8 @@ class Job(Base):
     status: Mapped[str] = mapped_column(String(10), default="queued")
     """queued, running, done, failed or cancelled"""
     progress: Mapped[int] = mapped_column(default=0)
+    step: Mapped[str | None] = mapped_column(Text)
+    """What is being done right now, in words for the user"""
     result: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     error: Mapped[str | None] = mapped_column(String(2000))
     created_at: Mapped[datetime] = mapped_column(default=now)
