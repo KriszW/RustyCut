@@ -398,12 +398,15 @@ pub fn AssistantSettings(open: RwSignal<bool>, account: Option<Account>) -> impl
     let pictures = RwSignal::new(false);
     let has_key = RwSignal::new(false);
     let busy = RwSignal::new(false);
+    // Nothing can be entered until then, or the stored settings would replace it.
+    let loaded = RwSignal::new(false);
     let on_server = account.is_some();
     let account = StoredValue::new(account);
     Effect::new(move |_| {
         if !open.get() {
             return;
         }
+        loaded.set(false);
         spawn_local(async move {
             let current = match account.get_value() {
                 Some(account) => account.get::<Current>("/settings/assistant").await,
@@ -429,6 +432,7 @@ pub fn AssistantSettings(open: RwSignal<bool>, account: Option<Account>) -> impl
                 }
                 Err(e) => toasts.error(e),
             }
+            loaded.try_set(true);
         });
     });
     let save = move |ev: leptos::ev::SubmitEvent| {
@@ -484,45 +488,47 @@ pub fn AssistantSettings(open: RwSignal<bool>, account: Option<Account>) -> impl
     };
     view! {
         <Dialog open title="Assistant settings">
-            <form class="stack" on:submit=save>
-                <p class="muted">
-                    "Works with every server that offers the OpenAI chat format, including OpenAI, OpenRouter and Ollama."
-                    {on_server.then_some(" It is used for everybody on this server.")}
-                </p>
-                <TextField
-                    label="Server address"
-                    value=address
-                    hint=if on_server {
-                        "https://api.openai.com/v1, or http://host.docker.internal:11434/v1 for Ollama on the computer that runs the server"
-                    } else {
-                        "https://api.openai.com/v1, or http://localhost:11434/v1 for Ollama"
-                    }
-                />
-                <TextField label="Model" value=model />
-                <label class="field">
-                    <span>"API key"</span>
-                    <input
-                        type="password"
-                        autocomplete="off"
-                        prop:value=key
-                        on:input=move |ev| key.set(event_target_value(&ev))
+            <form on:submit=save>
+                <fieldset class="stack" disabled=move || !loaded.get()>
+                    <p class="muted">
+                        "Works with every server that offers the OpenAI chat format, including OpenAI, OpenRouter and Ollama."
+                        {on_server.then_some(" It is used for everybody on this server.")}
+                    </p>
+                    <TextField
+                        label="Server address"
+                        value=address
+                        hint=if on_server {
+                            "https://api.openai.com/v1, or http://host.docker.internal:11434/v1 for Ollama on the computer that runs the server"
+                        } else {
+                            "https://api.openai.com/v1, or http://localhost:11434/v1 for Ollama"
+                        }
                     />
-                    <small>{key_hint}</small>
-                </label>
-                <label class="check">
-                    <input
-                        type="checkbox"
-                        prop:checked=pictures
-                        on:change=move |ev| pictures.set(event_target_checked(&ev))
-                    />
-                    "Let the assistant look at pictures from the video"
-                </label>
-                <p class="muted">
-                    "It then sees what it changes. Single pictures are sent to the model, which has to understand them. Otherwise it only gets names, texts and what is said."
-                </p>
-                <button class="button primary" type="submit" disabled=busy>
-                    {move || if busy.get() { "Testing…" } else { "Save and test" }}
-                </button>
+                    <TextField label="Model" value=model />
+                    <label class="field">
+                        <span>"API key"</span>
+                        <input
+                            type="password"
+                            autocomplete="off"
+                            prop:value=key
+                            on:input=move |ev| key.set(event_target_value(&ev))
+                        />
+                        <small>{key_hint}</small>
+                    </label>
+                    <label class="check">
+                        <input
+                            type="checkbox"
+                            prop:checked=pictures
+                            on:change=move |ev| pictures.set(event_target_checked(&ev))
+                        />
+                        "Let the assistant look at pictures from the video"
+                    </label>
+                    <p class="muted">
+                        "It then sees what it changes. Single pictures are sent to the model, which has to understand them. Otherwise it only gets names, texts and what is said."
+                    </p>
+                    <button class="button primary" type="submit" disabled=busy>
+                        {move || if busy.get() { "Testing…" } else { "Save and test" }}
+                    </button>
+                </fieldset>
             </form>
         </Dialog>
     }
