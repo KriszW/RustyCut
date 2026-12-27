@@ -10,15 +10,18 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rustycut::Command;
 use rustycut::skills::{self, Skill};
-use serde_json::json;
+use serde_json::{Value, json};
 use web_sys::KeyboardEvent;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Turn {
     id: usize,
     from_user: bool,
     text: String,
-    changed: bool,
+    /// What is really different now, measured by the app.
+    changes: Vec<String>,
+    /// What the model did. It gets it back with the next message.
+    steps: Vec<Value>,
 }
 
 #[component]
@@ -85,21 +88,20 @@ pub fn Assistant() -> impl IntoView {
         let history: Vec<_> = turns.with_untracked(|t| {
             let role = |t: &Turn| if t.from_user { "user" } else { "assistant" };
             t.iter()
-                .map(|t| json!({"role": role(t), "content": t.text}))
+                .map(|t| json!({"role": role(t), "content": t.text, "steps": t.steps}))
                 .collect()
         });
-        let add = move |from_user: bool, text: String, changed: bool| {
+        let add = move |mut turn: Turn| {
             turns.try_update(|t| {
-                let id = t.len();
-                t.push(Turn {
-                    id,
-                    from_user,
-                    text,
-                    changed,
-                });
+                turn.id = t.len();
+                t.push(turn);
             });
         };
-        add(true, message.clone(), false);
+        add(Turn {
+            from_user: true,
+            text: message.clone(),
+            ..Default::default()
+        });
         draft.set(String::new());
         let request = json!({
             "message": message,
@@ -113,9 +115,25 @@ pub fn Assistant() -> impl IntoView {
             busy.try_set(None);
             match answer {
                 Ok(answer) => {
-                    let changed = session.apply_result(&answer).await;
-                    let text = answer["reply"].as_str().unwrap_or("Done.").to_string();
-                    add(false, text, changed);
+                    let done = session.apply_result(&answer).await;
+                    if !done && !answer["command"].is_null() {
+                        add(Turn {
+                            text: "These changes do not fit any more, because the project was changed in the meantime. Please ask again.".into(),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                    if let Some(id) = answer["sequence_id"].as_str().filter(|_| done) {
+                        session.select_sequence(id);
+                    }
+                    let list = |name: &str| answer[name].as_array().cloned().unwrap_or_default();
+                    let changes = list("changes").into_iter();
+                    add(Turn {
+                        text: answer["reply"].as_str().unwrap_or("Done.").to_string(),
+                        changes: changes.filter_map(|c| Some(c.as_str()?.into())).collect(),
+                        steps: list("steps"),
+                        ..Default::default()
+                    });
                 }
                 Err(e) => {
                     // Keep the message so it can be sent again.
@@ -175,16 +193,7 @@ pub fn Assistant() -> impl IntoView {
                 <For each=move || turns.get() key=|t| t.id let:turn>
                     <div class="turn" class:mine=turn.from_user>
                         <p>{turn.text.clone()}</p>
-                        {turn
-                            .changed
-                            .then(|| {
-                                view! {
-                                    <small>
-                                        <IconView icon=Icon::Check />
-                                        "Video changed. Undo takes it back in one step."
-                                    </small>
-                                }
-                            })}
+                        {(!turn.from_user).then(|| view! { <Changes list=turn.changes.clone() /> })}
                     </div>
                 </For>
                 <Show when=move || busy.get().is_some()>
@@ -275,6 +284,25 @@ pub fn Assistant() -> impl IntoView {
         <Skills open=managing all_skills />
         {may_set_up.then(|| view! { <Settings open=settings account=account.clone() /> })}
     }
+}
+
+/// What an answer really changed. Models also claim things that they did not do.
+#[component]
+fn Changes(list: Vec<String>) -> impl IntoView {
+    if list.is_empty() {
+        return view! { <small class="unchanged">"Nothing was changed."</small> }.into_any();
+    }
+    view! {
+        <div class="changes">
+            <small>
+                <IconView icon=Icon::Check />
+                "Changed:"
+            </small>
+            <ul>{list.into_iter().map(|c| view! { <li>{c}</li> }).collect_view()}</ul>
+            <small class="unchanged">"Undo takes it back in one step."</small>
+        </div>
+    }
+    .into_any()
 }
 
 #[component]

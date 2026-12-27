@@ -1044,6 +1044,26 @@ progress {
   color: #6ee7b7;
 }
 
+.turn small.unchanged {
+  color: var(--color-muted-foreground);
+}
+
+.changes {
+  margin-top: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--color-control);
+  font-size: 0.875rem;
+  white-space: normal;
+}
+
+.changes ul {
+  display: grid;
+  gap: 2px;
+  margin: 4px 0 0;
+  padding-left: 18px;
+  list-style: disc;
+}
+
 .working {
   animation: pulse 1.4s ease-in-out infinite alternate;
 }
