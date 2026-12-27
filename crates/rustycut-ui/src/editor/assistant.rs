@@ -1,8 +1,9 @@
 //! Editing with natural language, and the skills that guide it.
 
-use crate::account::AssistantSettings;
+use crate::App;
 use crate::api::{self, Account};
 use crate::desktop;
+use crate::language_model::AssistantSettings;
 use crate::session::Session;
 use crate::ui::*;
 use crate::work::{CANCELLED, Running, Work};
@@ -587,7 +588,9 @@ fn describe(model: &api::SpeechModel) -> String {
 pub fn SpeechModel() -> impl IntoView {
     let session = expect_context::<Session>();
     let toasts = expect_context::<Toasts>();
-    let busy = RwSignal::new(false);
+    // The same everywhere, because this is shown in several places.
+    let work = expect_context::<App>().speech_model;
+    let on_server = session.account().is_some();
     let models = RwSignal::new(Vec::<api::SpeechModel>::new());
     let chosen = RwSignal::new("small".to_string());
     let is_admin = session.account().is_none_or(|(_, a)| a.user.is_admin);
@@ -612,23 +615,30 @@ pub fn SpeechModel() -> impl IntoView {
     }
     let used = move || models.with(|m| m.iter().find(|m| m.used).map(|m| m.id.clone()));
     let use_it = move |_| {
-        busy.set(true);
+        work.begin("Downloading the speech model");
+        let model = chosen.get_untracked();
         spawn_local(async move {
-            let model = chosen.get_untracked();
             let result = match session.account() {
                 Some((_, account)) => {
                     let body = json!({ "model": model });
                     account.post::<()>("/speech-model", body).await
                 }
-                None => desktop::choose_speech_model(&model).await,
+                // It goes on if the user does something else meanwhile.
+                None => {
+                    let task = desktop::choose_speech_model(&model);
+                    desktop::watch("speech_model", work, || true, task).await
+                }
             };
-            busy.try_set(false);
+            work.end();
             match result {
                 Ok(()) => {
-                    session.refresh_installed();
-                    load();
+                    // The project can be closed by now.
+                    if models.try_get_untracked().is_some() {
+                        load();
+                    }
                     toasts.info("The speech model is ready.");
                 }
+                Err(e) if e == CANCELLED => toasts.info("The speech model was not changed."),
                 Err(e) => toasts.error(e),
             }
         });
@@ -637,7 +647,10 @@ pub fn SpeechModel() -> impl IntoView {
         view! {
             <label class="field">
                 <span>"Speech model"</span>
-                <select on:change=move |ev| chosen.set(event_target_value(&ev)) disabled=busy>
+                <select
+                    on:change=move |ev| chosen.set(event_target_value(&ev))
+                    disabled=move || work.is_running()
+                >
                     <For each=move || models.get() key=|m| m.clone() let:model>
                         <option
                             value=model.id.clone()
@@ -654,13 +667,21 @@ pub fn SpeechModel() -> impl IntoView {
                     "The more accurate it is, the longer it takes. The fast one is only good at English."
                 </small>
             </label>
-            <Show when=move || used() != Some(chosen.get())>
-                <button type="button" class="button small" disabled=busy on:click=use_it>
+            <Show when=move || !on_server>
+                <Running work />
+            </Show>
+            <Show when=move || work.is_running() || used() != Some(chosen.get())>
+                <button
+                    type="button"
+                    class="button small"
+                    disabled=move || work.is_running()
+                    on:click=use_it
+                >
                     <IconView icon=Icon::Download />
                     {move || {
                         let there = models
                             .with(|m| m.iter().any(|m| m.installed && m.id == chosen.get()));
-                        match (busy.get(), there) {
+                        match (work.is_running(), there) {
                             (true, _) => "Downloading…",
                             (_, true) => "Use it",
                             _ => "Download",

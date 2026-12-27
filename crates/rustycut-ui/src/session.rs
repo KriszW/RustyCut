@@ -1,6 +1,7 @@
 //! The open project. Screens read signals and submit commands; whether the project is a folder on
 //! this computer or shared through a server only matters in here.
 
+use crate::App;
 use crate::api::{Account, Installed, Job, ProjectAccess};
 use crate::desktop;
 use crate::ui::Toasts;
@@ -190,7 +191,15 @@ impl Session {
             }
         }
         spawn_local(session.keep_media_ready());
-        session.refresh_installed();
+        let app = expect_context::<App>();
+        Effect::new(move |_| {
+            // A new model can have been made ready.
+            let _ = (
+                app.language_model.is_running(),
+                app.speech_model.is_running(),
+            );
+            session.refresh_installed();
+        });
         session
     }
 

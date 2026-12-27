@@ -1,9 +1,10 @@
 //! The list of projects.
 
-use crate::account::{AccountSettings, AssistantSettings, People, SignIn};
+use crate::account::{AccountSettings, People, SignIn};
 use crate::api::{self, DeletedProject, ProjectSummary};
 use crate::desktop::{self, RecentProject};
 use crate::editor::history::date_text;
+use crate::language_model::AssistantSettings;
 use crate::ui::*;
 use crate::{App, Route};
 use leptos::prelude::*;

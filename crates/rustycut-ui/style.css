@@ -520,6 +520,18 @@ progress {
   }
 }
 
+.model-used {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.model-used span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .form-error {
   color: #fca5a5;
 }

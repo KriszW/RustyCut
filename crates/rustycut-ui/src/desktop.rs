@@ -63,12 +63,24 @@ pub struct RecentProject {
     pub kind: ProjectKind,
 }
 
+/// The language model behind the assistant.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LlmSettings {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
     pub pictures: bool,
+}
+
+/// A language model of Ollama or LM Studio.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LocalModel {
+    pub program: String,
+    pub name: String,
+    pub recommended: bool,
+    /// How much has to be downloaded first.
+    pub gigabytes: Option<f32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -268,6 +280,21 @@ pub async fn save_llm_settings(settings: &LlmSettings) -> Result<(), String> {
 /// Asks the model for a short answer to find wrong settings.
 pub async fn check_llm() -> Result<(), String> {
     invoke("check_llm", json!({})).await
+}
+
+/// The models of the server with this address.
+pub async fn llm_models(settings: &LlmSettings) -> Result<Vec<String>, String> {
+    invoke("llm_models", json!({ "settings": settings })).await
+}
+
+/// The language models of this computer.
+pub async fn local_models() -> Result<Vec<LocalModel>, String> {
+    invoke("local_models", json!({})).await
+}
+
+/// Gets it ready, which can include a download, and uses it from now on.
+pub async fn use_local_model(model: &LocalModel) -> Result<(), String> {
+    invoke("use_local_model", json!(model)).await
 }
 
 /// The number of a newer version of the app, if there is one.

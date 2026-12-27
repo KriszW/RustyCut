@@ -3,6 +3,7 @@ mod api;
 mod desktop;
 mod editor;
 mod home;
+mod language_model;
 mod session;
 mod setup;
 mod ui;
@@ -14,6 +15,7 @@ use leptos::task::spawn_local;
 use rustycut::Font;
 use session::Source;
 use ui::{ToastList, Toasts};
+use work::Work;
 
 /// What the address shows. Addresses work the same on the website and in the apps.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +71,10 @@ pub struct App {
     pub account: RwSignal<Option<Account>>,
     /// Whether projects can be stored on this device.
     pub local: RwSignal<bool>,
+    /// Models that are made ready for the assistant and for captions. This can take so long that
+    /// people do something else meanwhile.
+    pub language_model: Work,
+    pub speech_model: Work,
 }
 
 impl App {
@@ -84,6 +90,8 @@ fn Root() -> impl IntoView {
     let app = App {
         account: RwSignal::new(Account::load()),
         local: RwSignal::new(false),
+        language_model: Work::new(),
+        speech_model: Work::new(),
     };
     provide_context(app);
     spawn_local(async move { app.local.set(desktop::has_local_projects().await) });

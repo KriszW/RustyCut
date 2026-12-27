@@ -90,8 +90,16 @@ def model():
                 closing.wait()
                 return
             answer = answers.pop(0)
-            body = json.dumps(answer if "error" in answer else {"choices": [{"message": answer}]})
-            self.send_response(400 if "error" in answer else 200)
+            is_error = "error" in answer
+            self.reply(400 if is_error else 200, answer if is_error else {"choices": [{"message": answer}]})
+
+        def do_GET(self):
+            found = self.path == "/v1/models"
+            self.reply(200 if found else 404, {"data": [{"id": "another"}, {"id": "pretend"}]} if found else {})
+
+        def reply(self, status: int, answer: dict):
+            body = json.dumps(answer)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -376,8 +384,11 @@ def test_the_assistant_can_be_watched_and_stopped(browser: Browser, model: tuple
     page.get_by_role("button", name="Assistant", exact=True).click()
     page.get_by_role("button", name="Set up").click()
     dialog = page.locator("dialog[open]")
-    dialog.get_by_label("Server address").fill(address)
-    dialog.get_by_label("Model").fill("pretend")
+    dialog.get_by_label("Where it runs").select_option("Another server")
+    # Both ends of the address can be forgotten, and the models are listed as soon as it is entered.
+    dialog.get_by_label("Server address").fill(address.removeprefix("http://").removesuffix("/v1"))
+    dialog.get_by_label("Server address").press("Tab")
+    dialog.locator("select", has_text="pretend").select_option("pretend")
     answers.append({"role": "assistant", "content": "Hello"})
     dialog.get_by_role("button", name="Save and test").click()
     expect(page.get_by_text("The assistant is ready.")).to_be_visible(timeout=20_000)
