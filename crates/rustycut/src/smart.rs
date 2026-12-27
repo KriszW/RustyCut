@@ -9,7 +9,7 @@ use crate::evaluate::{local_at, natural_size};
 use crate::folder::Folder;
 use crate::highlights::{self, Highlight};
 use crate::llm::LlmConfig;
-use crate::media::{Cancel, Result, other};
+use crate::media::{Error, Result, other};
 use crate::model::*;
 use crate::speaker;
 use crate::transcribe;
@@ -94,8 +94,6 @@ pub fn smart_edit(
     folder: &Folder,
     project: &Project,
     options: &SmartEditOptions,
-    cancel: &Cancel,
-    mut progress: impl FnMut(f64),
 ) -> Result<Sequence> {
     let mut assets: Vec<&Asset> = Vec::new();
     if options.asset_ids.is_empty() {
@@ -119,12 +117,13 @@ pub fn smart_edit(
     let model = options.captions.then(require_model).transpose()?;
     let mut analysed = Vec::new();
     for (i, asset) in assets.iter().enumerate() {
-        cancel.check()?;
+        folder.job.cancel.check()?;
         analysed.push(match asset.kind {
             AssetKind::Video => Some(folder.analysis(asset, model.as_deref())?),
             _ => None,
         });
-        progress((i + 1) as f64 / (assets.len() + 1) as f64);
+        let share = (i + 1) as f64 / (assets.len() + 1) as f64;
+        folder.job.progress(share);
     }
     let music = match options
         .music_asset_id
@@ -548,8 +547,8 @@ pub fn reels(
     project: &Project,
     options: &ReelOptions,
     llm: &LlmConfig,
-    mut progress: impl FnMut(f64),
 ) -> Result<Vec<Sequence>> {
+    let job = &folder.job;
     let asset = if options.asset_id.is_empty() {
         project
             .assets
@@ -565,22 +564,24 @@ pub fn reels(
     if options.min_ms < 1000 || options.max_ms < options.min_ms || options.count == 0 {
         return other("the reel length or count is not valid");
     }
-    progress(0.05);
+    job.progress(0.05);
     let analysis = folder.analysis(asset, transcribe::installed_model().as_deref())?;
-    progress(0.6);
+    job.progress(0.6);
     let said = analysis.transcript.as_deref().unwrap_or_default();
     let mut picks = Vec::new();
     let mut problem = None;
     if options.judge_content && llm.is_complete() && !said.is_empty() {
         let length = (options.min_ms, options.max_ms);
-        let report = |p| progress(0.6 + 0.2 * p);
-        match highlights::find(llm, said, length, options.count, report) {
+        let report = |p| job.progress(0.6 + 0.2 * p);
+        job.step("Judging what is said");
+        match highlights::find(llm, said, length, options.count, &job.cancel, report) {
             Ok(found) => picks = pick_highlights(asset, &analysis, found, options),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
             // The measurements alone are still useful.
             Err(e) => problem = Some(format!("What is said was not judged: {e}")),
         }
     }
-    progress(0.8);
+    job.progress(0.8);
     if picks.is_empty() {
         picks = pick_reels(asset, &analysis, options);
     }
@@ -625,6 +626,7 @@ pub fn reels(
         })
         .collect::<Vec<_>>();
     if options.follow_speaker {
+        job.step("Following who is talking");
         for (i, seq) in reels.iter_mut().enumerate() {
             let canvas = seq.width as f64;
             let shown = natural_size(project, seq, &seq.tracks[0].clips[0]).0;
@@ -635,8 +637,8 @@ pub fn reels(
                 &analysis,
                 clip,
                 (canvas, shown),
-                &Cancel::default(),
-                |p| progress(0.8 + 0.2 * (i as f64 + p) / count),
+                &job.cancel,
+                |p| job.progress(0.8 + 0.2 * (i as f64 + p) / count),
             )?;
             clip.keyframes = found.unwrap_or_default();
         }

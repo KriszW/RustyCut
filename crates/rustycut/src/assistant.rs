@@ -4,7 +4,7 @@ use crate::changes::changes;
 use crate::command::Command;
 use crate::evaluate::{layers_at, natural_size};
 use crate::llm::{self, LlmConfig};
-use crate::media::{Error, Result, io_err, other};
+use crate::media::{Cancel, Error, Result, io_err, other};
 use crate::model::{AssetKind, Clip, ClipContent, Ms, Project, Track, TrackKind};
 use crate::render;
 use crate::skills;
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-const MAX_ROUNDS: usize = 16;
+const MAX_ROUNDS: usize = 24;
 /// Takes too long for a chat.
 const EXPORT: &str = "export_video";
 const LOOK: &str = "preview_frame";
@@ -66,6 +66,9 @@ pub struct AssistantReply {
     /// only sees its own answers in the history learns to answer without doing anything.
     #[serde(default)]
     pub steps: Vec<Value>,
+    /// Whether something went wrong after the first changes. The user can ask to go on.
+    #[serde(default)]
+    pub unfinished: bool,
 }
 
 fn tools(can_look: bool) -> Vec<Value> {
@@ -94,10 +97,13 @@ pub fn check(config: &LlmConfig) -> Result<()> {
         json!(question)
     };
     let message = json!({"role": "user", "content": content});
-    config.chat(&[message], &tools(config.pictures)).map(|_| ())
+    let tools = tools(config.pictures);
+    let answer = config.chat(&[message], &tools, &Cancel::default());
+    answer.map(|_| ())
 }
 
-/// Plans edits on a copy of the project. The caller applies the returned command.
+/// Plans edits on a copy of the project. The caller applies the returned command. The job of the
+/// folder hears what is being done and can stop it; nothing is changed then.
 pub fn run(
     workspace: &Workspace,
     config: &LlmConfig,
@@ -156,7 +162,7 @@ Current sequence{only}: {}\n\nPlayhead: {} ms. Selected clip: {}.",
             message = format!("Use the skill {} on the current sequence.", skill.name);
         }
     }
-    let mut can_look = config.pictures;
+    let can_look = config.pictures;
     if can_look {
         system.push_str(&format!(
             "\n\nYou can look at the video with {LOOK}, which includes your changes. Look before \
@@ -172,140 +178,257 @@ said in it. If an answer needs more than that, say so instead of guessing.",
     let mut messages = vec![json!({"role": "system", "content": system})];
     messages.extend(remembered(&request.history));
     messages.push(json!({"role": "user", "content": message}));
-    let mut tools = tools(can_look);
+    let mut talk = Talk {
+        tools: tools(can_look),
+        ws: scratch,
+        config,
+        messages,
+        can_look,
+        steps: Vec::new(),
+    };
+    let (reply, unfinished) = match talk.answer() {
+        Ok(reply) => (reply, false),
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(e) if talk.ws.log().is_empty() => return Err(e),
+        // Minutes of work would be lost.
+        Err(e) => (
+            format!("This is not finished yet: {e}. What is done so far is in the video."),
+            true,
+        ),
+    };
+    let Talk {
+        mut ws, mut steps, ..
+    } = talk;
+    if unfinished {
+        close(&mut steps);
+    }
+    let (before, after) = (workspace.project(), ws.project());
+    let changes = changes(before, after, &seq_id);
+    let mut new = after.sequences.iter();
+    let new = new.find(|s| before.sequence(&s.id).is_none());
+    let sequence_id = new.map(|s| s.id.clone());
+    // Edits that cancel each other out would only be an empty step for the undo button.
+    let same = before.sequences == after.sequences
+        && before.skills == after.skills
+        && before.name == after.name;
+    let (mut edits, mut assets) = (Vec::new(), Vec::new());
+    for edit in ws.take_log() {
+        match edit {
+            Command::AddAsset { asset } => assets.push(asset),
+            edit => edits.push(edit),
+        }
+    }
+    Ok(AssistantReply {
+        assets,
+        reply,
+        changes,
+        sequence_id,
+        steps,
+        unfinished,
+        command: (!edits.is_empty() && !same).then(|| Command::batch("Assistant", edits)),
+    })
+}
 
-    // How many edits there were when the model last saw the video.
-    let mut seen = 0;
-    let mut was_shown = false;
-    let mut was_asked = false;
-    let mut first_answer = String::new();
-    let mut steps = Vec::new();
-    let mut twice = HashSet::new();
-    for _ in 0..MAX_ROUNDS {
-        let answer = match config.chat(&messages, &tools) {
-            Err(_) if forget_pictures(&mut messages) => {
+/// A request that is being worked on.
+struct Talk<'a> {
+    config: &'a LlmConfig,
+    /// The copy of the project that is changed.
+    ws: Workspace,
+    messages: Vec<Value>,
+    tools: Vec<Value>,
+    can_look: bool,
+    /// See [`AssistantReply::steps`].
+    steps: Vec<Value>,
+}
+
+impl Talk<'_> {
+    /// Tells the user what is happening. How long it takes is only known for some tools.
+    fn begin(&self, step: impl Into<String>) {
+        let job = &self.ws.folder.job;
+        job.step(step);
+        job.progress(0.0);
+    }
+
+    fn ask(&mut self) -> Result<Value> {
+        let cancel = self.ws.folder.job.cancel.clone();
+        match self.config.chat(&self.messages, &self.tools, &cancel) {
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(_) if forget_pictures(&mut self.messages) => {
                 // Not every model understands pictures, and most servers then refuse to answer.
-                can_look = false;
-                tools.retain(|t| t["function"]["name"] != LOOK);
-                config.chat(&messages, &tools)?
+                self.can_look = false;
+                self.tools.retain(|t| t["function"]["name"] != LOOK);
+                self.config.chat(&self.messages, &self.tools, &cancel)
             }
-            answer => answer?,
-        };
-        let calls = answer["tool_calls"].as_array().cloned().unwrap_or_default();
-        // Models like to claim that everything is right without having looked.
-        if calls.is_empty() && can_look && !was_shown && !scratch.log().is_empty() {
-            was_shown = true;
-            let moments = changed_moments(scratch.project(), &scratch.log()[seen..]);
-            let mut shown = Vec::new();
-            let mut covered = String::new();
-            for (clip, moment) in moments {
-                let faces = covered_faces(&scratch, &moment).ok().flatten();
-                covered.push_str(&faces.unwrap_or_default());
-                if let Ok(ToolOutput::Png(png)) = workspace::call(&mut scratch, LOOK, moment) {
-                    let text = format!("The changed clip \"{clip}\":");
-                    shown.push(json!({"type": "text", "text": text}));
-                    shown.push(picture(&png)?);
+            answer => answer,
+        }
+    }
+
+    /// Lets the model work until it has nothing more to do, and returns its answer.
+    fn answer(&mut self) -> Result<String> {
+        // How many edits there were when the model last saw the video.
+        let mut seen = 0;
+        let mut was_shown = false;
+        let mut was_asked = false;
+        let mut first_answer = String::new();
+        let mut twice = HashSet::new();
+        self.begin("Thinking");
+        for _ in 0..MAX_ROUNDS {
+            let answer = self.ask()?;
+            let calls = answer["tool_calls"].as_array().cloned().unwrap_or_default();
+            if calls.is_empty() {
+                let edited = !self.ws.log().is_empty();
+                // Models like to claim that everything is right without having looked.
+                if edited && self.can_look && !was_shown {
+                    was_shown = true;
+                    self.begin("Checking the result");
+                    if let Some(shown) = self.result(seen)? {
+                        self.messages.push(answer);
+                        self.messages.push(shown);
+                        continue;
+                    }
                 }
+                let text = answer["content"].as_str().unwrap_or_default().trim();
+                // They also like to claim changes that they did not make. Whether this is one cannot
+                // be seen in the answer, because it can be in any language.
+                if !edited && !was_asked {
+                    was_asked = true;
+                    first_answer = text.to_string();
+                    self.messages.push(answer);
+                    let question = json!({"role": "user", "content": NOTHING_CHANGED});
+                    self.messages.push(question);
+                    continue;
+                }
+                let reply = [text, &first_answer, "Done."];
+                let reply = reply.into_iter().find(|t| !t.is_empty());
+                return Ok(reply.unwrap_or_default().to_string());
             }
-            if !shown.is_empty() {
-                let question = "This is what the video looks like now. Go through every part of my \
+            self.steps.push(json!({
+                "role": "assistant",
+                "content": answer["content"],
+                "tool_calls": brief_calls(&calls),
+            }));
+            self.messages.push(answer);
+            let mut pictures = Vec::new();
+            for call in calls {
+                self.ws.folder.job.cancel.check()?;
+                let name = call["function"]["name"].as_str().unwrap_or_default();
+                let args = match &call["function"]["arguments"] {
+                    Value::String(s) if s.trim().is_empty() => Ok(json!({})),
+                    Value::String(s) => serde_json::from_str(s),
+                    v => Ok(v.clone()),
+                };
+                let outcome = match args {
+                    Ok(_) if name == EXPORT || name == LOOK && !self.can_look => {
+                        other(format!("unknown tool: {name}"))
+                    }
+                    Ok(args) => match doubled(self.ws.project(), name, &args) {
+                        Some((sure, note)) if sure || twice.insert(args.to_string()) => other(note),
+                        _ => {
+                            self.begin(step(name, &args));
+                            workspace::call(&mut self.ws, name, args)
+                        }
+                    },
+                    Err(e) => other(format!("the arguments are not valid JSON: {e}")),
+                };
+                let content = match outcome {
+                    Ok(ToolOutput::Json(v)) => v.to_string(),
+                    Ok(ToolOutput::Png(png)) => {
+                        seen = self.ws.log().len();
+                        let text = format!("Picture {}:", pictures.len() / 2 + 1);
+                        let note = format!("{text} see the next message.");
+                        pictures.push(json!({"type": "text", "text": text}));
+                        pictures.push(picture(&png)?);
+                        note
+                    }
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(e) => json!({"error": e.to_string()}).to_string(),
+                };
+                let mut short: String = content.chars().take(REMEMBERED_RESULT).collect();
+                if short.len() < content.len() {
+                    short.push_str(" … (shortened)");
+                }
+                let id = &call["id"];
+                let message =
+                    |content| json!({"role": "tool", "tool_call_id": id, "content": content});
+                self.steps.push(message(short));
+                self.messages.push(message(content));
+            }
+            // The answers of tools can only contain text.
+            if !pictures.is_empty() {
+                self.messages
+                    .push(json!({"role": "user", "content": pictures}));
+            }
+            self.begin("Thinking");
+        }
+        other("the model needed too many steps; a smaller request may help")
+    }
+
+    /// Pictures of what was changed since the model last saw the video, with the request to check
+    /// them.
+    fn result(&mut self, seen: usize) -> Result<Option<Value>> {
+        let moments = changed_moments(self.ws.project(), &self.ws.log()[seen..]);
+        let mut shown = Vec::new();
+        let mut covered = String::new();
+        for (clip, moment) in moments {
+            let faces = covered_faces(&self.ws, &moment).ok().flatten();
+            covered.push_str(&faces.unwrap_or_default());
+            if let Ok(ToolOutput::Png(png)) = workspace::call(&mut self.ws, LOOK, moment) {
+                let text = format!("The changed clip \"{clip}\":");
+                shown.push(json!({"type": "text", "text": text}));
+                shown.push(picture(&png)?);
+            }
+        }
+        if shown.is_empty() {
+            return Ok(None);
+        }
+        let question = "This is what the video looks like now. Go through every part of my \
 request: Is it done, on the right clip and only there? Do the pictures show it, also in their \
 colours? Is everything in the right place and easy to read? Does a text cover a face or something else \
 that matters? If something is missing or wrong, call a tool now; saying it is not enough. If all of it \
 is right, tell me in one short sentence what you changed, without ids and without mentioning this check.";
-                messages.push(answer);
-                let text = json!({"type": "text", "text": format!("{question}{covered}")});
-                shown.insert(0, text);
-                messages.push(json!({"role": "user", "content": shown}));
-                continue;
-            }
+        let text = json!({"type": "text", "text": format!("{question}{covered}")});
+        shown.insert(0, text);
+        Ok(Some(json!({"role": "user", "content": shown})))
+    }
+}
+
+/// What a tool does, for somebody who waits for it.
+fn step(tool: &str, args: &Value) -> String {
+    let known = match tool {
+        "get_project" | "get_sequence" => "Reading the project",
+        "get_transcript" => "Reading what is said",
+        "rescan_media" => "Looking for new files",
+        LOOK => "Looking at the video",
+        "use_skill" => {
+            let name = args["name"].as_str().unwrap_or_default();
+            return format!("Reading the skill “{name}”");
         }
-        let text = answer["content"].as_str().unwrap_or_default().trim();
-        // They also like to claim changes that they did not make. Whether this is one cannot be seen
-        // in the answer, because it can be in any language.
-        if calls.is_empty() && scratch.log().is_empty() && !was_asked {
-            was_asked = true;
-            first_answer = text.to_string();
-            messages.push(answer);
-            messages.push(json!({"role": "user", "content": NOTHING_CHANGED}));
-            continue;
-        }
-        if calls.is_empty() {
-            let reply = [text, &first_answer, "Done."];
-            let reply = reply.into_iter().find(|t| !t.is_empty());
-            let reply = reply.unwrap_or_default().to_string();
-            let (before, after) = (workspace.project(), scratch.project());
-            let changes = changes(before, after, &seq_id);
-            let mut new = after.sequences.iter();
-            let new = new.find(|s| before.sequence(&s.id).is_none());
-            let sequence_id = new.map(|s| s.id.clone());
-            // Edits that cancel each other out would only be an empty step for the undo button.
-            let same = before.sequences == after.sequences
-                && before.skills == after.skills
-                && before.name == after.name;
-            let (mut edits, mut assets) = (Vec::new(), Vec::new());
-            for edit in scratch.take_log() {
-                match edit {
-                    Command::AddAsset { asset } => assets.push(asset),
-                    edit => edits.push(edit),
-                }
-            }
-            return Ok(AssistantReply {
-                assets,
-                reply,
-                changes,
-                sequence_id,
-                steps,
-                command: (!edits.is_empty() && !same).then(|| Command::batch("Assistant", edits)),
-            });
-        }
-        steps.push(json!({
-            "role": "assistant", "content": answer["content"], "tool_calls": brief_calls(&calls),
-        }));
-        messages.push(answer);
-        let mut pictures = Vec::new();
-        for call in calls {
-            let name = call["function"]["name"].as_str().unwrap_or_default();
-            let args = match &call["function"]["arguments"] {
-                Value::String(s) if s.trim().is_empty() => Ok(json!({})),
-                Value::String(s) => serde_json::from_str(s),
-                v => Ok(v.clone()),
-            };
-            let outcome = match args {
-                Ok(_) if name == EXPORT || name == LOOK && !can_look => {
-                    other(format!("unknown tool: {name}"))
-                }
-                Ok(args) => match doubled(scratch.project(), name, &args) {
-                    Some((sure, note)) if sure || twice.insert(args.to_string()) => other(note),
-                    _ => workspace::call(&mut scratch, name, args),
-                },
-                Err(e) => other(format!("the arguments are not valid JSON: {e}")),
-            };
-            let content = match outcome {
-                Ok(ToolOutput::Json(v)) => v.to_string(),
-                Ok(ToolOutput::Png(png)) => {
-                    seen = scratch.log().len();
-                    let text = format!("Picture {}:", pictures.len() / 2 + 1);
-                    let note = format!("{text} see the next message.");
-                    pictures.push(json!({"type": "text", "text": text}));
-                    pictures.push(picture(&png)?);
-                    note
-                }
-                Err(e) => json!({"error": e.to_string()}).to_string(),
-            };
-            let mut short: String = content.chars().take(REMEMBERED_RESULT).collect();
-            if short.len() < content.len() {
-                short.push_str(" … (shortened)");
-            }
-            steps.push(json!({"role": "tool", "tool_call_id": call["id"], "content": short}));
-            messages.push(json!({"role": "tool", "tool_call_id": call["id"], "content": content}));
-        }
-        // The answers of tools can only contain text.
-        if !pictures.is_empty() {
-            messages.push(json!({"role": "user", "content": pictures}));
+        "batch" => "Making changes",
+        "smart_edit" => "Editing the videos together",
+        "create_reels" => "Making reels",
+        "set_transform" | "set_keyframes" => "Moving things",
+        "set_effects" | "set_look" | "set_look_area" => "Changing the colours",
+        "set_audio" => "Changing the sound",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.into();
+    }
+    let mut words = tool.replace('_', " ");
+    if let Some(first) = words.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    words
+}
+
+/// Leaves out calls without a result, which most servers refuse.
+fn close(steps: &mut Vec<Value>) {
+    if let Some(last) = steps.iter().rposition(|m| m["role"] == "assistant") {
+        let calls = steps[last]["tool_calls"].as_array().map_or(0, Vec::len);
+        if steps.len() - last - 1 < calls {
+            steps.truncate(last);
         }
     }
-    other("the assistant needed too many steps; try a smaller request")
 }
 
 const NOTHING_CHANGED: &str = "You have not changed anything since my last request. If it asks for \

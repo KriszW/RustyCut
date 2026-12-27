@@ -40,6 +40,8 @@ mod hdr;
 #[cfg(feature = "native")]
 mod highlights;
 #[cfg(feature = "native")]
+pub mod job;
+#[cfg(feature = "native")]
 pub mod llm;
 #[cfg(feature = "native")]
 pub mod mcp;

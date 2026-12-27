@@ -3,7 +3,7 @@
 
 use crate::analysis::{Segment, Span};
 use crate::llm::LlmConfig;
-use crate::media::{Error, Result};
+use crate::media::{Cancel, Error, Result};
 use crate::model::Ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ pub fn find(
     transcript: &[Segment],
     (shortest, longest): (Ms, Ms),
     count: usize,
+    cancel: &Cancel,
     mut progress: impl FnMut(f64),
 ) -> Result<Vec<Highlight>> {
     let parts = parts(transcript);
@@ -81,7 +82,7 @@ transcript.",
             json!({"role": "system", "content": system}),
             json!({"role": "user", "content": lines}),
         ];
-        let ask = || parse(&config.chat(&messages, &[])?);
+        let ask = || parse(&config.chat(&messages, &[], cancel)?);
         // Small models sometimes get lost, and mostly do better the second time.
         let answer = match ask() {
             Err(Error::Form) => ask(),
@@ -89,6 +90,7 @@ transcript.",
         };
         let passages = match answer {
             Ok(answer) => answer.passages,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(e) => {
                 problem = Some(e);
                 Vec::new()

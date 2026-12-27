@@ -1,12 +1,15 @@
 //! Talks to any server that offers the OpenAI chat format.
 
-use crate::media::{Error, Result, other};
+use crate::media::{Cancel, Error, Result, other};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 /// Models that think before they answer can take minutes, above all on a home computer.
 const PATIENCE: Duration = Duration::from_secs(600);
+/// A server that is there answers the phone right away.
+const CONNECT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,12 +38,35 @@ impl LlmConfig {
     }
 
     /// Sends a conversation and returns the next message of the model.
-    pub fn chat(&self, messages: &[Value], tools: &[Value]) -> Result<Value> {
+    pub fn chat(&self, messages: &[Value], tools: &[Value], cancel: &Cancel) -> Result<Value> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(PATIENCE))
+            .timeout_connect(Some(CONNECT))
             .http_status_as_error(false)
             .build()
             .into();
+        let (finished, waiting) = mpsc::channel::<()>();
+        let answer = std::thread::scope(|scope| {
+            let connections = agent.clone();
+            scope.spawn(move || {
+                let pause = Duration::from_millis(100);
+                while waiting.recv_timeout(pause) == Err(RecvTimeoutError::Timeout) {
+                    if cancel.check().is_err() {
+                        // The model stops as well when nobody is listening any more.
+                        connections.shutdown();
+                        return;
+                    }
+                }
+            });
+            let answer = self.ask(&agent, messages, tools);
+            drop(finished);
+            answer
+        });
+        cancel.check()?;
+        answer
+    }
+
+    fn ask(&self, agent: &ureq::Agent, messages: &[Value], tools: &[Value]) -> Result<Value> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let send = |body: &Value| {
             let mut request = agent.post(&url);

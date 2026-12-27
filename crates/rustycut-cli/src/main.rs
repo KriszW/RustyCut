@@ -7,6 +7,7 @@ use rustycut::assistant::{self, AssistantRequest};
 use rustycut::clip_tools::ClipTool;
 use rustycut::folder::{Folder, parse_project};
 use rustycut::git;
+use rustycut::job::{Job, Report};
 use rustycut::llm::LlmConfig;
 use rustycut::media::{Cancel, Error, Result};
 use rustycut::render::{self, Encoder, ExportOptions, Format, Quality, Renderer};
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 #[derive(Parser)]
 #[command(
@@ -54,6 +56,13 @@ impl Target {
                 Ok(Workspace::detached(folder, parse_project(&read(file)?)?))
             }
         }
+    }
+
+    /// For slow work, which tells on standard error what it is doing.
+    fn at_work(&self) -> Result<Workspace> {
+        let mut ws = self.open()?;
+        ws.folder.job = job();
+        Ok(ws)
     }
 }
 
@@ -222,16 +231,19 @@ fn parse<T: serde::de::DeserializeOwned>(what: &str, text: &str) -> Result<T> {
     serde_json::from_str(text).map_err(|e| Error::Other(format!("invalid {what}: {e}")))
 }
 
-/// Machine-readable progress on standard error, limited to whole percents.
-fn progress() -> impl FnMut(f64) {
-    let mut last = -1;
-    move |p| {
-        let percent = (p * 100.0) as i32;
-        if percent != last {
-            last = percent;
-            eprintln!("{}", json!({ "progress": percent }));
+/// Tells on standard error what is being done, in a form for programs. Progress is limited to whole
+/// percents.
+fn job() -> Job {
+    let last = AtomicI32::new(-1);
+    Job::new(move |report| match report {
+        Report::Step(step) => eprintln!("{}", json!({ "step": step })),
+        Report::Progress(share) => {
+            let percent = (share * 100.0) as i32;
+            if last.swap(percent, Ordering::Relaxed) != percent {
+                eprintln!("{}", json!({ "progress": percent }));
+            }
         }
-    }
+    })
 }
 
 fn run(command: Cmd) -> Result<()> {
@@ -278,6 +290,7 @@ fn run(command: Cmd) -> Result<()> {
             output,
         } => {
             let ws = target.open()?;
+            let job = job();
             let how = render::export(
                 &ws.folder,
                 ws.project(),
@@ -291,8 +304,8 @@ fn run(command: Cmd) -> Result<()> {
                     fps,
                 },
                 &output,
-                &Cancel::default(),
-                progress(),
+                &job.cancel,
+                |p| job.progress(p),
             )?;
             print(json!({
                 "file": output,
@@ -302,16 +315,16 @@ fn run(command: Cmd) -> Result<()> {
         }
         Cmd::SmartEdit { target, options } => {
             let options: SmartEditOptions = parse("options", &options)?;
-            print(json!({"command": target.open()?.smart_edit(&options, progress())?}));
+            print(json!({"command": target.at_work()?.smart_edit(&options)?}));
         }
         Cmd::Reels { target, options } => {
             let options: ReelOptions = parse("options", &options)?;
-            print(json!({"command": target.open()?.reels(&options, progress())?}));
+            print(json!({"command": target.at_work()?.reels(&options)?}));
         }
         Cmd::ClipTool { target, tool } => {
             let tool: ClipTool = parse("tool", &tool)?;
-            let mut ws = target.open()?;
-            let (assets, command) = ws.clip_tool(&tool, progress())?;
+            let mut ws = target.at_work()?;
+            let (assets, command) = ws.clip_tool(&tool)?;
             let command = ws.apply(command)?;
             print(json!({"assets": assets, "command": command}));
         }
@@ -324,7 +337,7 @@ fn run(command: Cmd) -> Result<()> {
                     ..Default::default()
                 }
             };
-            let mut ws = target.open()?;
+            let mut ws = target.at_work()?;
             let mut answer = assistant::run(&ws, &LlmConfig::from_env(), &request)?;
             ws.add_assets(&answer.assets)?;
             if let Some(command) = answer.command.take() {

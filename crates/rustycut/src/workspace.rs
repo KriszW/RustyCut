@@ -10,7 +10,7 @@ use crate::command::Command;
 use crate::document;
 use crate::folder::{Folder, PROJECT_FILE, parse_project};
 use crate::llm::LlmConfig;
-use crate::media::{Cancel, Error, Result, io_err, other};
+use crate::media::{Error, Result, io_err, other};
 use crate::model::*;
 use crate::render::{self, ExportOptions};
 use crate::skills::{self, Skill};
@@ -245,18 +245,8 @@ impl Workspace {
             .ok_or_else(|| Error::Other(format!("sequence not found: {id}")))
     }
 
-    pub fn smart_edit(
-        &mut self,
-        options: &SmartEditOptions,
-        progress: impl FnMut(f64),
-    ) -> Result<Command> {
-        let sequence = smart::smart_edit(
-            &self.folder,
-            &self.project,
-            options,
-            &Cancel::default(),
-            progress,
-        )?;
+    pub fn smart_edit(&mut self, options: &SmartEditOptions) -> Result<Command> {
+        let sequence = smart::smart_edit(&self.folder, &self.project, options)?;
         self.apply(Command::AddSequence {
             sequence,
             index: None,
@@ -265,18 +255,10 @@ impl Workspace {
 
     /// Runs a tool on a clip. The returned edit still has to be applied. New files are part of the
     /// project already.
-    pub fn clip_tool(
-        &mut self,
-        tool: &ClipTool,
-        progress: impl FnMut(f64),
-    ) -> Result<(Vec<Asset>, Command)> {
-        let outcome = clip_tools::run(
-            &self.folder,
-            &self.project,
-            tool,
-            &Cancel::default(),
-            progress,
-        )?;
+    pub fn clip_tool(&mut self, tool: &ClipTool) -> Result<(Vec<Asset>, Command)> {
+        let job = &self.folder.job;
+        let report = |p| job.progress(p);
+        let outcome = clip_tools::run(&self.folder, &self.project, tool, &job.cancel, report)?;
         let assets: Vec<Asset> = outcome.asset.into_iter().collect();
         self.add_assets(&assets)?;
         Ok((assets, outcome.command))
@@ -304,8 +286,8 @@ impl Workspace {
         })
     }
 
-    pub fn reels(&mut self, options: &ReelOptions, progress: impl FnMut(f64)) -> Result<Command> {
-        let commands = smart::reels(&self.folder, &self.project, options, &self.llm, progress)?
+    pub fn reels(&mut self, options: &ReelOptions) -> Result<Command> {
+        let commands = smart::reels(&self.folder, &self.project, options, &self.llm)?
             .into_iter()
             .map(|sequence| Command::AddSequence {
                 sequence,
@@ -733,7 +715,7 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             done(json!({"segments": smart::transcript(&ws.folder, asset)?}))
         }
         "smart_edit" => {
-            ws.smart_edit(&parse(args)?, |_| {})?;
+            ws.smart_edit(&parse(args)?)?;
             let seq = ws.project.sequences.last().expect("one was just added");
             done(json!({
                 "sequence_id": seq.id,
@@ -742,7 +724,7 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             }))
         }
         "create_reels" => {
-            ws.reels(&parse(args)?, |_| {})?;
+            ws.reels(&parse(args)?)?;
             let reels: Vec<Value> = ws
                 .project
                 .sequences
@@ -783,8 +765,8 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 seq,
                 &args.options,
                 &target,
-                &Cancel::default(),
-                |_| {},
+                &ws.folder.job.cancel,
+                |p| ws.folder.job.progress(p),
             )?;
             done(json!({"file": target, "renderer": how.renderer, "gpu_error": how.gpu_error}))
         }
@@ -801,7 +783,7 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 let tool: ClipTool = serde_json::from_value(args)
                     .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
                 ws.reload_if_changed()?;
-                let (assets, command) = ws.clip_tool(&tool, |_| {})?;
+                let (assets, command) = ws.clip_tool(&tool)?;
                 // Some tools make hundreds of edits, which would only fill the memory of an agent.
                 let edits = match ws.apply(command)? {
                     Command::Batch { commands, .. } => commands.len(),

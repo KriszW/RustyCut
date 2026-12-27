@@ -168,11 +168,16 @@ fn engine() -> Option<Engine> {
     })
 }
 
-pub fn transcribe(source: &Path, model: &Path, temp: &Path) -> Result<Vec<Segment>> {
+pub fn transcribe(
+    source: &Path,
+    model: &Path,
+    temp: &Path,
+    cancel: &Cancel,
+) -> Result<Vec<Segment>> {
     let source = source.canonicalize().map_err(io_err(source.display()))?;
     let mut segments = match engine() {
-        Some(Engine::WhisperCli) => with_cli(&source, model, temp)?,
-        Some(Engine::FfmpegFilter) => with_filter(&source, model, temp)?,
+        Some(Engine::WhisperCli) => with_cli(&source, model, temp, cancel)?,
+        Some(Engine::FfmpegFilter) => with_filter(&source, model, temp, cancel)?,
         None => return other(NO_ENGINE),
     };
     for s in &mut segments {
@@ -187,14 +192,14 @@ pub fn transcribe(source: &Path, model: &Path, temp: &Path) -> Result<Vec<Segmen
     Ok(segments)
 }
 
-fn with_cli(source: &Path, model: &Path, temp: &Path) -> Result<Vec<Segment>> {
+fn with_cli(source: &Path, model: &Path, temp: &Path, cancel: &Cancel) -> Result<Vec<Segment>> {
     let sound = temp.join("speech.wav");
     let mut convert = media::ffmpeg();
     convert
         .args(media::input(source))
         .args(["-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
         .arg(&sound);
-    media::run(&mut convert, &Cancel::default())?;
+    media::run(&mut convert, cancel)?;
 
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
     let mut c = whisper_cli();
@@ -212,7 +217,7 @@ fn with_cli(source: &Path, model: &Path, temp: &Path) -> Result<Vec<Segment>> {
             "-of",
         ])
         .arg(temp.join("speech"));
-    media::run(&mut c, &Cancel::default())?;
+    media::run(&mut c, cancel)?;
     let file = temp.join("speech.json");
     let bytes = std::fs::read(&file).map_err(io_err(file.display()))?;
     parse_cli_output(&String::from_utf8_lossy(&bytes))
@@ -245,7 +250,7 @@ fn parse_cli_output(json: &str) -> Result<Vec<Segment>> {
         .collect())
 }
 
-fn with_filter(source: &Path, model: &Path, temp: &Path) -> Result<Vec<Segment>> {
+fn with_filter(source: &Path, model: &Path, temp: &Path, cancel: &Cancel) -> Result<Vec<Segment>> {
     #[derive(Deserialize)]
     struct Line {
         start: Ms,
@@ -267,7 +272,7 @@ fn with_filter(source: &Path, model: &Path, temp: &Path) -> Result<Vec<Segment>>
         .args(media::input(source))
         .args(["-vn", "-ar", "16000", "-ac", "1", "-af", &filter])
         .args(["-f", "null", "-"]);
-    media::run(&mut c, &Cancel::default())?;
+    media::run(&mut c, cancel)?;
     let text = std::fs::read_to_string(temp.join("speech.json")).unwrap_or_default();
     Ok(text
         .lines()

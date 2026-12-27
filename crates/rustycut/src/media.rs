@@ -602,7 +602,12 @@ pub fn proxy(source: &Path, asset: &Asset, target: &Path, cancel: &Cancel) -> Re
 }
 
 /// Loudness of the sound in fixed windows, as RMS from 0 to 1.
-pub fn rms_windows(source: &Path, window_ms: u32, filter: Option<&str>) -> Result<Vec<f32>> {
+pub fn rms_windows(
+    source: &Path,
+    window_ms: u32,
+    filter: Option<&str>,
+    cancel: &Cancel,
+) -> Result<Vec<f32>> {
     const RATE: usize = 8000;
     let mut c = ffmpeg();
     c.args(input(source)).args(["-vn", "-ac", "1"]);
@@ -614,7 +619,7 @@ pub fn rms_windows(source: &Path, window_ms: u32, filter: Option<&str>) -> Resul
     let mut out = Vec::new();
     let (mut sum, mut count) = (0f64, 0usize);
     let mut odd: Option<u8> = None;
-    stream(&mut c, &Cancel::default(), |bytes| {
+    stream(&mut c, cancel, |bytes| {
         for &b in bytes {
             let Some(low) = odd.take() else {
                 odd = Some(b);
@@ -662,7 +667,7 @@ pub fn waveform(source: &Path, target: &Path) -> Result<()> {
 }
 
 /// Times where the picture changes abruptly.
-pub fn scene_cuts(source: &Path) -> Result<Vec<Ms>> {
+pub fn scene_cuts(source: &Path, cancel: &Cancel) -> Result<Vec<Ms>> {
     let mut c = ffmpeg();
     c.args(input(source)).args([
         "-an",
@@ -672,7 +677,11 @@ pub fn scene_cuts(source: &Path) -> Result<Vec<Ms>> {
         "null",
         "-",
     ]);
-    let text = output(&mut c)?;
+    let mut text = Vec::new();
+    stream(&mut c, cancel, |bytes| {
+        text.extend_from_slice(bytes);
+        Ok(())
+    })?;
     Ok(text
         .lines()
         .map_while(|l| l.ok())

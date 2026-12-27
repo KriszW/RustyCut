@@ -1,6 +1,6 @@
 //! Measurements that smart editing and reels are based on.
 
-use crate::media::{self, Result};
+use crate::media::{self, Cancel, Result};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -47,18 +47,19 @@ impl Span {
 }
 
 impl Analysis {
-    pub fn measure(source: &Path, asset: &Asset) -> Result<Analysis> {
+    pub fn measure(source: &Path, asset: &Asset, cancel: &Cancel) -> Result<Analysis> {
         let mut a = Analysis::default();
         if asset.has_audio {
-            a.loudness = media::rms_windows(source, WINDOW_MS as u32, None)?
+            a.loudness = media::rms_windows(source, WINDOW_MS as u32, None, cancel)?
                 .into_iter()
                 .map(decibels)
                 .collect();
-            let bass = media::rms_windows(source, BEAT_WINDOW_MS as u32, Some("lowpass=f=160"))?;
+            let (window, filter) = (BEAT_WINDOW_MS as u32, Some("lowpass=f=160"));
+            let bass = media::rms_windows(source, window, filter, cancel)?;
             a.beats = beats(&bass);
         }
         if asset.kind == AssetKind::Video {
-            a.scenes = media::scene_cuts(source)?;
+            a.scenes = media::scene_cuts(source, cancel)?;
         }
         Ok(a)
     }

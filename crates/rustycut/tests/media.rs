@@ -314,7 +314,7 @@ fn source_position_speed_and_sound_are_exact() {
     assert!(brightness[14] < 5 && brightness[45] < 5, "gaps are black");
 
     // The tone starts 300 ms into the first clip, and lasts half as long in the fast one.
-    let loud: Vec<usize> = media::rms_windows(&out, 50, None)
+    let loud: Vec<usize> = media::rms_windows(&out, 50, None, &Cancel::default())
         .unwrap()
         .iter()
         .enumerate()
@@ -744,7 +744,7 @@ fn clips_can_be_reversed_frozen_and_cut_at_silences() {
         assert!((got - want).abs() <= 2, "{at} ms: {got}, expected {want}");
     }
     let sound = export(&ws.folder, ws.project());
-    let loudness = media::rms_windows(&sound, 50, None).unwrap();
+    let loudness = media::rms_windows(&sound, 50, None, &Cancel::default()).unwrap();
     let loud: Vec<usize> = (0..loudness.len()).filter(|i| loudness[*i] > 0.1).collect();
     assert!(
         (39..=41).contains(&loud[0]) && (48..=50).contains(loud.last().unwrap()),
@@ -942,7 +942,7 @@ fn many_silences_are_removed_and_restored_with_few_edits() {
     }
     let before = ws.project().clone();
     let tool = serde_json::from_str(r#"{"tool":"remove_silences","clip_id":"a","padding_ms":0}"#);
-    let (_, command) = ws.clip_tool(&tool.unwrap(), |_| {}).unwrap();
+    let (_, command) = ws.clip_tool(&tool.unwrap()).unwrap();
     let mut project = before.clone();
     let undo = project.apply(&command).unwrap();
     let clips = &project.sequences[0].tracks[2].clips;
@@ -1059,7 +1059,7 @@ fn volume_follows_its_keyframes() {
         .to_vec();
     let clip = tone.clone();
     add(&mut p, 2, tone);
-    let loudness = media::rms_windows(&export(&folder, &p), 50, None).unwrap();
+    let loudness = media::rms_windows(&export(&folder, &p), 50, None, &Cancel::default()).unwrap();
     let full = loudness[45];
     for at in [900, 1250, 1500, 1750, 2100] {
         let got = loudness[at as usize / 50] / full;
@@ -1405,7 +1405,7 @@ fn the_speed_can_change_within_a_clip() {
                 );
             }
 
-            let loud = media::rms_windows(&out, 5, None).unwrap();
+            let loud = media::rms_windows(&out, 5, None, &Cancel::default()).unwrap();
             let mut last = -100;
             let mut heard: Vec<Ms> = Vec::new();
             for (i, _) in loud.iter().enumerate().filter(|(_, v)| **v > 0.05) {

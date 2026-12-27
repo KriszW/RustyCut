@@ -6,6 +6,7 @@ use crate::command::{Command, is_safe_relative_path};
 use crate::document;
 use crate::git;
 use crate::hdr::Hdr;
+use crate::job::Job;
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::versions::{self, Version};
@@ -26,6 +27,8 @@ pub struct Folder {
     root: PathBuf,
     /// Where new files go, unless it is the folder itself.
     new_files: Option<PathBuf>,
+    /// The work that this is used for. It hears about slow steps and can stop them.
+    pub job: Job,
 }
 
 impl Folder {
@@ -61,6 +64,7 @@ impl Folder {
         Ok(Folder {
             root,
             new_files: None,
+            job: Job::default(),
         })
     }
 
@@ -373,11 +377,17 @@ impl Folder {
         let source = self.asset_path(asset)?;
         let mut analysis = match cached {
             Some(a) => a,
-            None => Analysis::measure(&source, asset)?,
+            None => {
+                self.job.step(format!("Looking through “{}”", asset.name));
+                Analysis::measure(&source, asset, &self.job.cancel)?
+            }
         };
         if let Some(model) = model.filter(|_| asset.has_audio) {
             let temp = self.temp_dir()?;
-            analysis.transcript = Some(crate::transcribe::transcribe(&source, model, temp.path())?);
+            self.job.step(format!("Listening to “{}”", asset.name));
+            let said =
+                crate::transcribe::transcribe(&source, model, temp.path(), &self.job.cancel)?;
+            analysis.transcript = Some(said);
             analysis.transcript_by = name(model);
         }
         let json = serde_json::to_vec(&analysis).expect("analysis serialises");

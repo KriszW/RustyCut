@@ -393,18 +393,16 @@ pub async fn run(app: AppHandle, kind: String, options: Value) -> Reply<Value> {
                 Ok(json!(reply))
             }
             "clip_tool" => {
-                let report = |p| *lock(&state.progress) = p;
-                let result = ws.clip_tool(&parse(options)?, report);
-                let (assets, command) = result.map_err(text)?;
+                let (assets, command) = ws.clip_tool(&parse(options)?).map_err(text)?;
                 state.add_assets(&ws, &assets)?;
                 Ok(json!({ "assets": assets, "command": command }))
             }
             "smart_edit" => {
-                let command = ws.smart_edit(&parse(options)?, |_| {}).map_err(text)?;
+                let command = ws.smart_edit(&parse(options)?).map_err(text)?;
                 Ok(json!({ "command": command }))
             }
             "reels" => {
-                let command = ws.reels(&parse(options)?, |_| {}).map_err(text)?;
+                let command = ws.reels(&parse(options)?).map_err(text)?;
                 Ok(json!({ "command": command }))
             }
             _ => Err(format!("unknown job: {kind}")),

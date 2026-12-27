@@ -1,7 +1,9 @@
 //! Runs the assistant against a scripted server that speaks the OpenAI chat format.
 
 use rustycut::assistant::{self, AssistantRequest, ChatTurn};
+use rustycut::job::{Job, Report};
 use rustycut::llm::LlmConfig;
+use rustycut::media::Error;
 use rustycut::skills::Skill;
 use rustycut::workspace::Workspace;
 use rustycut::{Command, ProjectKind};
@@ -9,6 +11,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 /// Answers each request with the next message and passes on what was asked.
 fn fake_llm(answers: Vec<Value>) -> (LlmConfig, Receiver<Value>) {
@@ -141,6 +144,66 @@ fn a_change_that_was_only_claimed_is_asked_for_again() {
     let answer = assistant::run(&ws, &config, &ask("how long is it?")).unwrap();
     assert_eq!(answer.reply, "It is 0.9 seconds long.");
     assert!(answer.changes.is_empty() && answer.command.is_none());
+}
+
+#[test]
+fn a_model_that_does_not_answer_can_be_stopped() {
+    let (_dir, mut ws) = workspace();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = LlmConfig {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        model: "slow".into(),
+        ..Default::default()
+    };
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Goes on until the other side hangs up, so that the model does not keep on working.
+        let _ = std::io::copy(&mut stream, &mut std::io::sink());
+    });
+    let job = Job::default();
+    ws.folder.job = job.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        job.cancel.cancel();
+    });
+    let start = Instant::now();
+    let error = assistant::run(&ws, &config, &ask("add a title")).unwrap_err();
+    assert!(matches!(error, Error::Cancelled), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    server.join().unwrap();
+}
+
+#[test]
+fn what_was_done_before_a_problem_is_kept() {
+    let (_dir, mut ws) = workspace();
+    let track = &ws.project().sequences[0].tracks[1].id;
+    let clip =
+        json!({"start_ms": 0, "duration_ms": 900, "content": {"type": "text", "text": "Hi"}});
+    let (config, _requests) = fake_llm(vec![
+        call("use_skill", json!({"name": "house-style"})),
+        call("add_clip", json!({"track_id": track, "clip": clip})),
+        json!({"error": "out of memory"}),
+    ]);
+    let (sender, reports) = channel();
+    ws.folder.job = Job::new(move |report| {
+        if let Report::Step(step) = report {
+            let _ = sender.send(step);
+        }
+    });
+    let answer = assistant::run(&ws, &config, &ask("add a title")).unwrap();
+    assert!(answer.unfinished && answer.command.is_some());
+    assert!(answer.reply.contains("out of memory"), "{}", answer.reply);
+    assert_eq!(answer.changes, ["Added the text “Hi”"]);
+    assert_eq!(answer.steps.len(), 4);
+    let steps: Vec<String> = reports.try_iter().collect();
+    let expected = [
+        "Thinking",
+        "Reading the skill “house-style”",
+        "Thinking",
+        "Add clip",
+        "Thinking",
+    ];
+    assert_eq!(steps, expected);
 }
 
 #[test]
@@ -429,7 +492,7 @@ fn reels_are_chosen_by_what_is_said() {
     ]});
     let (config, requests) = fake_llm(vec![say(&passages.to_string())]);
     ws.llm = config;
-    ws.reels(&Default::default(), |_| {}).unwrap();
+    ws.reels(&Default::default()).unwrap();
     assert!(content(&requests.recv().unwrap(), 1).contains("7 [35] Mondat 7."));
 
     let reels = &ws.project().sequences[1..];
@@ -447,7 +510,7 @@ fn an_answer_that_makes_no_sense_is_asked_for_again() {
     let good = json!({"passages": [{"from": 2, "to": 5, "score": 60}]});
     let (config, _requests) = fake_llm(vec![say(""), say(&good.to_string())]);
     ws.llm = config;
-    ws.reels(&Default::default(), |_| {}).unwrap();
+    ws.reels(&Default::default()).unwrap();
     let reel = ws.project().sequences[1].reel.as_ref().unwrap();
     assert_eq!(reel.score.content, Some(60));
 }
@@ -457,7 +520,7 @@ fn reels_are_made_even_if_the_model_fails() {
     let (_dir, mut ws) = talk();
     let (config, _requests) = fake_llm(vec![json!({"error": "out of memory"})]);
     ws.llm = config;
-    ws.reels(&Default::default(), |_| {}).unwrap();
+    ws.reels(&Default::default()).unwrap();
     let reel = ws.project().sequences[1].reel.as_ref().unwrap();
     assert_eq!(reel.score.content, None);
     assert!(reel.score.reasons.last().unwrap().contains("out of memory"));
