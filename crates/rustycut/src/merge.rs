@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 /// Lists whose entries have a name of their own, and the field with it.
 const LISTS: &[(&str, &str)] = &[
     ("assets", "id"),
+    ("hidden_areas", "id"),
     ("sequences", "id"),
     ("tracks", "id"),
     ("markers", "id"),
@@ -112,6 +113,9 @@ fn flat(project: &Project) -> Value {
     // Not stored in the file, and different on every computer.
     for asset in value["assets"].as_array_mut().into_iter().flatten() {
         asset["missing"] = json!(false);
+        if asset.get("hidden_areas").is_none() {
+            asset["hidden_areas"] = json!([]);
+        }
     }
     // A list that is empty may not be there at all, which must not look like a change.
     if value.get("skills").is_none() {
@@ -237,6 +241,9 @@ impl Job {
         for name in ["assets", "sequences", "skills"] {
             merged[name] = listed(&merged[name]);
         }
+        for asset in merged["assets"].as_array_mut().into_iter().flatten() {
+            asset["hidden_areas"] = listed(&asset["hidden_areas"]);
+        }
         if let Some(skills) = merged["skills"].as_array_mut() {
             skills.sort_by_key(|s| text(&s["name"]));
         }
@@ -326,7 +333,12 @@ fn place(path: &[String], versions: &[&Value]) -> String {
         let top = find(&[list, ITEMS, id]);
         names.push(text(&top["name"]));
         rest = more;
-        if let [part @ ("clips" | "tracks" | "markers"), id, more @ ..] = rest {
+        if let [
+            part @ ("clips" | "tracks" | "markers" | "hidden_areas"),
+            id,
+            more @ ..,
+        ] = rest
+        {
             let part: &[&str] = if *part == "clips" {
                 &[part]
             } else {
@@ -593,6 +605,45 @@ mod tests {
             let tracks = p.sequences[0].tracks.iter().map(|t| t.name.as_str());
             assert_eq!(tracks.collect::<Vec<_>>(), ["Video", "Titles", "Audio"]);
         }
+    }
+
+    #[test]
+    fn whatever_one_side_hid_stays_hidden() {
+        let base = change(&base(), |p| {
+            let file = json!({"id": "file", "path": "a.mp4", "name": "a.mp4", "kind": "video", "duration_ms": 5000});
+            p.assets.push(serde_json::from_value(file).unwrap());
+        });
+        let hide = |on: &Project, id: &str, x: Ms| {
+            change(on, |p| {
+                let hidden = &mut p.assets[0].hidden_areas;
+                hidden.retain(|a| a.id != id);
+                hidden.push(HiddenArea {
+                    id: id.into(),
+                    name: "Face".into(),
+                    path: vec![[0, x, 5000, 1000, 1000]],
+                });
+            })
+        };
+        let (ours, theirs) = (hide(&base, "mine", 1000), hide(&base, "yours", 2000));
+        let merged = merge(&base, &ours, &theirs).unwrap();
+        assert_eq!(merged.conflicts, [""; 0]);
+        let hidden = &merged.project.assets[0].hidden_areas;
+        assert_eq!(
+            hidden.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["mine", "yours"]
+        );
+        let merged = merge(&ours, &ours, &base).unwrap().project;
+        assert!(merged.assets[0].hidden_areas.is_empty());
+        let moved = merge(
+            &ours,
+            &hide(&ours, "mine", 3000),
+            &hide(&ours, "mine", 4000),
+        )
+        .unwrap();
+        assert_eq!(
+            moved.conflicts,
+            ["a.mp4, \"Face\", path was changed on both sides"]
+        );
     }
 
     #[test]

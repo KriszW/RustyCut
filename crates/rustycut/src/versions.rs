@@ -35,6 +35,15 @@ impl Project {
         commands.extend(lost.map(|asset| Command::AddAsset {
             asset: asset.clone(),
         }));
+        for old in &target.assets {
+            let now = self.asset(&old.id);
+            if now.is_some_and(|a| a.hidden_areas != old.hidden_areas) {
+                commands.push(Command::SetHidden {
+                    asset_id: old.id.clone(),
+                    areas: old.hidden_areas.clone(),
+                });
+            }
+        }
         let added = self
             .skills
             .iter()
@@ -136,11 +145,22 @@ mod tests {
             "id": "new", "path": "new.mp4", "name": "new.mp4", "kind": "video",
         });
         now.assets.push(serde_json::from_value(file).unwrap());
+        let file = serde_json::json!({
+            "id": "both", "path": "both.mp4", "name": "both.mp4", "kind": "video",
+        });
+        old.assets.push(serde_json::from_value(file).unwrap());
+        now.assets.push(old.assets[0].clone());
+        now.assets[1].hidden_areas = vec![HiddenArea {
+            id: "face".into(),
+            name: String::new(),
+            path: vec![[0, 5000, 5000, 1000, 1000]],
+        }];
 
         let before = now.clone();
         let back = now.apply(&now.change_into(&old)).unwrap();
         assert_eq!((&now.name, &now.sequences), (&old.name, &old.sequences));
-        assert_eq!(now.assets.len(), 1);
+        assert_eq!(now.assets.len(), 2);
+        assert_eq!(now.assets[1], old.assets[0]);
         now.apply(&back).unwrap();
         assert_eq!(now, before);
     }

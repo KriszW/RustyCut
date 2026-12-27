@@ -127,6 +127,51 @@ pub struct Asset {
     pub transfer: String,
     #[serde(default)]
     pub missing: bool,
+    /// Faces and other things that nobody may recognise, wherever this file is used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_areas: Vec<HiddenArea>,
+}
+
+/// An ellipse that is blurred in every picture of a file. It belongs to the file and not to a clip,
+/// so it stays in place when a clip is cut, zoomed or played at another speed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct HiddenArea {
+    /// Leave empty when adding an area; an id is assigned.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Where it is, sorted by time: milliseconds in the file, centre x, centre y, width and height.
+    /// Positions and sizes are in ten-thousandths of the whole picture. It moves in straight lines
+    /// and is only there from the first to the last moment. A single point stays for the whole file.
+    pub path: Vec<[Ms; 5]>,
+}
+
+impl HiddenArea {
+    /// Centre and size at a moment of the file, as shares of the whole picture.
+    pub fn at(&self, ms: f64) -> Option<[f64; 4]> {
+        let share = |p: &[Ms; 5], i: usize| p[i + 1] as f64 / 10_000.0;
+        if let [always] = self.path.as_slice() {
+            return Some(std::array::from_fn(|i| share(always, i)));
+        }
+        let next = self.path.partition_point(|p| p[0] as f64 <= ms);
+        let from = &self.path[next.checked_sub(1)?];
+        let Some(to) = self.path.get(next) else {
+            return (from[0] as f64 >= ms).then(|| std::array::from_fn(|i| share(from, i)));
+        };
+        let part = (ms - from[0] as f64) / (to[0] - from[0]) as f64;
+        Some(std::array::from_fn(|i| {
+            share(from, i) + (share(to, i) - share(from, i)) * part
+        }))
+    }
+
+    /// The first and last moment in the file, or nothing if it is always there.
+    pub fn span(&self) -> Option<(Ms, Ms)> {
+        match self.path.as_slice() {
+            [first, .., last] => Some((first[0], last[0])),
+            _ => None,
+        }
+    }
 }
 
 /// How the names of voices begin that were recorded in the editor.
@@ -136,6 +181,13 @@ impl Asset {
     /// Sound that is certainly somebody who speaks, and not music.
     pub fn is_recording(&self) -> bool {
         self.kind == AssetKind::Audio && self.name.starts_with(RECORDING)
+    }
+
+    /// The hidden areas at a moment of the file. Before the beginning and after the end, the first
+    /// or last picture is shown.
+    pub fn hidden_at(&self, ms: f64) -> impl Iterator<Item = [f64; 4]> {
+        let ms = ms.clamp(0.0, self.duration_ms.max(0) as f64);
+        self.hidden_areas.iter().filter_map(move |a| a.at(ms))
     }
 }
 

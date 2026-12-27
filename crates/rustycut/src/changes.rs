@@ -60,6 +60,13 @@ pub fn changes(before: &Project, after: &Project, open: &str) -> Vec<String> {
             list.push(format!("Deleted the skill {}", skill.name));
         }
     }
+    for (old, new) in after
+        .assets
+        .iter()
+        .filter_map(|a| Some((before.asset(&a.id)?, a)))
+    {
+        list.extend(hidden(old, new));
+    }
     let files = after.assets.iter();
     let files = files.filter(|a| before.asset(&a.id).is_none());
     list.extend(files.map(|a| format!("Created the file “{}”", a.name)));
@@ -70,6 +77,36 @@ pub fn changes(before: &Project, after: &Project, open: &str) -> Vec<String> {
         let more = list.len() - (MOST - 1);
         list.truncate(MOST - 1);
         list.push(format!("And {more} more changes"));
+    }
+    list
+}
+
+fn hidden(old: &Asset, new: &Asset) -> Vec<String> {
+    let names = |areas: Vec<&HiddenArea>| match areas[..] {
+        [one] if !one.name.is_empty() => format!("“{}”", one.name),
+        [_] => "a part of the picture".into(),
+        _ => format!("{} places", areas.len()),
+    };
+    let missing = |from: &Asset, other: &Asset| {
+        from.hidden_areas
+            .iter()
+            .any(|a| !other.hidden_areas.contains(a))
+    };
+    let only = |of: &Asset, other: &Asset| -> Option<String> {
+        let areas = of.hidden_areas.iter();
+        let areas = areas.filter(|a| !other.hidden_areas.iter().any(|b| b.id == a.id));
+        let areas: Vec<&HiddenArea> = areas.collect();
+        (!areas.is_empty()).then(|| names(areas))
+    };
+    let mut list = Vec::new();
+    if let Some(what) = only(new, old) {
+        list.push(format!("Hid {what} in “{}”", new.name));
+    }
+    if let Some(what) = only(old, new) {
+        list.push(format!("Showed {what} in “{}” again", new.name));
+    }
+    if list.is_empty() && missing(new, old) {
+        list.push(format!("Changed what is hidden in “{}”", new.name));
     }
     list
 }
@@ -469,6 +506,12 @@ mod tests {
                 "Changed the style: the text “Bye”",
                 "Changed the position: the text “Bye”"
             ]
+        );
+        let face = |id: &str| json!({"id": id, "name": "Face", "path": [[0, 1, 1, 9, 9]]});
+        let hide = |areas: Value| json!({"op": "set_hidden", "asset_id": "talk", "areas": areas});
+        assert_eq!(
+            after(json!([hide(json!([face("a")]))])),
+            ["Hid “Face” in “talk.mp4”"]
         );
         // Nobody would look for it in a sequence that is not open.
         let before = project();

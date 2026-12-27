@@ -35,6 +35,9 @@ const MAX_BATCH: usize = 5_000;
 const MAX_TEXT: usize = 2_000;
 const MAX_MARKERS: usize = 2_000;
 const MAX_CURVE_POINTS: usize = 16;
+/// How many areas of a picture can be hidden at the same moment.
+pub(crate) const MAX_HIDDEN: usize = 64;
+const MAX_HIDDEN_POINTS: usize = 100_000;
 const MAX_DURATION: Ms = 24 * 60 * 60 * 1000;
 /// Container durations are rounded, so allow clips to run slightly past the reported end.
 const SOURCE_SLACK_MS: f64 = 60.0;
@@ -54,8 +57,13 @@ pub enum Command {
     RenameProject { name: String },
     /// Register a media file that is already in the project folder.
     AddAsset { asset: Asset },
-    /// Replace the stored details of a media file.
+    /// Replace the stored details of a media file. Its hidden areas stay as they are.
     UpdateAsset { asset: Asset },
+    /// Replace all hidden areas of a media file.
+    SetHidden {
+        asset_id: String,
+        areas: Vec<HiddenArea>,
+    },
     /// Forget a media file. It must not be used by any clip.
     RemoveAsset { asset_id: String },
     /// Add a sequence (a separate timeline in the same project). Without an index it goes to the
@@ -242,7 +250,16 @@ impl Command {
         }
         match self {
             Command::Batch { commands, .. } => commands.iter_mut().for_each(Command::assign_ids),
-            Command::AddAsset { asset } => fill(&mut asset.id, "ast"),
+            Command::AddAsset { asset } => {
+                fill(&mut asset.id, "ast");
+                asset
+                    .hidden_areas
+                    .iter_mut()
+                    .for_each(|a| fill(&mut a.id, "hid"));
+            }
+            Command::SetHidden { areas, .. } => {
+                areas.iter_mut().for_each(|a| fill(&mut a.id, "hid"));
+            }
             Command::AddSequence { sequence, .. } => {
                 fill(&mut sequence.id, "seq");
                 sequence.tracks.iter_mut().for_each(fill_track);
@@ -371,8 +388,27 @@ impl Project {
                     .iter_mut()
                     .find(|a| a.id == asset.id)
                     .ok_or_else(|| EditError::NotFound("asset", asset.id.clone()))?;
+                let asset = Asset {
+                    hidden_areas: slot.hidden_areas.clone(),
+                    ..asset.clone()
+                };
                 Ok(Command::UpdateAsset {
-                    asset: std::mem::replace(slot, asset.clone()),
+                    asset: std::mem::replace(slot, asset),
+                })
+            }
+            Command::SetHidden { asset_id, areas } => {
+                check_hidden(areas)?;
+                let asset = self
+                    .assets
+                    .iter_mut()
+                    .find(|a| a.id == *asset_id)
+                    .ok_or_else(|| EditError::NotFound("asset", asset_id.clone()))?;
+                if !asset.kind.is_visible() && !areas.is_empty() {
+                    return invalid("only videos and pictures can have hidden areas");
+                }
+                Ok(Command::SetHidden {
+                    asset_id: asset_id.clone(),
+                    areas: std::mem::replace(&mut asset.hidden_areas, areas.clone()),
                 })
             }
             Command::RemoveAsset { asset_id } => {
@@ -1326,6 +1362,53 @@ fn check_asset(asset: &Asset) -> Result<()> {
     if !(0..=MAX_DURATION).contains(&asset.duration_ms) {
         return invalid("media duration is out of range");
     }
+    check_hidden(&asset.hidden_areas)
+}
+
+fn check_hidden(areas: &[HiddenArea]) -> Result<()> {
+    if areas.iter().map(|a| a.path.len()).sum::<usize>() > MAX_HIDDEN_POINTS {
+        return invalid("the hidden areas of this file move too much to be stored");
+    }
+    // How many there are changes at these moments. An area is still there at its last one.
+    let mut changes = Vec::with_capacity(areas.len() * 2);
+    for (i, area) in areas.iter().enumerate() {
+        check_id(&area.id)?;
+        if areas[..i].iter().any(|a| a.id == area.id) {
+            return invalid(format!("hidden area id {} is already used", area.id));
+        }
+        if area.name.chars().count() > 200 {
+            return invalid("the name of a hidden area can have at most 200 characters");
+        }
+        let (Some(first), Some(last)) = (area.path.first(), area.path.last()) else {
+            return invalid("a hidden area needs a position");
+        };
+        if area.path.windows(2).any(|p| p[0][0] >= p[1][0]) {
+            return invalid("the positions of a hidden area must be sorted by time");
+        }
+        for [at, x, y, width, height] in &area.path {
+            let inside = (-10_000..=20_000).contains(x) && (-10_000..=20_000).contains(y);
+            let sized = (1..=20_000).contains(width) && (1..=20_000).contains(height);
+            if !(0..=MAX_DURATION).contains(at) || !inside || !sized {
+                return invalid("a position of a hidden area is out of range");
+            }
+        }
+        if area.path.len() == 1 {
+            changes.push((0, 1));
+        } else {
+            changes.extend([(first[0], 1), (last[0] + 1, -1)]);
+        }
+    }
+    changes.sort_unstable();
+    let mut now = 0;
+    for (_, change) in changes {
+        now += change;
+        if now > MAX_HIDDEN as i32 {
+            return invalid(format!(
+                "at most {MAX_HIDDEN} areas can be hidden at the same moment; blur the whole \
+                 picture instead"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1349,6 +1432,7 @@ mod tests {
                 color_space: String::new(),
                 transfer: String::new(),
                 missing: false,
+                hidden_areas: Vec::new(),
             },
         })
         .unwrap();
@@ -1406,6 +1490,7 @@ mod tests {
             format!(r#"{{"op":"add_marker","sequence_id":"{seq}","marker":{{"id":"m0","at_ms":500,"label":"Drop"}}}}"#),
             r#"{"op":"update_marker","marker_id":"m1","at_ms":2000,"label":"Later"}"#.into(),
             r#"{"op":"remove_marker","marker_id":"m2"}"#.into(),
+            r#"{"op":"set_hidden","asset_id":"vid","areas":[{"id":"h","path":[[0,5000,5000,900,900]]}]}"#.into(),
             r#"{"op":"save_skill","skill":{"name":"a","description":"d","instructions":"i"}}"#.into(),
             r#"{"op":"save_skill","skill":{"name":"b","description":"new","instructions":"i"}}"#.into(),
             r#"{"op":"remove_skill","name":"b"}"#.into(),
@@ -1446,6 +1531,78 @@ mod tests {
             assert_eq!(after, p, "redo of {json}");
             p = before;
         }
+    }
+
+    #[test]
+    fn hidden_areas_follow_their_path_and_stay_when_the_file_changes() {
+        let (mut p, _) = setup();
+        let area = |id: &str, path: Vec<[Ms; 5]>| HiddenArea {
+            id: id.into(),
+            name: String::new(),
+            path,
+        };
+        let hide = |areas: Vec<HiddenArea>| Command::SetHidden {
+            asset_id: "vid".into(),
+            areas,
+        };
+        let moving = vec![
+            [1000, 2000, 5000, 1000, 1000],
+            [3000, 4000, 5000, 3000, 1000],
+        ];
+        p.apply(&hide(vec![area("a", moving.clone())])).unwrap();
+        let at = |p: &Project, ms: f64| p.assets[0].hidden_at(ms).collect::<Vec<_>>();
+        assert_eq!(at(&p, 999.0), [[0.0; 4]; 0]);
+        assert_eq!(at(&p, 1000.0), [[0.2, 0.5, 0.1, 0.1]]);
+        assert_eq!(
+            at(&p, 2000.0)[0].map(|v| (v * 1000.0).round()),
+            [300.0, 500.0, 200.0, 100.0]
+        );
+        assert_eq!(at(&p, 3000.0), [[0.4, 0.5, 0.3, 0.1]]);
+        assert_eq!(at(&p, 3001.0), [[0.0; 4]; 0]);
+
+        // Replacing a file must not show a face again.
+        let mut other = p.assets[0].clone();
+        other.hidden_areas.clear();
+        other.size_bytes = 5;
+        let back = p.apply(&Command::UpdateAsset { asset: other }).unwrap();
+        assert_eq!(
+            (p.assets[0].hidden_areas.len(), p.assets[0].size_bytes),
+            (1, 5)
+        );
+        p.apply(&hide(Vec::new())).unwrap();
+        p.apply(&back).unwrap();
+        assert_eq!(
+            (p.assets[0].hidden_areas.len(), p.assets[0].size_bytes),
+            (0, 1)
+        );
+
+        // A clip that is too long holds the last picture, so what is hidden in it stays hidden.
+        p.apply(&hide(vec![area(
+            "a",
+            vec![moving[0], [10_000, 0, 0, 9, 9]],
+        )]))
+        .unwrap();
+        assert_eq!(at(&p, 12_000.0).len(), 1);
+
+        let many = |count: usize, path: &dyn Fn(Ms) -> Vec<[Ms; 5]>| {
+            let areas = (0..count).map(|i| area(&format!("h{i}"), path(i as Ms)));
+            hide(areas.collect())
+        };
+        let always = |_: Ms| vec![[0, 5000, 5000, 10, 10]];
+        let in_turn = |i: Ms| vec![[i * 10, 1, 1, 9, 9], [i * 10 + 9, 1, 1, 9, 9]];
+        p.apply(&many(MAX_HIDDEN, &always)).unwrap();
+        p.apply(&many(500, &in_turn)).unwrap();
+        let before = p.clone();
+        for wrong in [
+            many(MAX_HIDDEN + 1, &always),
+            many(1, &|_| vec![]),
+            many(1, &|_| vec![moving[1], moving[0]]),
+            many(1, &|_| vec![[0, 5000, 5000, 0, 10]]),
+            many(1, &|_| vec![[0, 50_000, 5000, 10, 10]]),
+        ] {
+            assert!(p.apply(&wrong).is_err());
+        }
+        assert_eq!(p, before);
     }
 
     #[test]

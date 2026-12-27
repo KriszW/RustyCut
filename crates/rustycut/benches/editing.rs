@@ -41,6 +41,7 @@ fn project(clips: usize) -> Project {
         color_space: "bt709".into(),
         transfer: "bt709".into(),
         missing: false,
+        hidden_areas: Vec::new(),
     };
     p.assets.push(asset);
     let media = |i: usize| {

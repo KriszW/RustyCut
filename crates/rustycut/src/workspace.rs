@@ -321,6 +321,7 @@ const INTERNAL: &[&str] = &[
     "add_asset",
     "update_asset",
     "remove_asset",
+    "set_hidden",
     "join_clip",
 ];
 
@@ -596,13 +597,26 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
 /// A short description of the project, its content and the skills that can be used.
 pub fn overview(ws: &Workspace) -> Value {
     let project = &ws.project;
+    let asset = |a: &Asset| {
+        let mut asset = json!({
+            "id": a.id, "name": a.name, "kind": a.kind, "duration_ms": a.duration_ms,
+            "width": a.width, "height": a.height, "has_audio": a.has_audio, "missing": a.missing,
+        });
+        if !a.hidden_areas.is_empty() {
+            let area = |h: &HiddenArea| match h.span() {
+                Some((from, to)) => {
+                    json!({"id": h.id, "name": h.name, "from_ms": from, "to_ms": to})
+                }
+                None => json!({"id": h.id, "name": h.name}),
+            };
+            asset["hidden_areas"] = a.hidden_areas.iter().map(area).collect();
+        }
+        asset
+    };
     json!({
         "name": project.name,
         "kind": project.kind,
-        "assets": project.assets.iter().map(|a| json!({
-            "id": a.id, "name": a.name, "kind": a.kind, "duration_ms": a.duration_ms,
-            "width": a.width, "height": a.height, "has_audio": a.has_audio, "missing": a.missing,
-        })).collect::<Vec<_>>(),
+        "assets": project.assets.iter().map(asset).collect::<Vec<_>>(),
         "sequences": project.sequences.iter().map(|s| json!({
             "id": s.id, "name": s.name, "width": s.width, "height": s.height, "fps": s.fps,
             "duration_ms": s.duration_ms(),

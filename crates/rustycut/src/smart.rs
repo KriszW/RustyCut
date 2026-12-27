@@ -927,6 +927,7 @@ mod tests {
             color_space: String::new(),
             transfer: String::new(),
             missing: false,
+            hidden_areas: Vec::new(),
         }
     }
 

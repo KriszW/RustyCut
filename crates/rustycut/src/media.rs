@@ -507,6 +507,7 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
             color_space: String::new(),
             transfer: String::new(),
             missing: false,
+            hidden_areas: Vec::new(),
         });
     }
     let mut c = command("ffprobe", "RUSTYCUT_FFPROBE");
@@ -589,6 +590,7 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
             .unwrap_or_default()
             .to_string(),
         missing: false,
+        hidden_areas: Vec::new(),
     })
 }
 
