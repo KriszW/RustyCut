@@ -98,7 +98,7 @@ fn measure(t: &TextProps, lines: &[&str]) -> Metrics {
 }
 
 /// The same text in lines that are not wider than `room`, if its words allow it.
-pub fn wrapped(t: &TextProps, room: f64) -> String {
+fn wrapped(t: &TextProps, room: f64) -> String {
     let width = |line: &str| match t.uppercase {
         true => measure(t, &[&line.to_uppercase()]).widths[0],
         false => measure(t, &[line]).widths[0],
@@ -132,12 +132,16 @@ pub fn wrapped(t: &TextProps, room: f64) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// Gives a text more lines if it is wider than `room`.
+pub fn wrap(t: &mut TextProps, room: f64) {
+    if text(t).width > room {
+        t.text = wrapped(t, room - margin(t) * 2.0);
+    }
+}
+
 /// Wraps a text and makes it smaller until it is not wider than `room`.
 pub fn fit(t: &mut TextProps, room: f64) {
-    if text(t).width <= room {
-        return;
-    }
-    t.text = wrapped(t, room - margin(t) * 2.0);
+    wrap(t, room);
     let width = text(t).width;
     if width > room {
         let k = room / width;

@@ -15,6 +15,7 @@ use crate::model::*;
 use crate::render::{self, ExportOptions};
 use crate::skills::{self, Skill};
 use crate::smart::{self, ReelOptions, SmartEditOptions};
+use crate::svg;
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -659,6 +660,91 @@ fn new_ids(command: &Command) -> Vec<&str> {
     }
 }
 
+/// Agents cannot tell how wide a text gets, so it could leave the picture on both sides.
+#[derive(Default)]
+struct TextWidths {
+    wrapped: bool,
+    too_wide: bool,
+}
+
+impl TextWidths {
+    /// Gives texts more lines where an edit would make them wider than the picture.
+    fn check(&mut self, project: &Project, command: &mut Command) {
+        match command {
+            Command::Batch { commands, .. } => {
+                commands.iter_mut().for_each(|c| self.check(project, c));
+            }
+            Command::AddClip { track_id, clip } => {
+                let has_track = |s: &&Sequence| s.tracks.iter().any(|t| t.id == *track_id);
+                if let Some(seq) = project.sequences.iter().find(has_track) {
+                    self.wrap(clip, seq.width);
+                }
+            }
+            Command::AddTrack {
+                sequence_id, track, ..
+            } => {
+                if let Some(seq) = project.sequence(sequence_id) {
+                    track.clips.iter_mut().for_each(|c| self.wrap(c, seq.width));
+                }
+            }
+            Command::AddSequence { sequence, .. } => {
+                let clips = sequence.tracks.iter_mut().flat_map(|t| &mut t.clips);
+                clips.for_each(|c| self.wrap(c, sequence.width));
+            }
+            Command::SetText { clip_id, patch } => {
+                let Some((seq, _, clip)) = project.find_clip(clip_id) else {
+                    return;
+                };
+                let mut clip = clip.clone();
+                let ClipContent::Text(text) = &mut clip.content else {
+                    return;
+                };
+                let before = svg::text(text).width;
+                patch.apply(text);
+                // Somebody may want it like this, and only its colour changes now.
+                if patch.text.is_none() && svg::text(text).width <= before {
+                    return;
+                }
+                let wording = text.text.clone();
+                self.wrap(&mut clip, seq.width);
+                if let ClipContent::Text(text) = clip.content
+                    && text.text != wording
+                {
+                    patch.text = Some(text.text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn wrap(&mut self, clip: &mut Clip, canvas: u32) {
+        let moves = |k: &Keyframe| k.property == KeyframeProperty::X;
+        // Like the news at the bottom of a picture, or at an angle.
+        if clip.keyframes.iter().any(moves) || clip.transform.rotation != 0.0 {
+            return;
+        }
+        let ClipContent::Text(text) = &mut clip.content else {
+            return;
+        };
+        let room = canvas as f64 / clip.transform.scale;
+        if svg::text(text).width <= room {
+            return;
+        }
+        let before = text.text.clone();
+        svg::wrap(text, room * 0.92);
+        self.wrapped |= text.text != before;
+        self.too_wide |= svg::text(text).width > room;
+    }
+
+    fn note(&self) -> Option<&'static str> {
+        match (self.too_wide, self.wrapped) {
+            (true, _) => Some("The text is wider than the picture. Use a smaller size."),
+            (_, true) => Some("The text got more lines, because it was wider than the picture."),
+            _ => None,
+        }
+    }
+}
+
 /// A sequence with the clips in a range of time, without settings that have their usual value.
 pub fn describe(seq: &Sequence, range: std::ops::Range<Ms>) -> Value {
     let mut shown = json!(seq);
@@ -823,9 +909,16 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 return done(result);
             }
             o.insert("op".into(), json!(name));
-            let command: Command = serde_json::from_value(args)
+            let mut command: Command = serde_json::from_value(args)
                 .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
-            done(json!({"applied": name, "new_ids": new_ids(&ws.apply(command)?)}))
+            ws.reload_if_changed()?;
+            let mut widths = TextWidths::default();
+            widths.check(&ws.project, &mut command);
+            let mut result = json!({"applied": name, "new_ids": new_ids(&ws.apply(command)?)});
+            if let Some(note) = widths.note() {
+                result["note"] = json!(note);
+            }
+            done(result)
         }
         _ => other(format!("unknown tool: {name}")),
     }
@@ -864,6 +957,54 @@ mod tests {
             .map(|s| s.name.len() + s.description.len() + s.input_schema.to_string().len())
             .sum();
         assert!(letters < 42_000, "{letters}");
+    }
+
+    #[test]
+    fn texts_of_agents_do_not_leave_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Wide", ProjectKind::Vertical).unwrap();
+        let track = ws.project().sequences[0].tracks[0].id.clone();
+        let long = "Five things nobody tells you about coffee";
+        let mut run = |name: &str, args: Value| {
+            let ToolOutput::Json(answer) = call(&mut ws, name, args).ok().unwrap() else {
+                panic!("a picture");
+            };
+            let (_, _, clip) = ws.project().find_clip("a").unwrap();
+            let ClipContent::Text(text) = clip.content.clone() else {
+                panic!("not a text");
+            };
+            (answer["note"].to_string(), text)
+        };
+        let clip = json!({"id": "a", "start_ms": 0, "duration_ms": 900, "content": {"type": "text", "text": long}});
+        let (note, text) = run("add_clip", json!({"track_id": track, "clip": clip}));
+        assert!(note.contains("more lines"), "{note}");
+        assert!(svg::text(&text).width < 1080.0);
+        assert_eq!(text.text.replace('\n', " "), long);
+
+        // Without a new wording, larger letters need more lines as well.
+        let set = |patch: Value| json!({"clip_id": "a", "patch": patch});
+        let (note, larger) = run("set_text", set(json!({"size": 180.0})));
+        assert!(note.contains("more lines"), "{note}");
+        assert!(svg::text(&larger).width < 1080.0);
+        assert_eq!(larger.size, 180.0);
+
+        let (note, word) = run(
+            "set_text",
+            set(json!({"text": "Unbelievable", "size": 400.0})),
+        );
+        assert!(note.contains("smaller size"), "{note}");
+        assert_eq!((word.text.as_str(), word.size), ("Unbelievable", 400.0));
+        let (note, _) = run("set_text", set(json!({"color": "#ff0000"})));
+        assert_eq!(note, "null");
+
+        // A ticker is meant to be wider.
+        let from = json!({"property": "x", "at_ms": 0, "value": 1.0});
+        run(
+            "set_keyframes",
+            json!({"clip_id": "a", "keyframes": [from]}),
+        );
+        let (note, ticker) = run("set_text", set(json!({"text": long})));
+        assert_eq!((note.as_str(), ticker.text.as_str()), ("null", long));
     }
 
     #[test]
