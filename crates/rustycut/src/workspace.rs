@@ -639,6 +639,95 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args).map_err(|e| Error::Other(format!("invalid arguments: {e}")))
 }
 
+/// Models know what they want to set, but often not where: they look for the position of a text in
+/// `set_text`, or put its words next to the times of the clip. This puts settings where they belong,
+/// which can need a second edit.
+fn in_place(mut command: Value) -> Vec<Value> {
+    let op = command["op"].as_str().unwrap_or_default().to_string();
+    if op == "batch" {
+        if let Some(Value::Array(all)) = command.get_mut("commands") {
+            *all = std::mem::take(all).into_iter().flat_map(in_place).collect();
+        }
+        return vec![command];
+    }
+    if op == "add_clip" {
+        clip_in_place(&mut command["clip"]);
+        return vec![command];
+    }
+    let places = [
+        ("set_transform", schema_of::<TransformPatch>()),
+        ("set_effects", schema_of::<EffectsPatch>()),
+        ("set_text", schema_of::<TextPatch>()),
+        ("set_shape", schema_of::<ShapePatch>()),
+    ];
+    let clip_id = command["clip_id"].clone();
+    let own = places.iter().find(|(name, _)| *name == op);
+    let (Some((_, own)), Some(patch)) = (own, command["patch"].as_object_mut()) else {
+        return vec![command];
+    };
+    let mut others: Vec<Value> = Vec::new();
+    for field in unknown(patch, own) {
+        let mut fits = places.iter().filter(|(_, s)| has(s, &field));
+        let (Some((place, _)), None) = (fits.next(), fits.next()) else {
+            continue;
+        };
+        let value = patch.remove(&field);
+        match others.iter_mut().find(|c| c["op"] == *place) {
+            Some(other) => other["patch"][field] = json!(value),
+            None => {
+                others.push(json!({"op": place, "clip_id": clip_id, "patch": {field: value}}));
+            }
+        }
+    }
+    let nothing_left = patch.is_empty() && !others.is_empty();
+    let first = (!nothing_left).then_some(command);
+    first.into_iter().chain(others).collect()
+}
+
+fn clip_in_place(clip: &mut Value) {
+    let Some(clip) = clip.as_object_mut() else {
+        return;
+    };
+    let (outside, placement) = (schema_of::<Clip>(), schema_of::<TransformPatch>());
+    let strays = unknown(clip, &outside);
+    let mut content = match clip.remove("content") {
+        Some(Value::Object(content)) => content,
+        None if clip.contains_key("type") => Default::default(),
+        Some(other) => {
+            clip.insert("content".into(), other);
+            return;
+        }
+        None => return,
+    };
+    for field in strays {
+        let value = clip.remove(&field).unwrap_or_default();
+        content.entry(field).or_insert(value);
+    }
+    let inside: Vec<String> = content.keys().cloned().collect();
+    for field in inside {
+        let target = if has(&placement, &field) {
+            let transform = clip.entry("transform").or_insert_with(|| json!({}));
+            transform.as_object_mut()
+        } else {
+            has(&outside, &field).then_some(&mut *clip)
+        };
+        if let Some(target) = target {
+            let value = content.remove(&field).unwrap_or_default();
+            target.entry(field).or_insert(value);
+        }
+    }
+    clip.insert("content".into(), Value::Object(content));
+}
+
+fn has(schema: &Value, field: &str) -> bool {
+    schema["properties"].get(field).is_some()
+}
+
+fn unknown(settings: &serde_json::Map<String, Value>, schema: &Value) -> Vec<String> {
+    let fields = settings.keys().filter(|field| !has(schema, field));
+    fields.cloned().collect()
+}
+
 const SHORTEST_PART: Ms = 200;
 
 /// Only where each line begins: models took the end of a line for its beginning.
@@ -929,6 +1018,12 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             };
             let seq = ws.sequence(&args.sequence_id)?;
             let said = smart::sequence_transcript(&ws.folder, &ws.project, seq, &chosen)?;
+            if everything && seq.duration_ms() == 0 {
+                return Err(Error::Other(
+                    "the timeline is empty. Give the asset_id of a file to read what is said in it"
+                        .into(),
+                ));
+            }
             if everything || !said.is_empty() {
                 return done(transcript_lines("on the timeline", &said));
             }
@@ -1041,6 +1136,11 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 return done(result);
             }
             o.insert("op".into(), json!(name));
+            let mut edits = in_place(args);
+            let args = match edits.len() {
+                1 => edits.remove(0),
+                _ => json!({"op": "batch", "commands": edits}),
+            };
             let mut command: Command = serde_json::from_value(args)
                 .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
             ws.reload_if_changed()?;
@@ -1137,6 +1237,44 @@ mod tests {
         );
         let (note, ticker) = run("set_text", set(json!({"text": long})));
         assert_eq!((note.as_str(), ticker.text.as_str()), ("null", long));
+    }
+
+    #[test]
+    fn settings_in_the_wrong_place_are_put_where_they_belong() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Misplaced", ProjectKind::Vertical).unwrap();
+        let track = ws.project().sequences[0].tracks[0].id.clone();
+        let mut run = |name: &str, args: Value| {
+            let error = call(&mut ws, name, args).err().map(|e| e.to_string());
+            let found = |id| ws.project().find_clip(id).map(|(_, _, clip)| clip);
+            let clips = [found("a"), found("b")].into_iter().flatten();
+            let look = clips.map(|clip| {
+                let ClipContent::Text(text) = &clip.content else {
+                    panic!("not a text");
+                };
+                assert_eq!((text.text.as_str(), clip.duration_ms), ("Hi", 900));
+                (text.size, clip.transform.y, clip.effects.blur)
+            });
+            (look.collect::<Vec<_>>(), error)
+        };
+        let flat = json!({"id": "a", "type": "text", "text": "Hi", "start_ms": 0, "duration_ms": 900, "y": -0.4});
+        let deep = json!({"id": "b", "content": {"type": "text", "text": "Hi", "start_ms": 900, "duration_ms": 900, "y": 0.2}});
+        run("add_clip", json!({"track_id": track, "clip": flat}));
+        let add = json!({"op": "add_clip", "track_id": track, "clip": deep});
+        let added = vec![(96.0, -0.4, 0.0), (96.0, 0.2, 0.0)];
+        assert_eq!(
+            run("batch", json!({"commands": [add]})),
+            (added.clone(), None)
+        );
+
+        let set = |patch: Value| json!({"clip_id": "a", "patch": patch});
+        let all = set(json!({"size": 50.0, "y": 0.1, "blur": 3.0}));
+        let changed = vec![(50.0, 0.1, 3.0), added[1]];
+        assert_eq!(run("set_text", all), (changed, None));
+        assert_eq!(run("undo", json!({})), (added.clone(), None));
+        let (look, error) = run("set_text", set(json!({"size": 50.0, "wibble": 1})));
+        assert_eq!(look, added);
+        assert!(error.unwrap().contains("wibble"));
     }
 
     #[test]

@@ -451,9 +451,10 @@ macro_rules! patchable {
 patchable! {
     /// Placement of a clip on the canvas.
     Transform, TransformPatch {
-        /// Horizontal centre offset as a fraction of canvas width. 0 is centred, 0.5 is the right edge.
+        /// Horizontal centre offset as a fraction of canvas width. 0 is centred, -0.5 is the left edge.
         x: f64 = 0.0,
-        /// Vertical centre offset as a fraction of canvas height. 0 is centred, 0.5 is the bottom edge.
+        /// Vertical centre offset as a fraction of canvas height. 0 is centred, -0.5 is the top edge, -0.4 is
+        /// good for a title at the top.
         y: f64 = 0.0,
         /// 1 is the natural size.
         scale: f64 = 1.0,
