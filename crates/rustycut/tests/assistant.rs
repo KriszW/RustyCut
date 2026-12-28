@@ -106,6 +106,7 @@ fn edits_are_planned_on_a_copy_and_errors_go_back_to_the_model() {
         call("add_clip", json!({"track_id": track, "clip": clip})),
         call("export_video", json!({})),
         say("Added a title."),
+        say("Added a title."),
     ]);
     let answer = assistant::run(&ws, &config, &ask("add a title")).unwrap();
     assert_eq!(answer.reply, "Added a title.");
@@ -130,6 +131,7 @@ fn a_change_that_was_only_claimed_is_asked_for_again() {
     let (config, requests) = fake_llm(vec![
         say("I added a title."),
         call("add_clip", json!({"track_id": track, "clip": clip})),
+        say("I added a title and music."),
         say("Now there is a title."),
         say("It is 0.9 seconds long."),
         say(""),
@@ -137,8 +139,9 @@ fn a_change_that_was_only_claimed_is_asked_for_again() {
     let answer = assistant::run(&ws, &config, &ask("add a title")).unwrap();
     assert_eq!(answer.reply, "Now there is a title.");
     assert_eq!(answer.changes, ["Added the text “Hi”"]);
-    let requests: Vec<Value> = requests.iter().take(3).collect();
+    let requests: Vec<Value> = requests.iter().take(4).collect();
     assert!(content(&requests[1], 3).contains("not changed anything"));
+    assert!(content(&requests[3], 7).contains("- Added the text “Hi”\n\nCompare"));
     assert!(!json!(answer.steps).to_string().contains("I added"));
 
     let answer = assistant::run(&ws, &config, &ask("how long is it?")).unwrap();
@@ -214,6 +217,7 @@ fn the_history_contains_what_was_really_done() {
     let (config, requests) = fake_llm(vec![
         call("add_clip", json!({"track_id": track, "clip": clip("Hi")})),
         say("Added."),
+        say("Added."),
         say("Nothing."),
         say("Nothing."),
     ]);
@@ -233,7 +237,7 @@ fn the_history_contains_what_was_really_done() {
         turn("assistant", &answer.reply, steps),
     ];
     assistant::run(&ws, &config, &request).unwrap();
-    let last = requests.iter().nth(2).unwrap();
+    let last = requests.iter().nth(3).unwrap();
     let messages = last["messages"].as_array().unwrap();
     let roles: Vec<&str> = (messages.iter())
         .map(|m| m["role"].as_str().unwrap())
@@ -264,6 +268,7 @@ fn the_same_video_is_not_used_as_music() {
         call("add_clip", add(1)),
         call("add_clip", add(1)),
         say("Done."),
+        say("Done."),
     ]);
     let answer = assistant::run(&ws, &config, &ask("add music and a split screen")).unwrap();
     assert_eq!(answer.changes, ["Added “talk.mp4”"]);
@@ -287,6 +292,7 @@ fn the_assistant_looks_at_the_video_only_if_it_may() {
     let answers = vec![
         call("add_clip", json!({"track_id": track, "clip": clip})),
         call("preview_frame", json!({"at_ms": 100})),
+        say("It is red."),
         say("It is red."),
     ];
     let (mut config, requests) = fake_llm(answers.clone());
@@ -328,6 +334,8 @@ fn the_assistant_is_shown_what_it_did_before_it_can_finish() {
             json!({"clip_id": "a", "patch": {"y": -0.4}}),
         ),
         say("Now it is at the top."),
+        say("Now it is at the top."),
+        say("This is not asked for."),
     ]);
     config.pictures = true;
     let answer = assistant::run(&ws, &config, &ask("a text at the top")).unwrap();
@@ -336,11 +344,11 @@ fn the_assistant_is_shown_what_it_did_before_it_can_finish() {
         panic!("no edit");
     };
     assert_eq!(commands.len(), 2);
-    let requests: Vec<Value> = requests.iter().collect();
+    let requests: Vec<Value> = requests.try_iter().collect();
     let shown = requests[2]["messages"].as_array().unwrap().last().unwrap();
     assert!(shown["content"][2]["image_url"].is_object());
-    // Once is enough, so there is no fifth request.
-    assert_eq!(requests.len(), 4);
+    // It also has to check what it corrected, but not a third time.
+    assert_eq!(requests.len(), 5);
 }
 
 #[test]
