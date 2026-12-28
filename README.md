@@ -353,6 +353,9 @@ even with 10,000 clips.
   compares loudness, pace, first words and natural breaks, and often begins in the middle of a thought.
 - Small language models make mistakes. The assistant shows them what they did and points out texts that
   cover a face, but look at the result before you publish it.
+- The assistant cuts out pauses and whole sentences, but not single words such as "um" or "like". It is not
+  good at finding a moment by what can be seen, so tell it the time. Give small models one task after
+  the other.
 - HDR footage is converted to normal colours. HDR cannot be exported.
 - The renderer for the graphics card is tested with NVIDIA on Windows and with Apple chips. Cards from
   AMD and Intel have not been tried. In Docker, the processor draws.
