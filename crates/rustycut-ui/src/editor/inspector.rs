@@ -1118,7 +1118,9 @@ const MOTIONS: [(&str, Option<Motion>); 7] = [
 fn Motions() -> impl IntoView {
     let session = expect_context::<Session>();
     let apply = move |motion: Option<Motion>| {
-        if let Some(command) = session.for_selected(|c| arrange::set_motion(c, motion)) {
+        if let Some(command) =
+            session.for_selected(|c| arrange::set_motion(c, motion, 0..c.duration_ms))
+        {
             session.apply(command);
         }
     };

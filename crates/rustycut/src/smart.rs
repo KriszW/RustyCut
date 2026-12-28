@@ -483,6 +483,23 @@ fn speech(
     Ok(spoken)
 }
 
+/// What is said in a sequence, with times on its timeline.
+pub fn sequence_transcript(
+    folder: &Folder,
+    project: &Project,
+    seq: &Sequence,
+) -> Result<Vec<Segment>> {
+    // Short enough to say where something begins, and long enough to understand it.
+    const WORDS: usize = 12;
+    let model = require_model()?;
+    let mut said = speech(project, seq, &[], WORDS, |asset| {
+        let transcript = folder.analysis(asset, Some(&model))?.transcript;
+        Ok(transcript.unwrap_or_default())
+    })?;
+    said.sort_by_key(|s| s.start_ms);
+    Ok(said)
+}
+
 /// Captions for a timeline that already exists, on their own track. An older caption track is
 /// replaced.
 pub fn caption_sequence(

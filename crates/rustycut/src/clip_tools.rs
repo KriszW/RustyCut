@@ -3,7 +3,7 @@
 //! stays as it is.
 
 use crate::analysis::Span;
-use crate::arrange;
+use crate::arrange::{self, Part};
 use crate::command::Command;
 use crate::evaluate::{Mapping, animated, effects_at, local_at, natural_size, played, speed_at};
 use crate::folder::Folder;
@@ -762,60 +762,19 @@ impl Subject<'_> {
         if gaps.is_empty() {
             return other("no silences were found in this clip");
         }
-        // Clips are moved once at the end. Closing every gap on its own would make undoing it grow
-        // with the square of the number of cuts.
-        let clip_id = self.clip.id.clone();
-        let (mut start, mut end) = (self.clip.start_ms, self.clip.end_ms());
-        let total: Ms = gaps.iter().map(|(from, to)| to - from).sum();
-        if gaps[0].0 == start {
-            start = gaps.remove(0).1;
+        let parts: Vec<Part> = (gaps.into_iter())
+            .map(|(from_ms, to)| Part {
+                from_ms,
+                to_ms: Some(to),
+            })
+            .collect();
+        // Texts and music belong to what is seen, but a voice on its own track does not change it.
+        let only = (self.track.kind == TrackKind::Audio).then_some(&*self.track.id);
+        let mut cut = arrange::cut_out(self.project, &self.seq.id, only, &parts)?;
+        if let Command::Batch { label, .. } = &mut cut {
+            *label = "Remove silences".into();
         }
-        if gaps.last().is_some_and(|g| g.1 == end) {
-            end = gaps.pop().map_or(end, |g| g.0);
-        }
-        let mut commands = vec![Command::TrimClip {
-            clip_id: clip_id.clone(),
-            start_ms: start,
-            duration_ms: end - start,
-        }];
-        // Parts that stay, with their old start.
-        let mut kept = vec![(clip_id.clone(), start)];
-        // From the end to the start, so that the first part is always the original clip.
-        for (from, to) in gaps.iter().rev() {
-            let (silent, sound) = (new_id("clip"), new_id("clip"));
-            for (at_ms, id) in [(*to, &sound), (*from, &silent)] {
-                commands.push(Command::SplitClip {
-                    clip_id: clip_id.clone(),
-                    at_ms,
-                    new_clip_id: id.clone(),
-                });
-            }
-            commands.push(Command::RemoveClip {
-                clip_id: silent,
-                ripple: false,
-            });
-            kept.insert(1, (sound, *to));
-        }
-        let mut removed = start - self.clip.start_ms;
-        for (i, (clip_id, start)) in kept.into_iter().enumerate() {
-            if i > 0 {
-                removed += gaps[i - 1].1 - gaps[i - 1].0;
-            }
-            commands.push(Command::MoveClip {
-                clip_id,
-                start_ms: start - removed,
-                track_id: None,
-            });
-        }
-        let later = self.track.clips.iter();
-        commands.extend(later.filter(|c| c.start_ms >= self.clip.end_ms()).map(|c| {
-            Command::MoveClip {
-                clip_id: c.id.clone(),
-                start_ms: c.start_ms - total,
-                track_id: None,
-            }
-        }));
-        Ok(Command::batch("Remove silences", commands).into())
+        Ok(cut.into())
     }
 
     fn split_scenes(&self) -> Result<Outcome> {

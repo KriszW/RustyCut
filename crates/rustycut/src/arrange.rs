@@ -287,6 +287,148 @@ pub fn close_gaps(track: &Track) -> Command {
     Command::batch("Close gaps", commands)
 }
 
+/// A part of the timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Part {
+    pub from_ms: Ms,
+    /// Leave out for everything until the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_ms: Option<Ms>,
+}
+
+/// Cuts parts out of a sequence and closes the gaps, on one track or on all that are not locked.
+/// Music, pictures, texts and shapes only get shorter: a jump in them would be heard or seen for no
+/// reason.
+pub fn cut_out(
+    project: &Project,
+    sequence_id: &str,
+    track_id: Option<&str>,
+    parts: &[Part],
+) -> Result<Command> {
+    let seq = project
+        .sequence(sequence_id)
+        .ok_or_else(|| EditError::NotFound("sequence", sequence_id.into()))?;
+    let end = seq.duration_ms();
+    let mut cuts: Vec<(Ms, Ms)> = Vec::new();
+    let mut wanted: Vec<(Ms, Ms)> = (parts.iter())
+        .map(|p| (p.from_ms.max(0), p.to_ms.unwrap_or(end).min(end)))
+        .filter(|(from, to)| from < to)
+        .collect();
+    wanted.sort_unstable();
+    for (from, to) in wanted {
+        match cuts.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => cuts.push((from, to)),
+        }
+    }
+    if cuts.is_empty() {
+        return Err(EditError::Invalid(format!(
+            "there is nothing at this time; the sequence is {end} ms long"
+        )));
+    }
+    if cuts == [(0, end)] {
+        return Err(EditError::Invalid(
+            "this would remove the whole video".into(),
+        ));
+    }
+    let moved = |at: Ms| -> Ms {
+        let before = cuts.iter().map(|(from, to)| at.min(*to) - at.min(*from));
+        at - before.sum::<Ms>()
+    };
+    let asset = |clip: &Clip| clip.media().and_then(|m| project.asset(&m.asset_id));
+    let is_speech = |a: &Asset| a.kind == AssetKind::Video || a.is_recording();
+    // Without anybody who speaks in the videos, a sound file is a podcast and not music.
+    let mut all = seq.tracks.iter().flat_map(|t| &t.clips);
+    let has_music = track_id.is_none()
+        && all.any(|c| !c.audio.muted && asset(c).is_some_and(|a| a.has_audio && is_speech(a)));
+    let is_cut = |clip: &Clip| {
+        let sound = |a: &Asset| a.kind == AssetKind::Audio && !has_music;
+        !clip.keyframes.is_empty() || asset(clip).is_some_and(|a| is_speech(a) || sound(a))
+    };
+    let tracks = seq.tracks.iter().filter(|t| match track_id {
+        Some(id) => t.id == id,
+        None => !t.locked,
+    });
+    let mut commands = Vec::new();
+    for clip in tracks.flat_map(|t| &t.clips) {
+        let id = &clip.id;
+        let (mut start, mut stop) = (clip.start_ms, clip.end_ms());
+        if cuts.iter().any(|(from, to)| *from <= start && stop <= *to) {
+            commands.push(Command::RemoveClip {
+                clip_id: id.clone(),
+                ripple: false,
+            });
+            continue;
+        }
+        let trim = |start_ms, end: Ms| Command::TrimClip {
+            clip_id: id.clone(),
+            start_ms,
+            duration_ms: end - start_ms,
+        };
+        let shift = |clip_id: &str, from: Ms| {
+            (moved(from) != from).then(|| Command::MoveClip {
+                clip_id: clip_id.into(),
+                start_ms: moved(from),
+                track_id: None,
+            })
+        };
+        if !is_cut(clip) {
+            let length = moved(stop) - moved(start);
+            if length != clip.duration_ms {
+                commands.push(trim(start, start + length));
+            }
+            commands.extend(shift(id, start));
+            continue;
+        }
+        let mut pieces = Vec::new();
+        // From the end to the start, so that the first piece is always the original clip.
+        let inside = |c: &&(Ms, Ms)| c.0 < clip.end_ms() && c.1 > clip.start_ms;
+        for &(from, to) in cuts.iter().rev().filter(inside) {
+            if to >= stop {
+                stop = from;
+                commands.push(trim(start, stop));
+            } else if from <= start {
+                start = to;
+                commands.push(trim(start, stop));
+            } else {
+                let (gone, kept) = (new_id("clip"), new_id("clip"));
+                for (at_ms, new_clip_id) in [(to, &kept), (from, &gone)] {
+                    commands.push(Command::SplitClip {
+                        clip_id: id.clone(),
+                        at_ms,
+                        new_clip_id: new_clip_id.clone(),
+                    });
+                }
+                commands.push(Command::RemoveClip {
+                    clip_id: gone,
+                    ripple: false,
+                });
+                pieces.push((kept, to));
+                stop = from;
+            }
+        }
+        commands.extend(shift(id, start));
+        let later = pieces.iter().rev();
+        commands.extend(later.filter_map(|(id, from)| shift(id, *from)));
+    }
+    let markers = seq.markers.iter().filter(|_| track_id.is_none());
+    for marker in markers {
+        let at = marker.at_ms;
+        let marker_id = marker.id.clone();
+        if cuts.iter().any(|(from, to)| (*from..*to).contains(&at)) {
+            commands.push(Command::RemoveMarker { marker_id });
+        } else if moved(at) != at {
+            commands.push(Command::UpdateMarker {
+                marker_id,
+                at_ms: Some(moved(at)),
+                label: None,
+                color: None,
+            });
+        }
+    }
+    Ok(Command::batch("Cut out", commands))
+}
+
 /// A copy of a sequence with new ids.
 pub fn duplicate_sequence(seq: &Sequence, name: impl Into<String>) -> Sequence {
     let mut copy = seq.clone();
@@ -316,18 +458,59 @@ pub enum Motion {
     Pulse,
 }
 
-/// Lets a clip move, or stop moving. Changes of the volume, the speed and the colours stay.
-pub fn set_motion(clip: &Clip, motion: Option<Motion>) -> Command {
+/// Lets a clip move, or stop moving. Changes of the volume, the speed and the colours stay. `part` is
+/// when it moves, from the start of the clip. Before and after that, the picture stands still.
+pub fn set_motion(clip: &Clip, motion: Option<Motion>, part: std::ops::Range<Ms>) -> Command {
     let others = |k: &&Keyframe| {
         use KeyframeProperty::{Opacity, Rotation, Scale, X, Y};
         !matches!(k.property, X | Y | Scale | Rotation | Opacity)
     };
     let mut keyframes: Vec<Keyframe> = clip.keyframes.iter().filter(others).cloned().collect();
-    keyframes.extend(motion.map(|m| m.keyframes(clip)).unwrap_or_default());
+    let mut moving = motion.map(|m| m.keyframes(clip, part.end - part.start));
+    if let (Some(keys), Some(Motion::Shake | Motion::Pulse)) = (&mut moving, motion) {
+        rest(keys, clip, &part);
+    }
+    keyframes.extend(moving.into_iter().flatten().map(|k| Keyframe {
+        at_ms: k.at_ms + part.start,
+        ..k
+    }));
     Command::SetKeyframes {
         clip_id: clip.id.clone(),
         keyframes,
     }
+}
+
+/// Lets a movement without a direction begin and end where the clip usually is. Otherwise it would
+/// stay crooked for the rest of the clip.
+fn rest(keys: &mut Vec<Keyframe>, clip: &Clip, part: &std::ops::Range<Ms>) {
+    let mut ends = Vec::new();
+    if part.start > 0 {
+        ends.push(0);
+    }
+    if part.end < clip.duration_ms {
+        ends.push(part.end - part.start);
+    }
+    let usual = |p| match p {
+        KeyframeProperty::X => clip.transform.x,
+        KeyframeProperty::Rotation => clip.transform.rotation,
+        _ => clip.transform.scale,
+    };
+    let mut moved: Vec<KeyframeProperty> = Vec::new();
+    for key in keys.iter() {
+        if !moved.contains(&key.property) {
+            moved.push(key.property);
+        }
+    }
+    for at_ms in ends {
+        keys.retain(|k| k.at_ms != at_ms);
+        keys.extend(moved.iter().map(|&property| Keyframe {
+            property,
+            at_ms,
+            value: usual(property),
+            easing: Easing::Linear,
+        }));
+    }
+    keys.sort_by_key(|k| k.at_ms);
 }
 
 /// Ready-made changes of the speed within a clip.
@@ -430,9 +613,8 @@ pub fn set_ramp(project: &Project, clip_id: &str, points: &[(f64, f64)]) -> Resu
 }
 
 impl Motion {
-    fn keyframes(self, clip: &Clip) -> Vec<Keyframe> {
+    fn keyframes(self, clip: &Clip, end: Ms) -> Vec<Keyframe> {
         let t = &clip.transform;
-        let end = clip.duration_ms;
         let key = |property, at_ms, value| Keyframe {
             property,
             at_ms,
@@ -560,6 +742,108 @@ mod tests {
             project.apply(&back).unwrap();
             project.apply(&undo).unwrap();
             assert_eq!(project, before);
+        }
+    }
+
+    #[test]
+    fn a_part_is_cut_out_of_all_tracks_and_can_come_back() {
+        let mut p = project();
+        let mut music = p.assets[0].clone();
+        (music.id, music.path) = ("song".into(), "song.mp3".into());
+        (music.name, music.kind) = ("song.mp3".into(), AssetKind::Audio);
+        p.assets.push(music);
+        let media = |id: &str| {
+            ClipContent::Media(MediaProps {
+                asset_id: id.into(),
+                ..Default::default()
+            })
+        };
+        let title = ClipContent::Text(TextProps::default());
+        for (track, id, start, length, content) in [
+            (0, "talk", 0, 10_000, media("vid")),
+            (0, "next", 10_000, 2000, media("vid")),
+            (1, "title", 1000, 4000, title),
+            (2, "song", 0, 10_000, media("song")),
+        ] {
+            let mut clip = Clip::new(start, length, content);
+            clip.id = id.into();
+            let clips = &mut p.sequences[0].tracks[track].clips;
+            clips.retain(|c| c.id.len() > 1);
+            clips.push(clip);
+        }
+        for at in [2500, 7000] {
+            p.sequences[0].markers.push(Marker::new(at, "m"));
+        }
+        let before = p.clone();
+        let id = p.sequences[0].id.clone();
+        let part = |from_ms, to_ms| Part { from_ms, to_ms };
+        let parts = [
+            part(8000, Some(8500)),
+            part(2000, Some(3000)),
+            part(2500, Some(4000)),
+        ];
+        let undo = p.apply(&cut_out(&p, &id, None, &parts).unwrap()).unwrap();
+        let shown = |p: &Project, track: usize| -> Vec<(Ms, Ms, Ms)> {
+            let clips = p.sequences[0].tracks[track].clips.iter();
+            let source = |c: &Clip| c.media().map_or(0, |m| m.source_in_ms);
+            clips
+                .map(|c| (c.start_ms, c.duration_ms, source(c)))
+                .collect()
+        };
+        assert_eq!(
+            shown(&p, 0),
+            [
+                (0, 2000, 0),
+                (2000, 4000, 4000),
+                (6000, 1500, 8500),
+                (7500, 2000, 0)
+            ]
+        );
+        assert_eq!(shown(&p, 1), [(1000, 2000, 0)]);
+        assert_eq!(shown(&p, 2), [(0, 7500, 0)], "music has no jump");
+        let markers = &p.sequences[0].markers;
+        assert_eq!((markers.len(), markers[0].at_ms), (1, 5000));
+        p.apply(&undo).unwrap();
+        assert_eq!(p, before);
+
+        // At the beginning and at the end nothing has to be split.
+        let ends = [part(-5, Some(1500)), part(9000, None)];
+        p.apply(&cut_out(&p, &id, None, &ends).unwrap()).unwrap();
+        assert_eq!(shown(&p, 0), [(0, 7500, 1500)]);
+        assert_eq!(shown(&p, 1), [(0, 3500, 0)]);
+        // Without a voice in the video, the sound file is what has to be cut.
+        for clip in &mut p.sequences[0].tracks[0].clips {
+            clip.audio.muted = true;
+        }
+        p.sequences[0].tracks[1].locked = true;
+        let middle = [part(1000, Some(2000))];
+        p.apply(&cut_out(&p, &id, None, &middle).unwrap()).unwrap();
+        assert_eq!(shown(&p, 2), [(0, 1000, 0), (1000, 5500, 2000)]);
+        assert_eq!(shown(&p, 1), [(0, 3500, 0)], "locked");
+        for nothing in [part(0, None), part(20_000, None), part(500, Some(400))] {
+            assert!(cut_out(&p, &id, None, &[nothing]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_movement_can_begin_later_and_ends_where_the_clip_usually_is() {
+        let p = project();
+        let clip = &p.sequences[0].tracks[0].clips[0];
+        let at = |motion, ms: f64| {
+            let mut moving = p.clone();
+            let change = set_motion(clip, Some(motion), 400..800);
+            moving.apply(&change).unwrap();
+            let clip = &moving.sequences[0].tracks[0].clips[0];
+            let of = |property| crate::evaluate::animated(clip, property, ms);
+            (of(KeyframeProperty::Scale), of(KeyframeProperty::X))
+        };
+        assert_eq!(at(Motion::ZoomIn, 300.0).0, 1.0);
+        assert!((at(Motion::ZoomIn, 600.0).0 - 1.1).abs() < 1e-9);
+        assert_eq!(at(Motion::ZoomIn, 1000.0).0, 1.2);
+        assert_ne!(at(Motion::Shake, 480.0).1, 0.0);
+        for quiet in [0.0, 400.0, 800.0, 1000.0] {
+            assert_eq!(at(Motion::Shake, quiet), (1.0, 0.0), "{quiet}");
+            assert_eq!(at(Motion::Pulse, quiet), (1.0, 0.0), "{quiet}");
         }
     }
 

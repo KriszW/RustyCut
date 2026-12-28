@@ -12,7 +12,7 @@ description: Tightens a video of one person speaking to the camera with jump cut
    with `set_transform`. Shift `y` by at most 0.03 so the eyes stay at the same height. Do all of
    it in one `batch`.
 3. Read the transcript with `get_transcript`. If a sentence is said twice, keep the last version
-   and remove the earlier one with `ripple`.
+   and take the earlier one out with `cut_out`.
 4. Do not add transitions between cuts of the same shot. Hard cuts look cleaner.
 5. If the voice is noisy or uneven, use `enhance_voice`.
 6. Never cut inside a word. When unsure, leave 100 ms more.

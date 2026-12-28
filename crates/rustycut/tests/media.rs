@@ -894,9 +894,18 @@ fn clips_can_be_reversed_frozen_and_cut_at_silences() {
     run(&mut ws, "reverse", serde_json::json!({"clip_id": "c"})).unwrap();
     ws.undo().unwrap();
 
+    let title = Clip::new(3000, 500, ClipContent::Text(TextProps::default()));
+    let track_id = ws.project().sequences[0].tracks[1].id.clone();
+    let add = Command::AddClip {
+        track_id,
+        clip: title,
+    };
+    ws.apply(add).unwrap();
     let options = serde_json::json!({"clip_id": "c", "padding_ms": 0, "min_silence_ms": 200});
     run(&mut ws, "remove_silences", options).unwrap();
-    let clips = &ws.project().sequences[0].tracks[0].clips;
+    let tracks = &ws.project().sequences[0].tracks;
+    let clips = &tracks[0].clips;
+    assert_eq!(tracks[1].clips[0].start_ms, clips[0].end_ms());
     assert_eq!(clips.len(), 1);
     assert_eq!((clips[0].id.as_str(), clips[0].start_ms), ("c", 1000));
     assert!(
@@ -904,6 +913,7 @@ fn clips_can_be_reversed_frozen_and_cut_at_silences() {
         "{}",
         clips[0].duration_ms
     );
+    ws.undo().unwrap();
     ws.undo().unwrap();
 
     for tool in [

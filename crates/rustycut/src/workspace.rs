@@ -3,8 +3,9 @@
 //! Editing tools are generated from [`Command`], so a new command is available to agents
 //! without extra work.
 
-use crate::arrange::{Motion, Ramp, set_motion, set_ramp};
+use crate::arrange::{Motion, Part, Ramp, cut_out, set_motion, set_ramp};
 use crate::cameras::{self, Cut};
+use crate::changes::time;
 use crate::clip_tools::{self, ClipTool};
 use crate::command::Command;
 use crate::document;
@@ -348,6 +349,19 @@ struct SkillArgs {
 struct MotionArgs {
     clip_id: String,
     motion: Option<Motion>,
+    /// Where on the timeline the movement begins. Leave out for the start of the clip.
+    from_ms: Option<Ms>,
+    /// Where it ends. Leave out for the end of the clip.
+    to_ms: Option<Ms>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CutOutArgs {
+    /// Empty for the main sequence.
+    #[serde(default)]
+    sequence_id: String,
+    /// Times on the timeline before the cut.
+    parts: Vec<Part>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -365,8 +379,12 @@ struct SwitchArgs {
     cuts: Vec<Cut>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(default)]
 struct TranscriptArgs {
+    /// Empty for the main sequence.
+    sequence_id: String,
+    /// Only for the times in a media file itself. Leave empty for the times on the timeline.
     asset_id: String,
 }
 
@@ -420,7 +438,9 @@ fn shorten(tool: &str, schema: &mut Value) {
                 if o.get("minimum").is_some_and(|m| m.as_f64() == Some(0.0)) {
                     o.remove("minimum");
                 }
-                if o.get("default").is_some_and(Value::is_object) {
+                if o.get("default")
+                    .is_some_and(|d| d.is_object() || d.is_null())
+                {
                     o.remove("default");
                 }
                 o.values_mut().for_each(drop_noise);
@@ -449,6 +469,7 @@ fn shorten(tool: &str, schema: &mut Value) {
             "/properties/sequence/properties/tracks/items",
             "A track in the form that add_track takes.",
         ),
+        "add_captions" => refer("/properties/style", "The same as patch of set_text."),
         "set_look_area" => refer(
             "/properties/area",
             "A shape in the form that set_mask takes.",
@@ -507,10 +528,13 @@ fn variants_of<T: JsonSchema>(tag: &str) -> Vec<ToolSpec> {
 
 /// Every tool that works on an open project.
 pub fn specs() -> Vec<ToolSpec> {
-    let tool = |name: &str, description: &str, input_schema: Value| ToolSpec {
-        name: name.into(),
-        description: description.into(),
-        input_schema,
+    let tool = |name: &str, description: &str, mut input_schema: Value| {
+        shorten(name, &mut input_schema);
+        ToolSpec {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+        }
     };
     let nothing = json!({"type": "object", "properties": {}});
     let mut all = vec![
@@ -547,12 +571,17 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         tool(
             "set_motion",
-            "Let a clip move slowly from its start to its end: zoom in, zoom out or pan. It can also pulse or shake, or stop moving with null.",
+            "Let a clip move slowly from its start to its end, or only between two moments: zoom in, zoom out or pan. It can also pulse or shake, or stop moving with null.",
             schema_of::<MotionArgs>(),
         ),
         tool(
+            "cut_out",
+            "Cut parts out of the video on all tracks and close the gaps. The best way to remove a passage, the beginning or the end.",
+            schema_of::<CutOutArgs>(),
+        ),
+        tool(
             "set_speed_ramp",
-            "Let the speed change within a video or sound clip, for example slow motion in the middle, or go back to a constant speed with null. The clip keeps showing the same part of its file, so it gets shorter or longer and later clips on the track move along. For other changes use set_keyframes with speed.",
+            "Let the speed change over a whole video or sound clip, or go back to a constant speed with null. Slow motion in the middle also makes the rest faster. To slow down one moment only, use split_clip before and after it and set_speed for that part. The clip keeps showing the same part of its file, so it gets shorter or longer and later clips on the track move along.",
             schema_of::<RampArgs>(),
         ),
         tool(
@@ -569,7 +598,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         tool(
             "get_transcript",
-            "What is said in a video or audio file, with times in the source file. The first call for a file can take a while.",
+            "What is said in a sequence and when, with times on the timeline. The first call can take a while.",
             schema_of::<TranscriptArgs>(),
         ),
         tool(
@@ -609,7 +638,7 @@ pub fn overview(ws: &Workspace) -> Value {
     let asset = |a: &Asset| {
         let mut asset = json!({
             "id": a.id, "name": a.name, "kind": a.kind, "duration_ms": a.duration_ms,
-            "width": a.width, "height": a.height, "has_audio": a.has_audio, "missing": a.missing,
+            "length": time(a.duration_ms), "width": a.width, "height": a.height, "has_audio": a.has_audio, "missing": a.missing,
         });
         if !a.hidden_areas.is_empty() {
             let area = |h: &HiddenArea| match h.span() {
@@ -628,7 +657,7 @@ pub fn overview(ws: &Workspace) -> Value {
         "assets": project.assets.iter().map(asset).collect::<Vec<_>>(),
         "sequences": project.sequences.iter().map(|s| json!({
             "id": s.id, "name": s.name, "width": s.width, "height": s.height, "fps": s.fps,
-            "duration_ms": s.duration_ms(),
+            "duration_ms": s.duration_ms(), "length": time(s.duration_ms()),
             "virality_score": s.reel.as_ref().map(|r| r.score.total),
             "tracks_bottom_to_top": s.tracks.iter().map(|t| json!({
                 "id": t.id, "name": t.name, "kind": t.kind, "clips": t.clips.len(), "locked": t.locked,
@@ -787,8 +816,24 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             let Some((_, _, clip)) = ws.project.find_clip(&args.clip_id) else {
                 return other(format!("clip not found: {}", args.clip_id));
             };
-            ws.apply(set_motion(clip, args.motion))?;
+            let from = args.from_ms.map_or(0, |at| at - clip.start_ms).max(0);
+            let to = args.to_ms.map_or(Ms::MAX, |at| at - clip.start_ms);
+            let to = to.min(clip.duration_ms);
+            if from >= to {
+                let (start, end) = (clip.start_ms, clip.end_ms());
+                return other(format!("the clip is only there from {start} to {end} ms"));
+            }
+            ws.apply(set_motion(clip, args.motion, from..to))?;
             done(json!({"applied": name}))
+        }
+        "cut_out" => {
+            ws.reload_if_changed()?;
+            let args: CutOutArgs = parse(args)?;
+            let seq = ws.sequence(&args.sequence_id)?;
+            let (id, before) = (seq.id.clone(), seq.duration_ms());
+            ws.apply(cut_out(&ws.project, &id, None, &args.parts)?)?;
+            let after = ws.sequence(&id)?.duration_ms();
+            done(json!({"applied": name, "removed_ms": before - after, "duration_ms": after}))
         }
         "set_speed_ramp" => {
             ws.reload_if_changed()?;
@@ -816,6 +861,11 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
         "get_transcript" => {
             ws.reload_if_changed()?;
             let args: TranscriptArgs = parse(args)?;
+            if args.asset_id.is_empty() {
+                let seq = ws.sequence(&args.sequence_id)?;
+                let said = smart::sequence_transcript(&ws.folder, &ws.project, seq)?;
+                return done(json!({"segments": said}));
+            }
             let asset = ws
                 .project
                 .asset(&args.asset_id)

@@ -442,7 +442,7 @@ fn names(project: &Project, clips: &[&Clip]) -> String {
     }
 }
 
-fn time(ms: Ms) -> String {
+pub(crate) fn time(ms: Ms) -> String {
     let tenths = (ms + 50) / 100;
     let (minutes, seconds) = (tenths / 600, tenths % 600);
     format!("{minutes}:{:02}.{}", seconds / 10, seconds % 10)
