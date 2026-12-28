@@ -584,7 +584,9 @@ impl Builder<'_> {
             ""
         };
         // Exact borders and clean edges need the colours of every single pixel before scaling.
-        let colors_first = cropped || clip.key.is_some();
+        let asset = clip.media().and_then(|m| self.project.asset(&m.asset_id));
+        let hiding = asset.filter(|a| !a.hidden_areas.is_empty());
+        let colors_first = cropped || clip.key.is_some() || hiding.is_some();
         let mut scale = format!("scale={width}:{height}:flags=bicubic");
         if colors_first {
             if let Some(hdr) = hdr {
@@ -593,6 +595,9 @@ impl Builder<'_> {
                 l.push(format!("scale={}", &matrix[1..]));
             }
             l.push("format=rgba");
+        }
+        if let Some(asset) = hiding {
+            self.hide(&mut l, asset, clip, shown, range)?;
         }
         if cropped {
             l.push(format!(
@@ -604,7 +609,6 @@ impl Builder<'_> {
             ));
         }
         let mut visible = (width, height);
-        let asset = clip.media().and_then(|m| self.project.asset(&m.asset_id));
         if let Some(asset) = asset.filter(|_| !cropped) {
             let part = self.visible_part(clip, shown, first, (nw, nh));
             let column = trim(asset.width, width, part.0);
@@ -990,6 +994,74 @@ impl Builder<'_> {
         let around = 8.0 + 4.0 * evaluate::largest_blur(clip);
         let share = |half: f64, size: f64| (2.0 * (half + around) / size).min(1.0);
         (share(half.0, width), share(half.1, height))
+    }
+
+    /// Blurs the hidden areas of a file before anything else happens to its picture. Where they are
+    /// comes from a small video with one grey picture for every picture of the result.
+    fn hide(
+        &self,
+        l: &mut Layer,
+        asset: &Asset,
+        clip: &Clip,
+        shown: Frames,
+        range: Frames,
+    ) -> Result<()> {
+        const LONGEST: f64 = 480.0;
+        let fps = self.seq.fps as f64;
+        let first = frame_at(clip.start_ms, self.seq.fps);
+        let areas = |n: i64| {
+            let layer = evaluate::layer("", clip, (n - first) as f64 * 1000.0 / fps);
+            asset.hidden_at(layer.source_ms as f64)
+        };
+        let (width, height) = (asset.width.max(1), asset.height.max(1));
+        let radius = (shown.from..shown.to)
+            .flat_map(areas)
+            .map(|[_, _, w, h]| (w * width as f64).max(h * height as f64) / 2.0)
+            .fold(0.0, f64::max);
+        if radius <= 0.0 {
+            return Ok(());
+        }
+
+        let small = (LONGEST / width.max(height) as f64).min(1.0);
+        let size = |v: u32| ((v as f64 * small).round() as usize).max(2);
+        let (w, h) = (size(width), size(height));
+        let path = self
+            .temp
+            .join(format!("{}-{}-hidden.mkv", clip.id, shown.from));
+        let mut c = media::ffmpeg();
+        c.args(["-f", "rawvideo", "-pix_fmt", "gray"])
+            .args(["-s", &format!("{w}x{h}"), "-r", &num(fps), "-i", "pipe:0"])
+            .args(["-c:v", "ffv1"])
+            .arg(&path);
+        media::write_to(&mut c, |to| {
+            for n in shown.from..shown.to {
+                let picture = hidden_picture(w, h, areas(n));
+                to.write_all(&picture).map_err(io_err(path.display()))?;
+            }
+            Ok(())
+        })?;
+
+        let offset = num((shown.from - range.from) as f64 / fps);
+        let input = format!("[{}:v:0]", l.graph.inputs.len());
+        let arguments = ["-itsoffset", &offset, "-i", &path.to_string_lossy()];
+        l.graph.inputs.push(arguments.map(String::from).to_vec());
+        // Both need the same size, even if the file is not what it was.
+        l.push(format!("scale={width}:{height},setsar=1,format=gbrap"));
+        let [picture, copy] = l.split();
+        let sigma = num(0.35 * radius);
+        let blurred = l.step(&[&copy], &format!("gblur=sigma={sigma}:steps=3"));
+        let count = shown.to - shown.from;
+        let share = l.step(
+            &[&input],
+            &format!(
+                "setpts=PTS-{offset}/TB,fps={fps}:start_time=0,tpad=stop=-1:stop_mode=clone,\
+                 trim=end_frame={count},setpts=N+{},format=gray,\
+                 scale={width}:{height}:flags=bilinear,setsar=1,format=gbrap",
+                shown.from - first
+            ),
+        );
+        l.step(&[&picture, &blurred, &share], "maskedmerge,format=rgba");
+        Ok(())
     }
 
     /// Draws a picture for every change of a text and lists them with their durations.
@@ -1443,6 +1515,32 @@ fn chroma_key(l: &mut Layer, plan: &KeyPlan) {
         ),
     );
     l.step(&[&clean, &alpha], "alphamerge");
+}
+
+/// White where something is hidden, with the soft edge that `source` in gpu.wgsl has.
+fn hidden_picture(w: usize, h: usize, areas: impl Iterator<Item = [f64; 4]>) -> Vec<u8> {
+    let mut picture = vec![0u8; w * h];
+    for [x, y, width, height] in areas {
+        let part = |middle: f64, size: f64, all: usize| {
+            let edge = |v: f64| (v * all as f64).clamp(0.0, all as f64);
+            let (from, to) = (middle - size / 2.0, middle + size / 2.0);
+            edge(from).floor() as usize..edge(to).ceil() as usize
+        };
+        for row in part(y, height, h) {
+            for column in part(x, width, w) {
+                let from_middle = |at: usize, all: usize, middle: f64, size: f64| {
+                    ((at as f64 + 0.5) / all as f64 - middle) / (size / 2.0)
+                };
+                let distance =
+                    from_middle(column, w, x, width).hypot(from_middle(row, h, y, height));
+                let t = ((distance - 0.85) / 0.15).clamp(0.0, 1.0);
+                let share = 1.0 - t * t * (3.0 - 2.0 * t);
+                let pixel = &mut picture[row * w + column];
+                *pixel = (*pixel).max((share * 255.0).round() as u8);
+            }
+        }
+    }
+    picture
 }
 
 fn still_input(path: String, fps: f64) -> Vec<String> {

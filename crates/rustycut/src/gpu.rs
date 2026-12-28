@@ -818,7 +818,7 @@ struct Item<'a> {
     /// Frame at which the clip starts. The part that is rendered can begin later.
     first: i64,
     shown: Frames,
-    frame: Frame,
+    frame: Frame<'a>,
     stream: Option<Stream>,
 }
 

@@ -16,7 +16,7 @@ use rustycut::evaluate::{
 };
 use rustycut::{
     AssetKind, BlendMode, Clip, ClipContent, Command, Effects, Keyframe, KeyframeProperty, Ms,
-    TextPatch, TrackKind, TransformPatch, look, svg,
+    Project, TextPatch, TrackKind, TransformPatch, look, svg,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -197,13 +197,16 @@ pub fn Stage() -> impl IntoView {
 }
 
 /// Whether the browser cannot show a clip exactly with its own filters.
-fn needs_drawing(clip: &Clip) -> bool {
+fn needs_drawing(project: &Project, clip: &Clip) -> bool {
     let animated = |k: &Keyframe| k.property == KeyframeProperty::LutStrength;
     let e = &clip.effects;
     let lut = e.lut_strength > 0.0 || clip.keyframes.iter().any(animated);
     // The browser's own blur makes the edges darker.
     let blurry = largest_blur(clip) > 0.0;
-    clip.is_adjustment() || clip.look_area.is_some() || blurry || !e.lut.is_empty() && lut
+    let asset = clip.media().and_then(|m| project.asset(&m.asset_id));
+    let hiding = asset.is_some_and(|a| !a.hidden_areas.is_empty());
+    let special = clip.is_adjustment() || clip.look_area.is_some() || hiding;
+    special || blurry || !e.lut.is_empty() && lut
 }
 
 /// The picture or video of a clip on the page.
@@ -257,10 +260,12 @@ fn DrawnLayers(layers: Memo<Vec<Layer>>, zoom: Memo<f64>) -> impl IntoView {
         if failed.get() {
             return 0;
         }
-        let clips = session.sequence.with(|s| {
-            let all = s.tracks.iter().flat_map(|t| &t.clips);
-            let special = all.filter(|c| needs_drawing(c));
-            special.map(|c| c.id.clone()).collect::<Vec<_>>()
+        let clips = session.project.with(|p| {
+            session.sequence.with(|s| {
+                let all = s.tracks.iter().flat_map(|t| &t.clips);
+                let special = all.filter(|c| needs_drawing(p, c));
+                special.map(|c| c.id.clone()).collect::<Vec<_>>()
+            })
         });
         let last = layers.with(|l| l.iter().rposition(|l| clips.contains(&l.clip_id)));
         last.map_or(0, |i| i + 1)
@@ -291,7 +296,7 @@ fn DrawnLayers(layers: Memo<Vec<Layer>>, zoom: Memo<f64>) -> impl IntoView {
             Some(Err(e)) => {
                 failed.set(true);
                 toasts.error(format!(
-                    "The preview cannot show every look here, but the export can: {e}"
+                    "The preview cannot show every look and hidden face here, but the export can: {e}"
                 ));
             }
             None => {}

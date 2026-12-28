@@ -47,6 +47,10 @@ struct Params {
     // x: 1 for curves and wheels. y: strength of the look from a file. z: its steps per colour.
     // w: its slices per row.
     grade: vec4f,
+    // How many areas are hidden, and the smallest versions of brightness and colour that exist.
+    hidden: vec4f,
+    // Centre and half of the size in pixels of the source.
+    areas: array<vec4f, 64>,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -115,16 +119,44 @@ fn bicubic(t: texture_2d<f32>, at: vec2f, bounds: vec4f, level: i32, covers: vec
 fn source(canvas: vec2f) -> vec4f {
     let at = affine(p.source_x, p.source_y, canvas);
     let covers = vec2f(p.source_x.w, p.source_y.w);
-    let main = bicubic(t0, at, p.bounds, i32(p.levels.x), covers);
+    let color = read(at, p.levels.x, covers, p.levels.y, p.levels.zw);
+    // Outside of the picture its edges are repeated, and what is hidden in them stays hidden.
+    let place = clamp(at, p.bounds.xy, p.bounds.zw);
+    var amount = 0.0;
+    var size = 0.0;
+    for (var i = 0; i < i32(p.hidden.x); i++) {
+        let area = p.areas[i];
+        let share = 1.0 - smoothstep(0.85, 1.0, length((place - area.xy) / area.zw));
+        amount = max(amount, share);
+        size = max(size, share * max(area.z, area.w));
+    }
+    if amount <= 0.0 {
+        return color;
+    }
+    // About four pixels remain of the whole area.
+    let level = clamp(log2(0.5 * size / amount), p.levels.x, p.hidden.y);
+    let low = floor(level);
+    return mix(color, mix(smaller(at, low), smaller(at, low + 1.0), level - low), amount);
+}
+
+fn smaller(at: vec2f, level: f32) -> vec4f {
+    // The colour planes can be half as large.
+    let color_level = level + log2(max(p.planes.y, 0.5));
+    let one = vec2f(1.0);
+    return read(at, min(level, p.hidden.y), one, clamp(color_level, p.levels.y, p.hidden.z), one);
+}
+
+fn read(at: vec2f, main_level: f32, covers: vec2f, color_level: f32, color_covers: vec2f) -> vec4f {
+    let main = bicubic(t0, at, p.bounds, i32(main_level), covers);
     if p.planes.x == 0.0 {
         return vec4f(min(main.rgb, main.aaa), main.a);
     }
     let size = p.planes.yz;
     let color_at = at * size + vec2f(p.planes.w, 0.0);
     let bounds = p.bounds * size.xyxy;
-    let level = i32(p.levels.y);
-    let u = bicubic(t1, color_at, bounds, level, p.levels.zw).r;
-    let v = bicubic(t2, color_at, bounds, level, p.levels.zw).r;
+    let level = i32(color_level);
+    let u = bicubic(t1, color_at, bounds, level, color_covers).r;
+    let v = bicubic(t2, color_at, bounds, level, color_covers).r;
     let yuv = vec4f(main.r, u, v, 1.0);
     let rgb = vec3f(dot(p.red, yuv), dot(p.green, yuv), dot(p.blue, yuv));
     return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), 1.0);

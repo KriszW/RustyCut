@@ -4,6 +4,7 @@
 //! and the preview in the browser with WebGL. Both use the shaders in `gpu.wgsl`, so they show the
 //! same picture.
 
+use crate::command::MAX_HIDDEN;
 use crate::evaluate::{self, natural_size};
 use crate::look::{self, KeyPlan};
 use crate::model::*;
@@ -11,7 +12,7 @@ use crate::model::*;
 /// The shaders. They get one [`Params`] and up to six images.
 pub const SHADERS: &str = include_str!("gpu.wgsl");
 /// Bytes per set of parameters. Offsets have to be multiples of 256.
-pub const SLOT: usize = 512;
+pub const SLOT: usize = 1536;
 /// Blurs are calculated with a smaller picture if they would need more pixels than this.
 const MAX_SIGMA: f64 = 8.0;
 
@@ -45,6 +46,9 @@ pub struct Params {
     scratch: Row,
     blur: Row,
     grade: Row,
+    hidden: Row,
+    /// Up to [`MAX_HIDDEN`].
+    areas: Vec<Row>,
 }
 
 impl Params {
@@ -78,7 +82,9 @@ impl Params {
                 self.scratch,
                 self.blur,
                 self.grade,
+                self.hidden,
             ],
+            &self.areas,
         ];
         let values = rows.concat().concat();
         let mut bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
@@ -209,15 +215,17 @@ pub fn level_count(width: u32, height: u32) -> u32 {
 
 /// Measures of a clip that never change while it is shown.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Frame {
+pub struct Frame<'a> {
     /// Size of the visible part of the picture in canvas pixels at scale 1.
     pub size: (f64, f64),
     /// Largest scale the clip ever has.
     pub largest: f64,
+    /// The file that it shows, if any.
+    pub asset: Option<&'a Asset>,
 }
 
-impl Frame {
-    pub fn of(project: &Project, seq: &Sequence, clip: &Clip) -> Frame {
+impl<'a> Frame<'a> {
+    pub fn of(project: &'a Project, seq: &Sequence, clip: &Clip) -> Frame<'a> {
         let (width, height) = natural_size(project, seq, clip);
         let t = &clip.transform;
         Frame {
@@ -226,6 +234,7 @@ impl Frame {
                 height * (1.0 - t.crop_top - t.crop_bottom),
             ),
             largest: evaluate::largest_scale(clip),
+            asset: clip.media().and_then(|m| project.asset(&m.asset_id)),
         }
     }
 }
@@ -378,6 +387,32 @@ pub fn layer(
         params.planes = row([1.0, part_x, part_y, (1.0 - part_x) / 2.0]);
         params.levels = row([level, color_level, covers.0, covers.1]);
         [params.red, params.green, params.blue] = to_rgb(picture.weights, planes.full_range);
+    }
+    if let Some(asset) = frame.asset {
+        let (w, h) = (texture_width, texture_height);
+        let area = |[x, y, width, height]: [f64; 4]| {
+            row([x * w, y * h, width * w / 2.0, height * h / 2.0])
+        };
+        let areas = asset.hidden_at(l.source_ms as f64).map(area);
+        params.areas = areas.take(MAX_HIDDEN).collect();
+    }
+    if !params.areas.is_empty() {
+        let radii = params.areas.iter().map(|a| a[2].max(a[3]) as f64);
+        let smallest = (radii.fold(2.0, f64::max) / 2.0).log2().ceil() as u32;
+        let has_planes = picture.planes.is_some();
+        let mut shrink = |i: usize| {
+            let (w, h) = picture.plane(i);
+            let level = smallest.min(level_count(w, h) - 1).max(picture.levels[i]);
+            picture.shrink(i, level, &mut steps);
+            level as f64
+        };
+        let main = shrink(0);
+        let color = if has_planes {
+            shrink(1).min(shrink(2))
+        } else {
+            0.0
+        };
+        params.hidden = row([params.areas.len() as f64, main, color, 0.0]);
     }
     colors(clip, e, lut, &mut params);
     let radius = l

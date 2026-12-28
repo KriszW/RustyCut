@@ -529,6 +529,108 @@ fn both_renderers_make_the_same_video() {
     }
 }
 
+/// Both ways to draw hide the same place in the file, whatever happens to the clip.
+#[test]
+fn what_is_hidden_cannot_be_recognised_in_any_clip() {
+    use rustycut::evaluate::Mapping;
+    use rustycut::render::{Encoder, Renderer};
+    let (_dir, folder, mut p) = project();
+    let squares = "mod(floor(X/20)+floor(Y/20),2)";
+    let source = format!(
+        "color=s=640x360:r=30:d=2,format=gbrp,geq=r='255*{squares}':g='90':b='255-255*{squares}'"
+    );
+    let args = ["-f", "lavfi", "-i", &source, "-pix_fmt", "yuv420p"];
+    ffmpeg(&args, &folder.root().join("squares.mp4"));
+    folder.rescan(&mut p).unwrap();
+    let asset = p.assets[0].id.clone();
+    let path = vec![[0, 2500, 4000, 2000, 3600], [2000, 7500, 6000, 2000, 3600]];
+    p.apply(&Command::SetHidden {
+        asset_id: asset.clone(),
+        areas: vec![HiddenArea {
+            id: "face".into(),
+            name: "Face".into(),
+            path,
+        }],
+    })
+    .unwrap();
+    let changes: [fn(&mut Clip); 6] = [
+        |_| {},
+        |c| (c.transform.scale, c.transform.x) = (2.0, 0.2),
+        |c| (c.transform.crop_left, c.transform.flip_h) = (0.2, true),
+        |c| (c.transform.rotation, c.transform.scale) = (30.0, 0.9),
+        |c| (c.effects.contrast, c.effects.sharpen) = (1.2, 0.5),
+        |c| {
+            c.effects.saturation = 1.3;
+            c.look_area = Some(Mask {
+                width: 0.3,
+                height: 0.3,
+                ..Default::default()
+            });
+        },
+    ];
+    for (i, change) in changes.iter().enumerate() {
+        let speed = if i == 0 { 2.0 } else { 1.0 };
+        let mut clip = media_clip(&asset, i as Ms * 500, 500, 300 + i as Ms * 150, speed);
+        change(&mut clip);
+        add(&mut p, 0, clip);
+    }
+    let seq = &p.sequences[0];
+    for renderer in [Renderer::Auto, Renderer::Cpu] {
+        let out = folder.export_path(&format!("{renderer:?}.mp4")).unwrap();
+        let options = ExportOptions {
+            renderer,
+            encoder: Encoder::X264,
+            ..Default::default()
+        };
+        let none = Cancel::default();
+        render::export(&folder, &p, seq, &options, &out, &none, |_| {}).unwrap();
+        let mut c = media::ffmpeg();
+        c.arg("-i").arg(&out);
+        c.args(["-vf", "format=rgb24", "-f", "rawvideo", "pipe:1"]);
+        let video = media::output(&mut c).unwrap();
+        let pictures: Vec<&[u8]> = video.chunks(320 * 180 * 3).collect();
+        assert_eq!(pictures.len(), 90);
+        for (n, picture) in pictures.iter().enumerate() {
+            let clip = &seq.tracks[0].clips[n / 15];
+            let local = (n % 15) as f64 * 1000.0 / 30.0;
+            let map = Mapping::new(&p, seq, clip, local);
+            let at = layers_at(seq, clip.start_ms + local as Ms)[0].source_ms as f64;
+            let [x, y, width, height] = p.assets[0].hidden_at(at).next().unwrap();
+            // The difference between red and blue changes from one square to the next.
+            let spread = |points: &mut dyn Iterator<Item = (f64, f64)>| {
+                let colors = points.filter_map(|(u, v)| {
+                    if !(clip.transform.crop_left + 0.02..0.98).contains(&u) {
+                        return None;
+                    }
+                    let (x, y) = map.on_canvas(u, v);
+                    let at = |v: f64, size: f64| ((v + 0.5) * size).floor();
+                    let (x, y) = (at(x, 320.0), at(y, 180.0));
+                    if !(2.0..318.0).contains(&x) || !(2.0..178.0).contains(&y) {
+                        return None;
+                    }
+                    let i = (y as usize * 320 + x as usize) * 3;
+                    Some(picture[i] as i32 - picture[i + 2] as i32)
+                });
+                let colors: Vec<i32> = colors.collect();
+                let least = colors.iter().min().copied().unwrap_or_default();
+                (colors.len(), colors.iter().max().map_or(0, |m| m - least))
+            };
+            let around = |reach: f64| {
+                let steps = (0..400).map(|i| (i % 20, i / 20));
+                let part = move |i: i32| (i as f64 / 19.0 - 0.5) * reach;
+                steps.map(move |(i, j)| (x + part(i) * width, y + part(j) * height))
+            };
+            let what = format!("{renderer:?}, picture {n}");
+            let (points, inside) = spread(&mut around(0.5));
+            assert!(points > 0 && inside < 130, "{what}: {inside} of {points}");
+            let far =
+                |(u, v): &(f64, f64)| ((u - x) / width * 2.0).hypot((v - y) / height * 2.0) > 1.05;
+            let (points, outside) = spread(&mut around(1.8).filter(far));
+            assert!(points > 0 && outside > 380, "{what}: {outside} of {points}");
+        }
+    }
+}
+
 /// Only the part of a picture that can be seen is enlarged. A mask that hides nothing turns that
 /// off, and the video has to look the same.
 #[test]
