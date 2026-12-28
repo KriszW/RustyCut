@@ -762,9 +762,10 @@ impl Session {
                 continue;
             }
             // An upload can finish before its edit arrives. The next round picks it up.
-            let Some(kind) = project.asset(&status.asset_id).map(|a| a.kind) else {
+            let Some(asset) = project.asset(&status.asset_id) else {
                 continue;
             };
+            let kind = asset.kind;
             let link = |variant: &str| {
                 let path = format!("/projects/{id}/media/{}/{variant}", status.asset_id);
                 format!("{}?{}", account.url(&path), access.media_query)
@@ -774,7 +775,7 @@ impl Session {
                 status.asset_id.clone(),
                 MediaLinks {
                     thumbnail: (done && kind.is_visible()).then(|| link("thumbnail")),
-                    waveform: (done && kind.is_converted()).then(|| link("waveform")),
+                    waveform: (done && asset.has_audio).then(|| link("waveform")),
                     playable: link(if done && kind.is_converted() {
                         "proxy"
                     } else {
