@@ -74,6 +74,54 @@ impl Analysis {
         }
     }
 
+    /// What is said, split where sentences end. The times are moved into the pauses, because speech
+    /// recognition is often half a second off and cuts would hit a word.
+    pub fn sentences(&self) -> Vec<Segment> {
+        let said = self.transcript.iter().flatten();
+        let mut out: Vec<Segment> = said
+            .flat_map(|s| {
+                divided(s, |words| {
+                    words.split_inclusive(|w| ends_sentence(w)).collect()
+                })
+            })
+            .collect();
+        let mut earliest = 0;
+        for s in &mut out {
+            let start = self.pause_near(s.start_ms).max(earliest);
+            let end = self.pause_near(s.end_ms);
+            if start < end {
+                (s.start_ms, s.end_ms) = (start, end);
+            }
+            earliest = s.end_ms;
+        }
+        out
+    }
+
+    /// The quietest moment close to another one. The further away, the quieter it has to be.
+    fn pause_near(&self, at: Ms) -> Ms {
+        const REACH: Ms = 600;
+        /// In decibels for each window. Silence is not better than a quiet room.
+        const DISTANCE: f64 = 1.0;
+        const QUIET: f32 = -50.0;
+        let last = self.loudness.len();
+        let from = ((at - REACH) / WINDOW_MS).max(0) as usize;
+        let to = ((at + REACH) / WINDOW_MS).max(0) as usize;
+        let middle = |i: usize| i as Ms * WINDOW_MS + WINDOW_MS / 2;
+        let cost = |i: usize| {
+            let around = &self.loudness[i.saturating_sub(1)..(i + 2).min(last)];
+            let sum: f32 = around.iter().map(|db| db.max(QUIET)).sum();
+            let away = (middle(i) - at).abs() as f64 / WINDOW_MS as f64;
+            sum as f64 / around.len() as f64 + away * DISTANCE
+        };
+        let best = (from..to.min(last)).min_by(|a, b| cost(*a).total_cmp(&cost(*b)));
+        let best = best.map_or(at, middle);
+        if (best - at).abs() <= WINDOW_MS {
+            at
+        } else {
+            best
+        }
+    }
+
     /// Average loudness of the audible parts of a span. Silence is left out because it would
     /// make everything else look loud.
     pub fn audible_loudness(&self, sounding: &[Span], within: Span) -> Option<f64> {
@@ -197,30 +245,49 @@ pub fn beats(bass: &[f32]) -> Vec<Ms> {
 }
 
 /// Splits what was said into short captions of about the same length, so that no word is left over
-/// at the end. Times inside a segment are estimated from the length of the words.
+/// at the end.
 pub fn captions(transcript: &[Segment], most_words: usize) -> Vec<Segment> {
-    let mut out = Vec::new();
-    for s in transcript {
-        let words: Vec<&str> = s.text.split_whitespace().collect();
-        let total: usize = words.iter().map(|w| w.chars().count() + 1).sum();
-        let mut done = 0;
-        let mut rest = &words[..];
-        for left in (1..=words.len().div_ceil(most_words)).rev() {
-            let (group, later) = rest.split_at(rest.len().div_ceil(left));
-            rest = later;
-            let length: usize = group.iter().map(|w| w.chars().count() + 1).sum();
-            let time = |chars: usize| {
-                s.start_ms + ((s.end_ms - s.start_ms) as f64 * chars as f64 / total as f64) as Ms
-            };
-            out.push(Segment {
-                start_ms: time(done),
-                end_ms: time(done + length),
-                text: group.join(" "),
-            });
-            done += length;
+    let split = |s| {
+        divided(s, |words| {
+            let mut groups = Vec::new();
+            let mut rest = words;
+            for left in (1..=words.len().div_ceil(most_words)).rev() {
+                let (group, later) = rest.split_at(rest.len().div_ceil(left));
+                rest = later;
+                groups.push(group);
+            }
+            groups
+        })
+    };
+    transcript.iter().flat_map(split).collect()
+}
+
+/// Splits a segment into groups of words. Their times are estimated from the length of the words.
+fn divided(
+    s: &Segment,
+    split: impl for<'a> Fn(&'a [&'a str]) -> Vec<&'a [&'a str]>,
+) -> Vec<Segment> {
+    let length = |words: &[&str]| -> usize { words.iter().map(|w| w.chars().count() + 1).sum() };
+    let words: Vec<&str> = s.text.split_whitespace().collect();
+    let total = length(&words) as f64;
+    let time =
+        |done: usize| s.start_ms + ((s.end_ms - s.start_ms) as f64 * done as f64 / total) as Ms;
+    let mut done = 0;
+    let segment = |group: &[&str]| {
+        let start_ms = time(done);
+        done += length(group);
+        Segment {
+            start_ms,
+            end_ms: time(done),
+            text: group.join(" "),
         }
-    }
-    out
+    };
+    split(&words).into_iter().map(segment).collect()
+}
+
+pub(crate) fn ends_sentence(text: &str) -> bool {
+    text.trim_end_matches(['"', '”', '’', '»', ')'])
+        .ends_with(['.', '?', '!', '…', '。', '？', '！'])
 }
 
 #[cfg(test)]
@@ -306,5 +373,24 @@ mod tests {
         }];
         let texts: Vec<_> = captions(&said, 7).into_iter().map(|c| c.text).collect();
         assert_eq!(texts, ["and at night the", "whole Earth lights up"]);
+    }
+
+    #[test]
+    fn sentences_end_in_the_pauses() {
+        let mut a = Analysis {
+            loudness: vec![-20.0; 120],
+            transcript: Some(vec![Segment {
+                start_ms: 0,
+                end_ms: 6000,
+                text: "This is one. Here is two, which “goes on.” End".into(),
+            }]),
+            ..Default::default()
+        };
+        // Speech recognition would have cut at 1659 ms.
+        a.loudness[40..46].fill(-45.0);
+        let sentences = a.sentences();
+        let times: Vec<_> = sentences.iter().map(|s| (s.start_ms, s.end_ms)).collect();
+        assert_eq!(times, [(0, 2075), (2075, 5489), (5489, 6000)]);
+        assert_eq!(sentences[1].text, "Here is two, which “goes on.”");
     }
 }

@@ -3,6 +3,7 @@
 //! Editing tools are generated from [`Command`], so a new command is available to agents
 //! without extra work.
 
+use crate::analysis::{Segment, ends_sentence};
 use crate::arrange::{Motion, Part, Ramp, cut_out, set_motion, set_ramp};
 use crate::cameras::{self, Cut};
 use crate::changes::time;
@@ -384,7 +385,8 @@ struct SwitchArgs {
 struct TranscriptArgs {
     /// Empty for the main sequence.
     sequence_id: String,
-    /// Only for the times in a media file itself. Leave empty for the times on the timeline.
+    /// Only what is said in this file. Empty for everything. A file that is not in the sequence, or is
+    /// muted there, is read with its own times.
     asset_id: String,
 }
 
@@ -598,7 +600,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         tool(
             "get_transcript",
-            "What is said in a sequence and when, with times on the timeline. The first call can take a while.",
+            "What is said in a sequence, with times on the timeline. Each line is `from_ms (minutes:seconds): words` and lasts until the next one. With … at its end, the sentence goes on in the next line. The first call can take a while.",
             schema_of::<TranscriptArgs>(),
         ),
         tool(
@@ -637,6 +639,27 @@ pub fn overview(ws: &Workspace) -> Value {
     let project = &ws.project;
     let asset = |a: &Asset| {
         let mut asset = json!({
+/// Only where each line begins: models took the end of a line for its beginning.
+fn transcript_lines(times: &str, said: &[Segment]) -> Value {
+    const PAUSE: Ms = 2000;
+    let mut lines = Vec::new();
+    let mut add = |at: Ms, text: &str| lines.push(format!("{at} ({}): {text}", time(at)));
+    for (i, s) in said.iter().enumerate() {
+        let goes_on = if ends_sentence(&s.text) { "" } else { " …" };
+        add(s.start_ms, &format!("{}{goes_on}", s.text));
+        match said.get(i + 1) {
+            Some(next) if next.start_ms - s.end_ms < PAUSE => {}
+            Some(_) => add(s.end_ms, "(nobody speaks)"),
+            None => add(s.end_ms, "(end of the last line)"),
+        }
+    }
+    json!({
+        "times": times,
+        "lines": lines,
+        "note": "Only whole lines have a known time. Do not guess the time of a single word.",
+    })
+}
+
             "id": a.id, "name": a.name, "kind": a.kind, "duration_ms": a.duration_ms,
             "length": time(a.duration_ms), "width": a.width, "height": a.height, "has_audio": a.has_audio, "missing": a.missing,
         });
@@ -861,16 +884,23 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
         "get_transcript" => {
             ws.reload_if_changed()?;
             let args: TranscriptArgs = parse(args)?;
-            if args.asset_id.is_empty() {
-                let seq = ws.sequence(&args.sequence_id)?;
-                let said = smart::sequence_transcript(&ws.folder, &ws.project, seq)?;
-                return done(json!({"segments": said}));
+            let everything = args.asset_id.is_empty();
+            let chosen = if everything {
+                vec![]
+            } else {
+                vec![args.asset_id.clone()]
+            };
+            let seq = ws.sequence(&args.sequence_id)?;
+            let said = smart::sequence_transcript(&ws.folder, &ws.project, seq, &chosen)?;
+            if everything || !said.is_empty() {
+                return done(transcript_lines("on the timeline", &said));
             }
             let asset = ws
                 .project
                 .asset(&args.asset_id)
                 .ok_or_else(|| Error::Other(format!("asset not found: {}", args.asset_id)))?;
-            done(json!({"segments": smart::transcript(&ws.folder, asset)?}))
+            let said = smart::transcript(&ws.folder, asset)?;
+            done(transcript_lines("in the file, not on the timeline", &said))
         }
         "smart_edit" => {
             ws.smart_edit(&parse(args)?)?;

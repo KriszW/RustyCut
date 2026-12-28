@@ -11,9 +11,9 @@ description: Edits an event that several cameras or a separate microphone record
    the widest view. The clips are moved to where they sound the same. If one of them does not sound
    like the others, tell the user which one and stop.
    For one camera and a microphone, use `sync_sound` instead and mute the camera with `set_audio`.
-3. Decide on the cuts. Read who says what with `get_transcript` of the file with the best sound.
-   Times in a file are not times on the timeline: add `start_ms` of its clip and subtract its
-   `source_in_ms`.
+3. Decide on the cuts. Read who says what with `get_transcript` of the file with the best sound. If
+   the answer says that its times are not on the timeline, add `start_ms` of the clip and subtract
+   its `source_in_ms`.
    - Cut to a person shortly after they begin to speak, about 200 ms.
    - Stay for at least 2000 ms, and rarely longer than 15000 ms.
    - Go to the widest view at the beginning, at the end, and when people talk at the same time.

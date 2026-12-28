@@ -392,7 +392,8 @@ impl CaptionStyle {
     }
 }
 
-/// What is said during a clip, in timeline positions.
+/// What is said during a clip, in timeline positions. Of what goes on in the next clip, only the words
+/// that are heard in this one.
 fn spoken_during(clip: &Clip, transcript: &[Segment], words: usize) -> Vec<Segment> {
     let Some(media) = clip.media() else {
         return Vec::new();
@@ -400,17 +401,20 @@ fn spoken_during(clip: &Clip, transcript: &[Segment], words: usize) -> Vec<Segme
     let to_timeline =
         |ms: Ms| clip.start_ms + local_at(clip, (ms - media.source_in_ms) as f64).round() as Ms;
     captions(transcript, words)
-        .into_iter()
+        .iter()
         .filter_map(|c| {
-            let (start, end) = (to_timeline(c.start_ms), to_timeline(c.end_ms));
-            let middle = (start + end) / 2;
-            let inside = middle >= clip.start_ms && middle < clip.end_ms();
-            let start_ms = start.max(clip.start_ms);
-            let end_ms = end.min(clip.end_ms());
-            (inside && end_ms - start_ms >= 80).then_some(Segment {
+            let mut words = captions(std::slice::from_ref(c), 1);
+            words.retain(|w| {
+                let middle = to_timeline((w.start_ms + w.end_ms) / 2);
+                middle >= clip.start_ms && middle < clip.end_ms()
+            });
+            let start_ms = to_timeline(words.first()?.start_ms).max(clip.start_ms);
+            let end_ms = to_timeline(words.last()?.end_ms).min(clip.end_ms());
+            let words: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+            (end_ms - start_ms >= 80).then(|| Segment {
                 start_ms,
                 end_ms,
-                text: c.text,
+                text: words.join(" "),
             })
         })
         .collect()
@@ -483,18 +487,19 @@ fn speech(
     Ok(spoken)
 }
 
-/// What is said in a sequence, with times on its timeline.
+/// Short enough to say where something begins, and long enough to understand it.
+const WORDS_PER_LINE: usize = 16;
+
+/// What is said in a sequence, with times on its timeline. `asset_ids` as in [`CaptionOptions`].
 pub fn sequence_transcript(
     folder: &Folder,
     project: &Project,
     seq: &Sequence,
 ) -> Result<Vec<Segment>> {
-    // Short enough to say where something begins, and long enough to understand it.
-    const WORDS: usize = 12;
+    asset_ids: &[String],
     let model = require_model()?;
-    let mut said = speech(project, seq, &[], WORDS, |asset| {
-        let transcript = folder.analysis(asset, Some(&model))?.transcript;
-        Ok(transcript.unwrap_or_default())
+    let mut said = speech(project, seq, asset_ids, WORDS_PER_LINE, |asset| {
+        Ok(folder.analysis(asset, Some(&model))?.sentences())
     })?;
     said.sort_by_key(|s| s.start_ms);
     Ok(said)
@@ -552,7 +557,7 @@ pub fn transcript(folder: &Folder, asset: &Asset) -> Result<Vec<Segment>> {
         return other(format!("{} has no sound", asset.name));
     }
     let analysis = folder.analysis(asset, Some(&require_model()?))?;
-    Ok(analysis.transcript.unwrap_or_default())
+    Ok(captions(&analysis.sentences(), WORDS_PER_LINE))
 }
 
 fn require_model() -> Result<std::path::PathBuf> {
@@ -1177,3 +1182,6 @@ mod tests {
         assert_eq!(got, [(10_000, 10_500), (10_500, 11_000), (11_000, 11_500)]);
     }
 }
+        // The first word is not in the clip.
+        let line = &spoken_during(&clip, &said, 4)[0];
+        assert_eq!((line.start_ms, line.text.as_str()), (10_000, "bbb ccc ddd"));
