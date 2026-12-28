@@ -50,7 +50,7 @@ struct Params {
     // How many areas are hidden, and the smallest versions of brightness and colour that exist.
     hidden: vec4f,
     // Centre and half of the size in pixels of the source.
-    areas: array<vec4f, 64>,
+    areas: array<vec4f, 128>,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;

@@ -12,7 +12,7 @@ use crate::model::*;
 /// The shaders. They get one [`Params`] and up to six images.
 pub const SHADERS: &str = include_str!("gpu.wgsl");
 /// Bytes per set of parameters. Offsets have to be multiples of 256.
-pub const SLOT: usize = 1536;
+pub const SLOT: usize = 2560;
 /// Blurs are calculated with a smaller picture if they would need more pixels than this.
 const MAX_SIGMA: f64 = 8.0;
 

@@ -36,7 +36,7 @@ const MAX_TEXT: usize = 2_000;
 const MAX_MARKERS: usize = 2_000;
 const MAX_CURVE_POINTS: usize = 16;
 /// How many areas of a picture can be hidden at the same moment.
-pub(crate) const MAX_HIDDEN: usize = 64;
+pub(crate) const MAX_HIDDEN: usize = 128;
 const MAX_HIDDEN_POINTS: usize = 100_000;
 const MAX_DURATION: Ms = 24 * 60 * 60 * 1000;
 /// Container durations are rounded, so allow clips to run slightly past the reported end.
