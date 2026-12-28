@@ -206,9 +206,12 @@ pub fn plan_smart_edit(
         }
         if let Some(transcript) = piece.analysis.and_then(|a| a.transcript.as_ref()) {
             has_speech |= !transcript.is_empty();
-            let style = CaptionStyle::default_for(kind);
-            let spoken = spoken_during(&clip, transcript, style.words);
-            place_captions(&mut seq.tracks[1], spoken, &style);
+            // The transcript can be left over from something else.
+            if options.captions {
+                let style = CaptionStyle::default_for(kind);
+                let spoken = spoken_during(&clip, transcript, style.words);
+                place_captions(&mut seq.tracks[1], spoken, &style);
+            }
         }
         at += clip.duration_ms;
         seq.tracks[0].clips.push(clip);
@@ -1010,6 +1013,31 @@ mod tests {
             assert_eq!((c.end_ms() - 250) % 500, 0, "cut at {}", c.end_ms());
         }
         assert_eq!(seq.tracks[2].end_ms(), seq.tracks[0].end_ms());
+    }
+
+    #[test]
+    fn a_known_transcript_only_becomes_captions_if_they_are_wanted() {
+        let (a, music) = (asset("a", 10_000), asset("m", 60_000));
+        let mut an = sound(10, &[(0, 10, -20.0)]);
+        an.transcript = Some(vec![Segment {
+            start_ms: 1000,
+            end_ms: 4000,
+            text: "Hello and welcome".into(),
+        }]);
+        let silent = Analysis::default();
+        let edit = |captions| {
+            let options = SmartEditOptions {
+                captions,
+                ..Default::default()
+            };
+            let music = Some((&music, &silent));
+            plan_smart_edit(ProjectKind::Horizontal, &[(&a, Some(&an))], music, &options)
+        };
+        assert!(!edit(true).tracks[1].clips.is_empty());
+        let without = edit(false);
+        assert_eq!(without.tracks[1].clips, []);
+        // The music still makes room for the voice.
+        assert_eq!(without.tracks[2].clips[0].audio.volume, 0.2);
     }
 
     #[test]
