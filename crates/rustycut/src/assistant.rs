@@ -166,7 +166,7 @@ user asks for something else.\n\
 Times are milliseconds. Positions x and y are offsets from the centre as a fraction of the \
 canvas, so y 0.35 is near the bottom. Clips on one track cannot overlap; put overlays on a higher \
 track. Settings with their usual value are left out.\n\nProject: {}\n\n\
-Current sequence{only}: {}\n\nPlayhead: {} ms. Selected clip: {}.",
+Current sequence{only}: {}\n\nPlayhead: {} ms. Selected clip: {}.{}",
         workspace::overview(&scratch),
         workspace::describe(seq, range),
         request.playhead_ms,
@@ -175,6 +175,7 @@ Current sequence{only}: {}\n\nPlayhead: {} ms. Selected clip: {}.",
         } else {
             &request.clip_id
         },
+        times_in(message),
     );
     let mut message = message.to_string();
     if let Some(skill) = available.iter().find(|s| Some(&s.name) == skill.as_ref()) {
@@ -266,6 +267,61 @@ said in it. If an answer needs more than that, say so instead of guessing.",
         needs_speech_model,
         command: (!edits.is_empty() && !same).then(|| Command::batch("Assistant", edits)),
     })
+}
+
+/// The times in a request in milliseconds, because small models get even easy ones wrong.
+fn times_in(request: &str) -> String {
+    let words = request.split(|c: char| c.is_whitespace() || "-–—".contains(c));
+    let words = words.map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()));
+    let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+    let mut times = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        let (number, mut unit) =
+            word.split_at(word.find(char::is_alphabetic).unwrap_or(word.len()));
+        let mut said = word.to_string();
+        if unit.is_empty() && !number.contains(':') {
+            unit = words.get(i + 1).copied().unwrap_or_default();
+            said = format!("{word} {unit}");
+        }
+        let ms = if number.contains(':') {
+            on_the_clock(number)
+        } else {
+            let number = number.replace(',', ".").parse::<f64>().ok();
+            number.zip(unit_ms(unit)).map(|(n, unit)| n * unit)
+        };
+        if let Some(ms) = ms {
+            times.push(format!("{said} = {} ms", ms.round()));
+        }
+    }
+    if times.is_empty() {
+        return String::new();
+    }
+    format!("\n\nTimes in the user's request: {}.", times.join(", "))
+}
+
+/// Times like 1:05 or 1:05.5, but not the formats of a video.
+fn on_the_clock(text: &str) -> Option<f64> {
+    let (minutes, seconds) = text.split_once(':')?;
+    let two_digits = seconds.split('.').next()?.len() == 2;
+    let (minutes, seconds): (u32, f64) = (minutes.parse().ok()?, seconds.parse().ok()?);
+    let is_time = two_digits && seconds < 60.0 && text != "9:16";
+    is_time.then_some(minutes as f64 * 60_000.0 + seconds * 1000.0)
+}
+
+fn unit_ms(word: &str) -> Option<f64> {
+    let word = word.to_lowercase();
+    let starts = |with: &[&str]| with.iter().any(|w| word.starts_with(w));
+    if ["s", "sec", "secs", "sek", "mp"].contains(&word.as_str())
+        || starts(&["second", "sekund", "segund", "másodperc"])
+    {
+        Some(1000.0)
+    } else if ["min", "mins"].contains(&word.as_str())
+        || starts(&["minut", "perc"]) && !starts(&["percent"])
+    {
+        Some(60_000.0)
+    } else {
+        None
+    }
 }
 
 /// A request that is being worked on.
@@ -831,4 +887,35 @@ fn forget_pictures(messages: &mut [Value]) -> bool {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_in_a_request_are_converted() {
+        let times = |request| {
+            let text = times_in(request);
+            let list = text.strip_prefix("\n\nTimes in the user's request: ");
+            list.unwrap_or_default().trim_end_matches('.').to_string()
+        };
+        assert_eq!(
+            times("Cut off everything after 20 seconds."),
+            "20 seconds = 20000 ms"
+        );
+        assert_eq!(
+            times("a 1.5s title from 0:05-1:10.5, 20 másodperctől"),
+            "1.5s = 1500 ms, 0:05 = 5000 ms, 1:10.5 = 70500 ms, 20 másodperctől = 20000 ms"
+        );
+        assert_eq!(times("the first 2 minutes"), "2 minutes = 120000 ms");
+        for none in [
+            "Make it 9:16 or 16:9",
+            "80 percent bigger",
+            "add 3 songs",
+            "",
+        ] {
+            assert_eq!(times(none), "", "{none}");
+        }
+    }
 }
