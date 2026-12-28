@@ -719,6 +719,36 @@ fn clip_in_place(clip: &mut Value) {
     clip.insert("content".into(), Value::Object(content));
 }
 
+/// The settings that an edit does not change. Who wants something bigger has to know how big it is.
+fn already_so(project: &Project, edits: &[Value]) -> serde_json::Map<String, Value> {
+    let mut same = serde_json::Map::new();
+    for edit in edits {
+        let clip = edit["clip_id"]
+            .as_str()
+            .and_then(|id| project.find_clip(id));
+        let (Some((_, _, clip)), Some(patch)) = (clip, edit["patch"].as_object()) else {
+            continue;
+        };
+        let now = match edit["op"].as_str() {
+            Some("set_transform") => json!(clip.transform),
+            Some("set_effects") => json!(clip.effects),
+            Some("set_audio") => json!(clip.audio),
+            _ => json!(clip.content),
+        };
+        for (field, wanted) in patch {
+            // 144 and 144.0 are not the same in JSON.
+            let is_same = match (wanted.as_f64(), now[field].as_f64()) {
+                (Some(a), Some(b)) => a == b,
+                _ => *wanted == now[field],
+            };
+            if is_same {
+                same.insert(field.clone(), wanted.clone());
+            }
+        }
+    }
+    same
+}
+
 fn has(schema: &Value, field: &str) -> bool {
     schema["properties"].get(field).is_some()
 }
@@ -1136,19 +1166,23 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 return done(result);
             }
             o.insert("op".into(), json!(name));
+            ws.reload_if_changed()?;
             let mut edits = in_place(args);
+            let same = already_so(&ws.project, &edits);
             let args = match edits.len() {
                 1 => edits.remove(0),
                 _ => json!({"op": "batch", "commands": edits}),
             };
             let mut command: Command = serde_json::from_value(args)
                 .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
-            ws.reload_if_changed()?;
             let mut widths = TextWidths::default();
             widths.check(&ws.project, &mut command);
             let mut result = json!({"applied": name, "new_ids": new_ids(&ws.apply(command)?)});
             if let Some(note) = widths.note() {
                 result["note"] = json!(note);
+            }
+            if !same.is_empty() {
+                result["these_were_already_so"] = Value::Object(same);
             }
             done(result)
         }
@@ -1244,8 +1278,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(dir.path(), "Misplaced", ProjectKind::Vertical).unwrap();
         let track = ws.project().sequences[0].tracks[0].id.clone();
+        let mut same = Vec::new();
         let mut run = |name: &str, args: Value| {
-            let error = call(&mut ws, name, args).err().map(|e| e.to_string());
+            let error = match call(&mut ws, name, args) {
+                Ok(ToolOutput::Json(answer)) => {
+                    same.push(answer["these_were_already_so"].clone());
+                    None
+                }
+                Ok(_) => panic!("a picture"),
+                Err(e) => Some(e.to_string()),
+            };
             let found = |id| ws.project().find_clip(id).map(|(_, _, clip)| clip);
             let clips = [found("a"), found("b")].into_iter().flatten();
             let look = clips.map(|clip| {
@@ -1275,6 +1317,9 @@ mod tests {
         let (look, error) = run("set_text", set(json!({"size": 50.0, "wibble": 1})));
         assert_eq!(look, added);
         assert!(error.unwrap().contains("wibble"));
+        run("set_text", set(json!({"size": 96, "y": 0.3})));
+        assert_eq!(same.pop(), Some(json!({"size": 96})));
+        assert!(same.iter().all(Value::is_null), "{same:?}");
     }
 
     #[test]
