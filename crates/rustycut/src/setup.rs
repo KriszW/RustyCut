@@ -283,7 +283,8 @@ impl Ollama {
         let new = json!({
             "model": prepared,
             "from": model,
-            "parameters": {"num_ctx": CONTEXT},
+            // The usual temperature is made for stories. With it, models get times wrong.
+            "parameters": {"num_ctx": CONTEXT, "temperature": 0.3},
             "stream": false,
         });
         self.ask("create", Some(new), &job.cancel)?;
