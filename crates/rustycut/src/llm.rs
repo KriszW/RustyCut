@@ -54,19 +54,21 @@ impl LlmConfig {
 
     fn ask(&self, agent: &ureq::Agent, body: &Value) -> Result<Value> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let send = || match self.authorized(agent.post(&url)).send_json(body) {
+        let send = |body: &Value| match self.authorized(agent.post(&url)).send_json(body) {
             Err(ureq::Error::Timeout(ureq::Timeout::Global)) => other(format!(
                 "the language model did not finish within {} minutes. A smaller one is faster",
                 PATIENCE.as_secs() / 60
             )),
             sent => sent.map_err(|e| net::unreachable(&self.base_url, e)),
         };
-        let mut response = send()?;
+        let mut response = send(body)?;
         for _ in 0..2 {
-            // Ollama does this when the model wrote a tool call that is not valid. The next answer is
-            // usually better.
+            // Ollama does this when the model wrote a tool call that is not valid. With the temperature
+            // of a careful model, it would write the same again.
             if response.status().is_server_error() {
-                response = send()?;
+                let mut freer = body.clone();
+                freer["temperature"] = json!(1);
+                response = send(&freer)?;
             }
         }
         let message = self.read(response)?["choices"][0]["message"].take();
