@@ -62,14 +62,25 @@ impl LlmConfig {
             sent => sent.map_err(|e| net::unreachable(&self.base_url, e)),
         };
         let mut response = send(body)?;
+        let mut again = body.clone();
         for _ in 0..2 {
-            // Ollama does this when the model wrote a tool call that is not valid. With the temperature
-            // of a careful model, it would write the same again.
-            if response.status().is_server_error() {
-                let mut freer = body.clone();
-                freer["temperature"] = json!(1);
-                response = send(&freer)?;
+            if !response.status().is_server_error() {
+                break;
             }
+            // Ollama does this when the model wrote a tool call that is not valid. If it does not know
+            // about it, it often writes the same again.
+            if let (Err(e), Some(messages)) =
+                (self.read(response), again["messages"].as_array_mut())
+                && ["JSON", "invalid character"]
+                    .iter()
+                    .any(|w| e.to_string().contains(w))
+            {
+                let hint = "Your last tool call was not valid JSON, so nothing was done. Most often a \
+closing bracket is missing. Send it again, with every bracket closed.";
+                messages.push(json!({"role": "user", "content": hint}));
+            }
+            again["temperature"] = json!(1);
+            response = send(&again)?;
         }
         let message = self.read(response)?["choices"][0]["message"].take();
         if message.is_object() {

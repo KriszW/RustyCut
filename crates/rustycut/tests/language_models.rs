@@ -194,6 +194,29 @@ fn ollama(slow: bool) -> (Ollama, Arc<Mutex<Vec<Value>>>) {
 }
 
 #[test]
+fn a_model_is_told_that_its_tool_call_was_broken() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let address = server(move |_, body, _| {
+        let mut asked = log.lock().unwrap();
+        asked.push(body);
+        match asked.len() {
+            1 => (500, r#"{"error": "unexpected end of JSON input"}"#.into()),
+            2 => (503, r#"{"error": "busy"}"#.into()),
+            _ => ok(),
+        }
+    });
+    let messages = [json!({"role": "user", "content": "add a title"})];
+    let answer = config(address).chat(&messages, &[], &Cancel::default());
+    assert_eq!(answer.unwrap()["content"], "ok");
+    let asked = asked.lock().unwrap();
+    let count = |i: usize| asked[i]["messages"].as_array().unwrap().len();
+    assert_eq!([count(0), count(1), count(2)], [1, 2, 2]);
+    let hint = asked[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(hint.contains("not valid JSON"), "{hint}");
+}
+
+#[test]
 fn models_of_this_computer_are_offered_if_they_can_edit() {
     let (ollama, _) = ollama(false);
     let models = ollama.models().unwrap();
