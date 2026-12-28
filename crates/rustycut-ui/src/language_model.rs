@@ -471,8 +471,11 @@ fn complete(address: &str) -> String {
         return address.into();
     }
     let host = address.split(['/', ':']).next().unwrap_or_default();
+    // Containers call their computer host.docker.internal.
     let is_at_home = !host.contains('.')
-        || host.ends_with(".local")
+        || [".local", ".internal", ".lan", ".home.arpa"]
+            .iter()
+            .any(|end| host.ends_with(end))
         || host.chars().all(|c| c.is_ascii_digit() || c == '.');
     let scheme = if is_at_home { "http" } else { "https" };
     format!("{scheme}://{address}")
