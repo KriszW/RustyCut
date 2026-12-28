@@ -177,7 +177,9 @@ fn ollama(slow: bool) -> (Ollama, Arc<Mutex<Vec<Value>>>) {
                     }
                 }
                 *there = true;
-                let _ = writeln!(stream, "{}", json!({"status": "success"}));
+                for status in ["verifying sha256 digest", "success"] {
+                    let _ = writeln!(stream, "{}", json!({ "status": status }));
+                }
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 (200, String::new())
             }
@@ -218,6 +220,7 @@ fn a_model_is_downloaded_and_remembers_enough() {
         Report::Step("Downloading qwen3-vl:8b-instruct (6.2 GB)".into())
     );
     assert_eq!(reports[2], Report::Progress(0.5));
+    assert_eq!(reports[4], Report::Step("Checking the download".into()));
     let new = created.lock().unwrap()[0].clone();
     assert_eq!(new["from"], "qwen3-vl:8b-instruct");
     assert_eq!(new["parameters"]["num_ctx"], 24576);

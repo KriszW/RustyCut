@@ -3,6 +3,8 @@
 use crate::media::Cancel;
 use serde::Serialize;
 use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,5 +46,41 @@ impl Job {
         if let Some(listener) = &self.listener {
             listener(Report::Progress(share));
         }
+    }
+
+    /// Does something of which nobody knows how long it takes, and explains it if it takes long.
+    pub(crate) fn explain<T>(&self, after: Duration, why: &str, work: impl FnOnce() -> T) -> T {
+        std::thread::scope(|scope| {
+            let (working, end) = channel::<()>();
+            scope.spawn(move || {
+                if end.recv_timeout(after) == Err(RecvTimeoutError::Timeout) {
+                    self.step(why);
+                }
+            });
+            // The other thread ends as soon as this is dropped, even if the work panics.
+            let _working = working;
+            work()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn only_slow_work_is_explained() {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let listener = heard.clone();
+        let job = Job::new(move |report| listener.lock().unwrap().push(report));
+        assert_eq!(job.explain(Duration::from_secs(60), "slow", || 1), 1);
+        assert_eq!(*heard.lock().unwrap(), []);
+        job.explain(Duration::ZERO, "slow", || {
+            while heard.lock().unwrap().is_empty() {
+                std::thread::yield_now();
+            }
+        });
+        assert_eq!(*heard.lock().unwrap(), [Report::Step("slow".into())]);
     }
 }

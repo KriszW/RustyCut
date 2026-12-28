@@ -134,6 +134,8 @@ pub struct LocalModel {
 
 /// Free models that were tried with RustyCut, for people who have none yet.
 const RECOMMENDED: [(&str, f32); 1] = [("qwen3-vl:8b-instruct", 6.2)];
+/// Usually a model starts within half a minute.
+const SLOW_START: Duration = Duration::from_secs(45);
 /// Models that are prepared for RustyCut get this in front of their name.
 const PREPARED: &str = "rustycut/";
 
@@ -162,7 +164,8 @@ pub fn use_local_model(program: Program, model: &str, job: &Job) -> Result<LlmCo
     };
     job.step("Starting the language model");
     job.progress(0.0);
-    assistant::check(&config, &job.cancel)
+    let why = "Still starting. Another program, such as a game, may be using the graphics card.";
+    job.explain(SLOW_START, why, || assistant::check(&config, &job.cancel))
 }
 
 /// Where the programs of this computer can be reached. Containers have an own name for it.
@@ -313,8 +316,14 @@ impl Ollama {
                 if let Some(e) = news["error"].as_str() {
                     return other(format!("Ollama cannot download {model}: {e}"));
                 }
-                if news["status"] == "success" {
-                    return Ok(());
+                match news["status"].as_str() {
+                    Some("success") => return Ok(()),
+                    // Takes a while for so many gigabytes and has no numbers.
+                    Some(status) if status.starts_with("verifying") => {
+                        listener.step("Checking the download");
+                        listener.progress(0.0);
+                    }
+                    _ => {}
                 }
                 if let (Some(part), Some(total)) = (news["digest"].as_str(), news["total"].as_f64())
                 {
