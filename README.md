@@ -24,7 +24,7 @@ An AI-assisted video editor for desktop, web and phone, with a server you host y
 | **Motion** | Keyframes for position, scale, rotation, opacity, volume, speed and all colours with 6 kinds of movement; clips that follow a moving object; 13 ways to enter and leave; ready-made zooms, pans, pulse and shake |
 | **Text** | 8 fonts, outline, shadow, box, spacing; typed, fading, rising and spoken words; highlight for the word that is being said; automatic captions in 5 styles; 9 shapes |
 | **Sound** | Volume, fades, detaching from video, voice recording, noise removal, clear voice, even loudness, music that gets quiet under speech |
-| **Clip tools** | Speed, speed changes within a clip, reverse, freeze frame, stabilise, smooth slow motion, remove silences, split at scenes, mark beats, blurred background, follow the speaker |
+| **Clip tools** | Speed, speed changes within a clip, reverse, freeze frame, stabilise, smooth slow motion, remove silences, split at scenes, mark beats, blurred background, follow the speaker, hide faces and other things |
 | **Several cameras** | Matches recordings by their sound, also those of a separate microphone; all cameras next to each other; switching by click or key, also while playing |
 | **Export** | MP4, WebM, GIF, MP3 and WAV, from 480p to 4K and 15 to 60 frames per second |
 
@@ -48,9 +48,13 @@ Some things are not obvious at first:
 
 - **One look for everything:** *Text → Adjustment layer* adds a clip that changes the colours of
   everything underneath it.
-- **Looks from other programs:** add a `.cube` file like a video, then choose it under *Look ? LUT*.
-- **Hide a face that moves:** add an adjustment layer with blur and a mask, place it on the face, press
-  *Follow an object* and draw a box around the face. Check the whole video before you publish it.
+- **Looks from other programs:** add a `.cube` file like a video, then choose it under *Look → LUT*.
+- **Hide faces:** select a video or picture and press *Hide all faces*, or *Hide something* and draw a box
+  around one person, a number plate or a screen. It stays hidden wherever the file is used, also when
+  you cut, zoom or reverse it. Watch the whole video before you publish it: a face from the side or far
+  away can be missed.
+- **From 16:9 to 9:16:** *Auto → Make vertical version* turns an edit into a second one for Shorts, Reels and
+  TikTok. The picture follows the person who speaks, and long texts get more lines.
 - **Several cameras:** put one clip of each on the timeline, select all of them and press *Multi-camera*.
   Then click the camera that should be visible, or press its number.
 
