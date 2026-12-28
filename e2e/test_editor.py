@@ -77,6 +77,18 @@ def cameras(tmp_path_factory: pytest.TempPathFactory) -> list[Path]:
     return files
 
 
+@pytest.fixture(scope="module")
+def people(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Two people. The one on the left moves to the right."""
+    face = Path(__file__).parents[1] / "crates" / "rustycut" / "tests" / "face.jpg"
+    file = tmp_path_factory.mktemp("media") / "people.mp4"
+    both = "[0:v]split[a][b];[1:v][a]overlay=x=60+100*t:y=80[c];[c][b]overlay=x=960:y=200"
+    command = ["ffmpeg", "-v", "error", "-loop", "1", "-framerate", "30", "-i", str(face)]
+    command += ["-f", "lavfi", "-i", "color=gray:s=1280x720:r=30", "-filter_complex", both]
+    subprocess.run([*command, "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(file)], check=True)
+    return file
+
+
 @pytest.fixture
 def model():
     """Pretends to be a language model. Without prepared answers it thinks forever."""
@@ -559,6 +571,69 @@ def test_cameras_looks_and_followed_objects(browser: Browser, cameras: list[Path
     expect(page.locator(".is-drawn").first).to_be_attached()
     if folder := os.environ.get("RUSTYCUT_E2E_SHOTS"):
         page.screenshot(path=Path(folder) / "cameras.png")
+    assert errors == []
+
+
+def test_faces_are_hidden_and_a_vertical_version_is_made(browser: Browser, people: Path):
+    page, errors = open_page(browser)
+    sign_in(page)
+    page.get_by_role("button", name="New project").click()
+    page.get_by_label("Name").fill("Interview")
+    page.get_by_text("16:9 for YouTube").click()
+    page.get_by_role("button", name="Create").click()
+    with page.expect_file_chooser() as chooser:
+        page.get_by_role("button", name="Add files").click()
+    chooser.value.set_files(people)
+    page.get_by_role("button", name="people.mp4").click()
+    expect(page.locator(".clip")).to_have_count(1)
+
+    # Both faces are found, and the preview draws the blur.
+    page.get_by_role("button", name="Hide all faces").click()
+    expect(page.get_by_text("Hide all faces: done")).to_be_visible(timeout=120_000)
+    hidden = page.locator(".hidden-areas li")
+    expect(hidden).to_have_text(["FaceShow again", "Face 2Show again"])
+    expect(page.locator(".is-drawn")).to_be_attached()
+    shots = os.environ.get("RUSTYCUT_E2E_SHOTS")
+    if shots:
+        page.screenshot(path=Path(shots) / "faces.png")
+
+    # The list shows on the picture which one is meant.
+    stage = page.locator(".overlay").bounding_box()
+    assert stage
+    places = []
+    for area in hidden.all():
+        area.hover()
+        box = page.locator(".pointed-area").bounding_box()
+        assert box
+        places.append((box["x"] + box["width"] / 2 - stage["x"]) / stage["width"])
+    assert min(places) < 0.3 and max(places) > 0.7
+    hidden.nth(places.index(max(places))).get_by_role("button").click()
+    expect(hidden).to_have_count(1)
+
+    # Anything else is chosen with a box.
+    page.get_by_role("button", name="Hide something").click()
+    expect(page.get_by_text("Draw a box around")).to_be_visible()
+    drag(page, stage["x"] + stage["width"] * 0.77, stage["y"] + stage["height"] * 0.3, 60, 60)
+    expect(page.get_by_text("Hide something: done")).to_be_visible(timeout=60_000)
+    expect(hidden).to_have_count(2)
+    expect(hidden.last).to_contain_text("Object")
+    page.get_by_role("button", name="Show everything again (2)").click()
+    expect(hidden).to_have_count(0)
+    page.get_by_role("button", name="Undo").click()
+    expect(hidden).to_have_count(2)
+
+    # The vertical version is opened, and the original is still there.
+    page.get_by_role("button", name="Auto", exact=True).click()
+    page.get_by_role("button", name="Make vertical version").click()
+    expect(page.get_by_text("Vertical version: done")).to_be_visible(timeout=120_000)
+    stage = page.locator(".overlay").bounding_box()
+    assert stage and stage["height"] > stage["width"] * 1.7
+    expect(page.get_by_role("button", name="Make vertical version")).to_have_count(0)
+    names = page.get_by_label("Sequence", exact=True).locator("option")
+    expect(names).to_have_text(["Main", "Main (vertical)"])
+    if shots:
+        page.locator(".clip").click()
+        page.screenshot(path=Path(shots) / "vertical.png")
     assert errors == []
 
 
