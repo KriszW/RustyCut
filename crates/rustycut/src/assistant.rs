@@ -222,10 +222,15 @@ said in it. If an answer needs more than that, say so instead of guessing.",
         Err(Error::Cancelled) => return Err(Error::Cancelled),
         Err(e) if talk.ws.log().is_empty() => return Err(e),
         // Minutes of work would be lost.
-        Err(e) => (
-            format!("This is not finished yet: {e}. What is done so far is in the video."),
-            true,
-        ),
+        Err(e) => {
+            let mut reason = e.to_string();
+            if !reason.ends_with(['.', '?', '!']) {
+                reason.push('.');
+            }
+            let reply =
+                format!("This is not finished yet: {reason} What is done so far is in the video.");
+            (reply, true)
+        }
     };
     let Talk {
         mut ws,

@@ -229,7 +229,7 @@ fn what_was_done_before_a_problem_is_kept() {
     let (config, _requests) = fake_llm(vec![
         call("use_skill", json!({"name": "house-style"})),
         call("add_clip", json!({"track_id": track, "clip": clip})),
-        json!({"error": "out of memory"}),
+        json!({"error": "out of memory. Is it too big?"}),
     ]);
     let (sender, reports) = channel();
     ws.folder.job = Job::new(move |report| {
@@ -239,7 +239,8 @@ fn what_was_done_before_a_problem_is_kept() {
     });
     let answer = assistant::run(&ws, &config, &ask("add a title")).unwrap();
     assert!(answer.unfinished && answer.command.is_some());
-    assert!(answer.reply.contains("out of memory"), "{}", answer.reply);
+    let reply = &answer.reply;
+    assert!(reply.contains("too big? What is done"), "{reply}");
     assert_eq!(answer.changes, ["Added the text “Hi”"]);
     assert_eq!(answer.steps.len(), 4);
     let steps: Vec<String> = reports.try_iter().collect();
