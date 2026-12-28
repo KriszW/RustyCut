@@ -15,10 +15,9 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 /// Pictures per second that are looked at. Fewer would miss the movement of the mouth.
 const RATE: usize = 10;
-const STEP_MS: f64 = 1000.0 / RATE as f64;
-/// Width of the pictures that are searched.
-const WIDTH: usize = 640;
-const MIN_SCORE: f32 = 0.6;
+pub(crate) const STEP_MS: f64 = 1000.0 / RATE as f64;
+/// From this score on, a face is surely one.
+pub(crate) const MIN_SCORE: f32 = 0.6;
 const MOST_THREADS: usize = 8;
 /// A face that was gone for this many pictures is somebody new.
 const LOST_AFTER: usize = RATE;
@@ -43,28 +42,43 @@ const BEFORE_CUT_MS: f64 = 5.0;
 const PATCH: (usize, usize) = (16, 8);
 type Patch = [f32; PATCH.0 * PATCH.1];
 
+/// How exactly faces are searched.
+pub(crate) struct Search {
+    /// Width of the pictures.
+    pub width: usize,
+    /// Faces with a lower score are left out.
+    pub score: f32,
+}
+
+/// Enough for the people that a video is about.
+const FOLLOWING: Search = Search {
+    width: 640,
+    score: MIN_SCORE,
+};
+
 #[derive(Clone)]
-struct Face {
-    /// Centre as a fraction of the width of the video.
-    x: f64,
-    y: f64,
-    width: f64,
+pub(crate) struct Face {
+    place: Sighting,
     mouth: Patch,
     eyes: Patch,
 }
 
 /// One face over time.
 #[derive(Clone, Default)]
-struct Track {
-    first: usize,
+pub(crate) struct Track {
+    pub first: usize,
     /// For every picture since the first. Missing while the face was not found.
-    seen: Vec<Option<Sighting>>,
+    pub seen: Vec<Option<Sighting>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Sighting {
-    x: f64,
-    width: f64,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sighting {
+    /// The centre and the size as fractions of the width of the video, also those from top to bottom.
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub score: f32,
     /// How much the mouth moved since the last picture.
     talk: f64,
 }
@@ -74,11 +88,11 @@ impl Track {
         *self.seen.get(n.checked_sub(self.first)?)?
     }
 
-    fn sightings(&self) -> impl Iterator<Item = Sighting> {
+    pub fn sightings(&self) -> impl Iterator<Item = Sighting> {
         self.seen.iter().flatten().copied()
     }
 
-    fn size(&self) -> f64 {
+    pub fn size(&self) -> f64 {
         median(self.sightings().map(|s| s.width).collect())
     }
 
@@ -128,7 +142,7 @@ pub fn follow(
         start: media.source_in_ms,
         end: media.source_in_ms + played(clip, clip.duration_ms as f64).round() as Ms,
     };
-    let pictures = watch(source, asset, span, cancel, progress)?;
+    let pictures = watch(source, asset, span, &FOLLOWING, cancel, progress)?;
     let count = pictures.len();
     let picture_at = |ms: Ms| ((ms - span.start) as f64 / STEP_MS).ceil() as usize;
     let inside = |&&c: &&Ms| c > span.start && c < span.end;
@@ -199,16 +213,18 @@ pub fn follow(
 /// Numbered pictures that nobody has looked at yet.
 type Waiting = Arc<Mutex<mpsc::Receiver<(usize, Vec<u8>)>>>;
 
-/// Finds the faces in a part of a video.
-fn watch(
+/// Finds the faces in a part of a video, [`STEP_MS`] apart.
+pub(crate) fn watch(
     source: &Path,
     asset: &Asset,
     span: Span,
+    search: &Search,
     cancel: &Cancel,
     mut progress: impl FnMut(f64),
 ) -> Result<Vec<Vec<Face>>> {
     let ratio = asset.height as f64 / asset.width.max(1) as f64;
-    let height = ((WIDTH as f64 * ratio / 2.0).round() as usize * 2).max(2);
+    let width = search.width;
+    let height = ((width as f64 * ratio / 2.0).round() as usize * 2).max(2);
     let total = (span.duration() as f64 / STEP_MS).ceil().max(1.0);
     let mut c = media::ffmpeg();
     c.args(["-ss", &media::seconds(span.start)])
@@ -216,10 +232,10 @@ fn watch(
         .args(media::input(source))
         .args(["-an", "-vf"])
         .arg(format!(
-            "fps={RATE}:start_time=0,scale={WIDTH}:{height}:flags=area,format=rgb24"
+            "fps={RATE}:start_time=0:round=up,scale={width}:{height}:flags=area,format=rgb24"
         ))
         .args(["-f", "rawvideo", "pipe:1"]);
-    let size = WIDTH * height * 3;
+    let size = width * height * 3;
     let threads =
         std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, MOST_THREADS));
     let (send, waiting) = mpsc::sync_channel::<(usize, Vec<u8>)>(threads * 2);
@@ -236,7 +252,10 @@ fn watch(
                 let Ok((n, picture)) = next else {
                     return Ok(found);
                 };
-                found.push((n, faces(&mut detector, &picture, height)?));
+                found.push((
+                    n,
+                    faces(&mut detector, &picture, (width, height), search.score)?,
+                ));
             }
         };
         let workers: Vec<_> = (0..threads)
@@ -291,11 +310,17 @@ pub fn faces_in(picture: &[u8], width: usize, height: usize) -> Vec<[f64; 4]> {
         .collect()
 }
 
-fn faces(detector: &mut Detector, picture: &[u8], height: usize) -> Result<Vec<Face>> {
+fn faces(
+    detector: &mut Detector,
+    picture: &[u8],
+    (width, height): (usize, usize),
+    least: f32,
+) -> Result<Vec<Face>> {
     let found = detector
-        .detect_rgb(picture, WIDTH, height, WIDTH * 3)
+        .detect_rgb(picture, width, height, width * 3)
         .map_err(|e| media::Error::Other(format!("cannot look for faces: {e}")))?;
-    let faces = found.faces().iter().filter(|f| f.score >= MIN_SCORE);
+    let faces = found.faces().iter().filter(|f| f.score >= least);
+    let share = |v: f64| v / width as f64;
     Ok(faces
         .map(|f| {
             // Both eyes, the nose and the corners of the mouth, as x and y.
@@ -304,28 +329,38 @@ fn faces(detector: &mut Detector, picture: &[u8], height: usize) -> Result<Vec<F
             let size = f.width as f64;
             let middle = |a: f32, b: f32| (a + b) as f64 / 2.0;
             Face {
-                x: (f.x as f64 + size / 2.0) / WIDTH as f64,
-                y: (f.y as f64 + f.height as f64 / 2.0) / WIDTH as f64,
-                width: size / WIDTH as f64,
+                place: Sighting {
+                    x: share(f.x as f64 + size / 2.0),
+                    y: share(f.y as f64 + f.height as f64 / 2.0),
+                    width: share(size),
+                    height: share(f.height as f64),
+                    score: f.score,
+                    talk: 0.0,
+                },
                 // The lower lip and the chin move the most.
                 mouth: patch(
                     picture,
-                    height,
+                    (width, height),
                     (middle(mx1, mx2), middle(my1, my2) + size * 0.06),
                     size,
                 ),
-                eyes: patch(picture, height, (middle(ex1, ex2), middle(ey1, ey2)), size),
+                eyes: patch(
+                    picture,
+                    (width, height),
+                    (middle(ex1, ex2), middle(ey1, ey2)),
+                    size,
+                ),
             }
         })
         .collect())
 }
 
 /// A grey copy of the area around a point of a face, always with the same number of pixels.
-fn patch(picture: &[u8], height: usize, center: (f64, f64), face: f64) -> Patch {
+fn patch(picture: &[u8], (width, height): (usize, usize), center: (f64, f64), face: f64) -> Patch {
     let (columns, rows) = PATCH;
     let size = (face * 0.55, face * 0.32);
     let grey = |x: usize, y: usize| {
-        let i = (y.min(height - 1) * WIDTH + x.min(WIDTH - 1)) * 3;
+        let i = (y.min(height - 1) * width + x.min(width - 1)) * 3;
         let [r, g, b] = [picture[i], picture[i + 1], picture[i + 2]].map(f32::from);
         0.3 * r + 0.59 * g + 0.11 * b
     };
@@ -351,8 +386,19 @@ fn difference(a: &Patch, b: &Patch) -> f64 {
     sum as f64 / a.len() as f64
 }
 
-/// Follows the faces of one shot from picture to picture.
+/// The people that one shot is about.
 fn tracks(pictures: &[Vec<Face>]) -> Vec<Track> {
+    let mut tracks = connect(pictures, LOST_AFTER);
+    let needed = SHORTEST.min(pictures.len().div_ceil(2));
+    tracks.retain(|t| t.sightings().count() >= needed);
+    let largest = tracks.iter().map(Track::size).fold(0.0, f64::max);
+    tracks.retain(|t| t.size() >= largest * BACKGROUND);
+    tracks
+}
+
+/// Follows the faces of one shot from picture to picture. A face that was gone for more than
+/// `lost_after` pictures is somebody new.
+pub(crate) fn connect(pictures: &[Vec<Face>], lost_after: usize) -> Vec<Track> {
     struct Open {
         track: Track,
         last: Face,
@@ -363,10 +409,11 @@ fn tracks(pictures: &[Vec<Face>]) -> Vec<Track> {
         let mut pairs = Vec::new();
         for (i, face) in faces.iter().enumerate() {
             for (j, open) in all.iter().enumerate() {
-                let size = face.width.max(open.last.width);
-                let distance = (face.x - open.last.x).hypot(face.y - open.last.y) / size;
-                let ratio = face.width / open.last.width;
-                if n - open.last_at <= LOST_AFTER && distance < 0.8 && (0.5..2.0).contains(&ratio) {
+                let (now, last) = (face.place, open.last.place);
+                let size = now.width.max(last.width);
+                let distance = (now.x - last.x).hypot(now.y - last.y) / size;
+                let ratio = now.width / last.width;
+                if n - open.last_at <= lost_after && distance < 0.8 && (0.5..2.0).contains(&ratio) {
                     pairs.push((distance, i, j));
                 }
             }
@@ -381,11 +428,7 @@ fn tracks(pictures: &[Vec<Face>]) -> Vec<Track> {
             }
         }
         for (face, owner) in faces.iter().zip(owner) {
-            let mut sighting = Sighting {
-                x: face.x,
-                width: face.width,
-                talk: 0.0,
-            };
+            let mut sighting = face.place;
             let Some(open) = owner.map(|j| &mut all[j]) else {
                 all.push(Open {
                     track: Track {
@@ -409,12 +452,7 @@ fn tracks(pictures: &[Vec<Face>]) -> Vec<Track> {
             open.last_at = n;
         }
     }
-    let mut tracks: Vec<Track> = all.into_iter().map(|o| o.track).collect();
-    let needed = SHORTEST.min(pictures.len().div_ceil(2));
-    tracks.retain(|t| t.sightings().count() >= needed);
-    let largest = tracks.iter().map(Track::size).fold(0.0, f64::max);
-    tracks.retain(|t| t.size() >= largest * BACKGROUND);
-    tracks
+    all.into_iter().map(|o| o.track).collect()
 }
 
 /// Where the middle of the picture should be. `at` counts pictures at first.
@@ -575,6 +613,7 @@ mod tests {
             x: x(n),
             width: 0.1,
             talk: if talks.contains(&n) { 6.0 } else { 0.4 },
+            ..Default::default()
         };
         Track {
             first: 0,
@@ -631,9 +670,12 @@ mod tests {
     #[test]
     fn faces_are_told_apart_and_noise_is_dropped() {
         let face = |x: f64, width: f64, mouth: f32| Face {
-            x,
-            y: 0.3,
-            width,
+            place: Sighting {
+                x,
+                y: 0.3,
+                width,
+                ..Default::default()
+            },
             mouth: std::array::from_fn(|i| if i % 2 == 0 { mouth } else { -mouth }),
             eyes: [0.0; 128],
         };

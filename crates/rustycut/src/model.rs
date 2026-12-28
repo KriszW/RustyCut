@@ -165,6 +165,38 @@ impl HiddenArea {
         }))
     }
 
+    /// The same place in a new file that shows the part between two moments, or nothing if it is not
+    /// there then. `time` turns moments of this file into moments of the new one.
+    pub fn moved(&self, from: Ms, to: Ms, time: impl Fn(Ms) -> Ms) -> Option<HiddenArea> {
+        let Some((first, last)) = self.span() else {
+            return Some(self.clone());
+        };
+        let (from, to) = (from.max(first), to.min(last));
+        if from > to {
+            return None;
+        }
+        let point = |ms: Ms| {
+            let [x, y, w, h] = self
+                .at(ms as f64)?
+                .map(|share| (share * 10_000.0).round() as Ms);
+            Some([time(ms), x, y, w, h])
+        };
+        let between = self.path.iter().map(|p| p[0]);
+        let between = between.filter(|ms| from < *ms && *ms < to);
+        let moments = [from].into_iter().chain(between).chain([to]);
+        let mut path: Vec<[Ms; 5]> = moments.filter_map(point).collect();
+        path.sort_unstable_by_key(|p| p[0]);
+        path.dedup_by_key(|p| p[0]);
+        if let [only] = path[..] {
+            // A single point would be there all the time.
+            path.push([only[0] + 1, only[1], only[2], only[3], only[4]]);
+        }
+        Some(HiddenArea {
+            path,
+            ..self.clone()
+        })
+    }
+
     /// The first and last moment in the file, or nothing if it is always there.
     pub fn span(&self) -> Option<(Ms, Ms)> {
         match self.path.as_slice() {

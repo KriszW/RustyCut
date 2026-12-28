@@ -366,7 +366,9 @@ impl Subject<'_> {
         media::run_with_progress(&mut c, self.cancel, |t| {
             progress((t / seconds).clamp(0.0, 0.99));
         })?;
-        self.replace(&file, suffix)
+        let used = self.used();
+        let hidden = self.still_hidden(used, |ms| ms - used.start);
+        self.replace(&file, suffix, hidden)
     }
 
     /// Adds the settings of the new file, which keeps nearly all of the quality.
@@ -396,9 +398,21 @@ impl Subject<'_> {
         self.folder.adopt(self.project, file, &name)
     }
 
+    /// What nobody may recognise in a new file with a part of this one. `time` turns moments of the
+    /// original into moments of the new file.
+    fn still_hidden(&self, part: Span, time: impl Fn(Ms) -> Ms) -> Vec<HiddenArea> {
+        let areas = self.asset.hidden_areas.iter();
+        areas
+            .filter_map(|a| a.moved(part.start, part.end, &time))
+            .collect()
+    }
+
     /// Makes the clip show a new file, which contains just the part that it needs.
-    fn replace(&self, file: &Path, suffix: &str) -> Result<Outcome> {
-        let asset = self.adopt(file, suffix)?;
+    fn replace(&self, file: &Path, suffix: &str, hidden: Vec<HiddenArea>) -> Result<Outcome> {
+        let mut asset = self.adopt(file, suffix)?;
+        if asset.kind == AssetKind::Video {
+            asset.hidden_areas = hidden;
+        }
         let command = Command::SetMedia {
             clip_id: self.clip.id.clone(),
             patch: MediaPatch {
@@ -465,7 +479,10 @@ impl Subject<'_> {
         c.args(["-c:v", "copy", "-movflags", "+faststart"])
             .arg(&file);
         media::run(&mut c, self.cancel)?;
-        self.replace(&file, "reversed")
+        // The first picture is the last one of the original, which began a little before its end.
+        let end = (used.end - 1000 / fps).max(used.start);
+        let hidden = self.still_hidden(Span { end, ..used }, |ms| end - ms);
+        self.replace(&file, "reversed", hidden)
     }
 
     fn follow_speaker(&self, progress: &mut dyn FnMut(f64)) -> Result<Outcome> {
@@ -508,6 +525,12 @@ impl Subject<'_> {
         if !self.has_picture() {
             return other("this only works with video");
         }
+        if !self.still_hidden(self.used(), |ms| ms).is_empty() {
+            return other(
+                "steadying moves the picture, so what is hidden in it would become visible; show it \
+                 again, steady the clip and then hide it again",
+            );
+        }
         let temp = self.folder.temp_dir()?;
         // The name of the measurements is relative, because a full path would need escaping.
         let mut c = self.input();
@@ -528,7 +551,7 @@ impl Subject<'_> {
         media::run_with_progress(&mut c, self.cancel, |t| {
             progress((0.4 + t / seconds * 0.6).clamp(0.4, 0.99));
         })?;
-        self.replace(&file, "steady")
+        self.replace(&file, "steady", Vec::new())
     }
 
     fn freeze(&self, at_ms: Ms, duration_ms: Ms) -> Result<Outcome> {
@@ -572,7 +595,16 @@ impl Subject<'_> {
         if !file.is_file() {
             return other("there is no picture at this moment");
         }
-        let asset = self.adopt(&file, "frame")?;
+        let mut asset = self.adopt(&file, "frame")?;
+        asset.hidden_areas = self.asset.hidden_areas.clone();
+        asset.hidden_areas.retain_mut(|area| {
+            let place = area.at(source as f64);
+            let [x, y, w, h] = place
+                .unwrap_or_default()
+                .map(|v| (v * 10_000.0).round() as Ms);
+            area.path = vec![[0, x, y, w, h]];
+            place.is_some()
+        });
 
         let mut still = Clip::new(
             at_ms,

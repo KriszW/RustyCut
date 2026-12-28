@@ -161,7 +161,7 @@ fn a_vertical_clip_follows_the_speaker() {
     let face = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/face.jpg");
     let lips = |from: u32, to: u32| {
         format!(
-            "drawbox=x=88:y=112:w=26:h=10:color=black@0.8:t=fill:enable='between(t,{from},{to})*lt(mod(t,0.2),0.1)'"
+            "drawbox=x=88:y=112:w=26:h=10:color=black@0.8:t=fill:enable='between(t,{from},{to})*lt(mod(t+0.05,0.2),0.1)'"
         )
     };
     let graph = format!(
@@ -920,6 +920,67 @@ fn clips_can_be_reversed_frozen_and_cut_at_silences() {
         ws.undo().unwrap();
     }
     assert!(run(&mut ws, "split_scenes", serde_json::json!({"clip_id": "c"})).is_err());
+}
+
+/// Tools that calculate a new file must not make a hidden face visible again.
+#[test]
+fn what_is_hidden_stays_hidden_in_new_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    ramp(&ws.folder);
+    ws.rescan().unwrap();
+    let asset_id = ws.project().assets[0].id.clone();
+    let mut clip = media_clip(&asset_id, 1000, 2000, 500, 1.0);
+    clip.id = "c".into();
+    let track_id = ws.project().sequences[0].tracks[0].id.clone();
+    ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    let area = |path| HiddenArea {
+        id: String::new(),
+        name: "Face".into(),
+        path,
+    };
+    let moving = vec![[800, 1000, 5000, 500, 900], [2800, 9000, 3000, 500, 900]];
+    let areas = vec![area(moving), area(vec![[0, 2000, 2000, 300, 300]])];
+    ws.apply(Command::SetHidden { asset_id, areas }).unwrap();
+    let hidden = |ws: &Workspace, at: Ms| -> Vec<[i32; 4]> {
+        let p = ws.project();
+        let layer = &layers_at(&p.sequences[0], at)[0];
+        let clip = p.find_clip(&layer.clip_id).unwrap().2;
+        let asset = p.asset(&clip.media().unwrap().asset_id).unwrap();
+        let areas = asset.hidden_at(layer.source_ms as f64);
+        areas
+            .map(|a| a.map(|v| (v * 1000.0).round() as i32))
+            .collect()
+    };
+    let near = |a: &[[i32; 4]], b: &[[i32; 4]]| {
+        let pairs = || a.iter().flatten().zip(b.iter().flatten());
+        a.len() == b.len() && pairs().all(|(a, b)| (a - b).abs() <= 1)
+    };
+    let before: Vec<_> = (1000..3000)
+        .step_by(100)
+        .map(|at| hidden(&ws, at))
+        .collect();
+    assert_eq!((before[2].len(), before[10].len()), (1, 2));
+
+    for tool in ["reverse", "normalize_sound"] {
+        rustycut::workspace::call(&mut ws, tool, serde_json::json!({"clip_id": "c"})).unwrap();
+        for (i, before) in before.iter().enumerate() {
+            let at = 1000 + 100 * i as Ms;
+            // The first picture is now the last one, which began 33 ms before the end.
+            let at = if tool == "reverse" { 3967 - at } else { at };
+            let now = hidden(&ws, at);
+            assert!(near(&now, before), "{tool} at {at}: {now:?}, {before:?}");
+        }
+        ws.undo().unwrap();
+    }
+    let freeze = serde_json::json!({"clip_id": "c", "at_ms": 2000, "duration_ms": 700});
+    rustycut::workspace::call(&mut ws, "freeze_frame", freeze).unwrap();
+    assert!(near(&hidden(&ws, 2600), &before[10]));
+    ws.undo().unwrap();
+    // This one would have to know how the picture moves.
+    let steady = serde_json::json!({"clip_id": "c"});
+    let refused = rustycut::workspace::call(&mut ws, "stabilize", steady);
+    assert!(refused.err().unwrap().to_string().contains("hidden"));
 }
 
 /// Browsers write recordings while they happen, so the length is not known at the beginning.
