@@ -13,9 +13,11 @@ use crate::workspace::{self, ToolOutput, Workspace};
 use resvg::tiny_skia::Pixmap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const MAX_ROUNDS: usize = 24;
+/// Small models sometimes repeat a mistake until somebody stops them.
+const SAME_MISTAKES: usize = 5;
 /// Takes too long for a chat.
 const EXPORT: &str = "export_video";
 const LOOK: &str = "preview_frame";
@@ -399,6 +401,7 @@ impl Talk<'_> {
         let mut was_asked = false;
         let mut first_answer = String::new();
         let mut twice = HashSet::new();
+        let mut mistakes: HashMap<String, usize> = HashMap::new();
         self.begin("Thinking");
         for _ in 0..MAX_ROUNDS {
             let answer = self.ask()?;
@@ -487,7 +490,24 @@ impl Talk<'_> {
 Ask them to press it and do not try this again.";
                         json!({"error": e.to_string(), "next": next}).to_string()
                     }
-                    Err(e) => json!({"error": e.to_string()}).to_string(),
+                    Err(e) => {
+                        let error = e.to_string();
+                        let count = mistakes.entry(error.clone()).or_default();
+                        *count += 1;
+                        match *count {
+                            1 => json!({"error": error}).to_string(),
+                            SAME_MISTAKES => {
+                                return other(
+                                    "the model repeated the same mistake; saying it in other words or a larger model may help",
+                                );
+                            }
+                            _ => {
+                                let next = "You already made this mistake. Do not send this call \
+again, also not with other values. Use another tool, or tell the user what does not work.";
+                                json!({"error": error, "next": next}).to_string()
+                            }
+                        }
+                    }
                 };
                 let mut short: String = content.chars().take(REMEMBERED_RESULT).collect();
                 if short.len() < content.len() {
@@ -679,8 +699,9 @@ fn brief_calls(calls: &[Value]) -> Vec<Value> {
     brief.collect()
 }
 
-/// If a project has no music, models like to add the video a second time and call it music. Returns a
-/// note if a call does that, and whether there cannot be a good reason for it.
+/// If a project has no music, models like to add the video a second time and call it music. They also
+/// add one empty track after another. Returns a note if a call does that, and whether there cannot be a
+/// good reason for it.
 fn doubled(project: &Project, tool: &str, args: &Value) -> Option<(bool, String)> {
     if tool == "batch" {
         let commands = args["commands"].as_array()?.iter();
@@ -698,6 +719,19 @@ fn doubled(project: &Project, tool: &str, args: &Value) -> Option<(bool, String)
         "add_track" => {
             let seq = project.sequence(args["sequence_id"].as_str()?)?;
             let track: Track = serde_json::from_value(args["track"].clone()).ok()?;
+            let mut same_kind = seq.tracks.iter().filter(|t| t.kind == track.kind);
+            // A lower one can be behind the video.
+            let top = same_kind.next_back().filter(|t| t.clips.is_empty());
+            if let Some(free) = top.filter(|_| track.clips.is_empty()) {
+                return Some((
+                    false,
+                    format!(
+                        "the track \"{}\" ({}) is still empty, so no other one is needed. Add the \
+clip to it with add_clip.",
+                        free.name, free.id
+                    ),
+                ));
+            }
             (seq, track.kind, track.clips)
         }
         _ => return None,

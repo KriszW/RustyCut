@@ -123,6 +123,50 @@ fn edits_are_planned_on_a_copy_and_errors_go_back_to_the_model() {
 }
 
 #[test]
+fn a_model_that_repeats_a_mistake_is_helped_and_then_stopped() {
+    let (_dir, ws) = workspace();
+    let track = &ws.project().sequences[0].tracks[1].id;
+    let new_track = |id: &str| {
+        let track = json!({"id": id, "name": "Text", "kind": "visual"});
+        call(
+            "add_track",
+            json!({"sequence_id": ws.project().sequences[0].id, "track": track}),
+        )
+    };
+    let clip = json!({"id": "title", "start_ms": 0, "duration_ms": 900, "content": {"type": "text", "text": "Hi"}});
+    let unknown = |n: usize| {
+        let patch = json!({"size": 90.0, "wibble": n});
+        call("set_text", json!({"clip_id": "title", "patch": patch}))
+    };
+    let mut answers = vec![
+        new_track("a"),
+        call("add_clip", json!({"track_id": track, "clip": clip})),
+        // Now there is no empty one any more.
+        new_track("b"),
+    ];
+    answers.extend((1..=5).map(unknown));
+    let (config, requests) = fake_llm(answers);
+    let answer = assistant::run(&ws, &config, &ask("add a title at the top")).unwrap();
+    assert!(
+        answer.reply.contains("the same mistake"),
+        "{}",
+        answer.reply
+    );
+    assert_eq!(
+        answer.changes,
+        ["Added the text “Hi”", "Added the track “Text”"]
+    );
+
+    let requests: Vec<Value> = requests.iter().collect();
+    let last = |n: usize| requests[n]["messages"].as_array().unwrap().last().unwrap();
+    let told = |n: usize| last(n)["content"].as_str().unwrap();
+    assert!(told(1).contains("is still empty") && told(1).contains(track));
+    assert!(told(3).contains("applied"));
+    assert!(told(4).contains("wibble"), "{}", told(4));
+    assert!(!told(4).contains("already made") && told(5).contains("already made"));
+}
+
+#[test]
 fn a_change_that_was_only_claimed_is_asked_for_again() {
     let (_dir, ws) = workspace();
     let track = &ws.project().sequences[0].tracks[1].id;
