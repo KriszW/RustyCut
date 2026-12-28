@@ -8,11 +8,12 @@ use crate::command::Command;
 use crate::evaluate::{Mapping, animated, effects_at, local_at, natural_size, played, speed_at};
 use crate::folder::Folder;
 use crate::hdr::Hdr;
+use crate::hide::{self, WhichFaces};
 use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::render::{retimed, video_start};
 use crate::smart::{self, CaptionOptions};
-use crate::{cameras, speaker, sync, track};
+use crate::{cameras, reframe, speaker, sync, track};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -33,9 +34,46 @@ pub enum ClipTool {
     /// Move a clip that is wider than the canvas so that the person who speaks stays in the
     /// picture. Useful for horizontal footage in a vertical video. Replaces keyframes for x.
     FollowSpeaker { clip_id: String },
+    /// Make faces in a video or picture unrecognisable. The blur follows them, and it stays wherever
+    /// the file is used, also when a clip is zoomed, cut or reversed.
+    HideFaces {
+        clip_id: String,
+        /// Decided for every shot. Somebody who is alone in a shot is hidden in any case.
+        #[serde(default)]
+        which: WhichFaces,
+    },
+    /// The same for anything else, such as a number plate, a screen or one certain person.
+    HideObject {
+        clip_id: String,
+        /// A moment on the timeline when it can be seen well.
+        at_ms: Ms,
+        /// Its centre at that moment, as an offset from the centre of the canvas like in a transform.
+        x: f64,
+        y: f64,
+        /// Its size as a fraction of the canvas.
+        width: f64,
+        height: f64,
+    },
+    /// Show again what hide_faces and hide_object have hidden.
+    ShowHidden {
+        clip_id: String,
+        /// Empty for everything in the file.
+        #[serde(default)]
+        area_ids: Vec<String>,
+    },
+    /// Make a vertical version of a sequence for Shorts, Reels or TikTok. It becomes a new sequence.
+    /// The picture follows whoever speaks, and texts are made to fit.
+    MakeVertical {
+        /// Empty for the main sequence.
+        #[serde(default)]
+        sequence_id: String,
+        /// Always show the whole width in front of a blurred copy instead. That happens anyway where
+        /// no faces are.
+        #[serde(default)]
+        whole_picture: bool,
+    },
     /// Let a text, shape, picture or adjustment layer follow something that moves in a video, such as
-    /// a face or a car. With the blur of an adjustment layer this hides faces and number plates.
-    /// Replaces its keyframes for x and y.
+    /// a face or a car. Replaces its keyframes for x and y.
     FollowObject {
         /// What should follow. It keeps its distance to the object.
         clip_id: String,
@@ -141,6 +179,9 @@ impl ClipTool {
             ClipTool::Reverse { clip_id }
             | ClipTool::FreezeFrame { clip_id, .. }
             | ClipTool::FollowSpeaker { clip_id }
+            | ClipTool::HideFaces { clip_id, .. }
+            | ClipTool::HideObject { clip_id, .. }
+            | ClipTool::ShowHidden { clip_id, .. }
             | ClipTool::FollowObject { clip_id, .. }
             | ClipTool::SyncSound { clip_id, .. }
             | ClipTool::Stabilize { clip_id }
@@ -155,7 +196,7 @@ impl ClipTool {
             | ClipTool::DetachAudio { clip_id }
             | ClipTool::BlurBackground { clip_id } => clip_id,
             ClipTool::MakeMulticam { clip_ids, .. } => clip_ids.first().map_or("", |id| id),
-            ClipTool::AddCaptions(_) => "",
+            ClipTool::AddCaptions(_) | ClipTool::MakeVertical { .. } => "",
         }
     }
 }
@@ -203,13 +244,25 @@ pub fn run(
             return Ok(arrange::blurred_background(project, id)?.into());
         }
         ClipTool::AddCaptions(options) => {
-            let seq = if options.sequence_id.is_empty() {
-                project.sequences.first()
-            } else {
-                project.sequence(&options.sequence_id)
-            };
-            let seq = seq.ok_or_else(|| Error::Other("sequence not found".into()))?;
+            let (_, seq) = sequence(project, &options.sequence_id)?;
             return Ok(smart::caption_sequence(folder, project, seq, options)?.into());
+        }
+        ClipTool::MakeVertical {
+            sequence_id,
+            whole_picture,
+        } => {
+            let (index, seq) = sequence(project, sequence_id)?;
+            let whole = *whole_picture;
+            let sequence = reframe::vertical(folder, project, seq, whole, cancel, &mut progress)?;
+            return Ok(Command::AddSequence {
+                sequence,
+                index: Some(index + 1),
+            }
+            .into());
+        }
+        // These belong to the file, so it does not matter whether the track is locked.
+        ClipTool::HideFaces { .. } | ClipTool::HideObject { .. } | ClipTool::ShowHidden { .. } => {
+            return Ok(hide::run(folder, project, tool, cancel, &mut progress)?.into());
         }
         _ => {}
     }
@@ -306,7 +359,27 @@ pub fn run(
         ClipTool::MarkBeats { .. } => s.mark_beats(),
         ClipTool::DetachAudio { .. }
         | ClipTool::BlurBackground { .. }
+        | ClipTool::HideFaces { .. }
+        | ClipTool::HideObject { .. }
+        | ClipTool::ShowHidden { .. }
+        | ClipTool::MakeVertical { .. }
         | ClipTool::AddCaptions(_) => unreachable!("handled above"),
+    }
+}
+
+/// A sequence and its position. Without an id it is the main one.
+fn sequence<'a>(project: &'a Project, id: &str) -> Result<(usize, &'a Sequence)> {
+    let mut all = project.sequences.iter().enumerate();
+    all.find(|(_, s)| id.is_empty() || s.id == id)
+        .ok_or_else(|| Error::Other("sequence not found".into()))
+}
+
+/// The part of its file that a clip shows.
+pub(crate) fn used(clip: &Clip, media: &MediaProps) -> Span {
+    let length = played(clip, clip.duration_ms as f64).round() as Ms;
+    Span {
+        start: media.source_in_ms,
+        end: media.source_in_ms + length,
     }
 }
 
@@ -316,13 +389,8 @@ impl Subject<'_> {
         self.asset.kind == AssetKind::Video && self.track.kind == TrackKind::Visual
     }
 
-    /// The part of the source file that the clip shows.
     fn used(&self) -> Span {
-        let length = played(self.clip, self.clip.duration_ms as f64).round() as Ms;
-        Span {
-            start: self.media.source_in_ms,
-            end: self.media.source_in_ms + length,
-        }
+        used(self.clip, self.media)
     }
 
     fn to_timeline(&self, source_ms: Ms) -> Ms {
@@ -990,10 +1058,6 @@ fn move_to_match(
     Ok(Command::batch("Match by sound", commands))
 }
 
-/// Longer side of the pictures in which objects are searched.
-const SEARCH_SIDE: f64 = 400.0;
-/// They are all in memory at the same time.
-const SEARCH_FRAMES: f64 = 1500.0;
 /// The most that a clip may be beside the object it follows, as a fraction of the canvas.
 const FOLLOW_TOLERANCE: f64 = 0.0008;
 
@@ -1057,13 +1121,8 @@ fn follow_object(
 
     // The pictures of the video at the same moments as in the export.
     let seconds = (end - start) as f64 / 1000.0;
-    let fps = (seq.fps as f64)
-        .min(30.0)
-        .min(SEARCH_FRAMES / seconds)
-        .max(1.0);
-    let k = SEARCH_SIDE / asset.width.max(asset.height).max(1) as f64;
-    let side = |v: u32| ((v as f64 * k.min(1.0)).round() as usize).max(16);
-    let (w, h) = (side(asset.width), side(asset.height));
+    let (fps, w, h) = hide::small(asset, end - start);
+    let fps = fps.min(seq.fps as f64);
     let local = (start - target.start_ms) as f64 / 1000.0;
     let from = video_start(target, media, local, fps);
     let filter = format!(
@@ -1077,13 +1136,7 @@ fn follow_object(
         .args(["-map", "0:v:0", "-an", "-vf", &filter])
         .args(["-frames:v", &((seconds * fps).ceil() as i64).to_string()])
         .args(["-f", "rawvideo", "pipe:1"]);
-    let mut pixels = media::output(&mut c)?;
-    pixels.truncate(pixels.len() / (w * h * 3) * (w * h * 3));
-    let frames = track::Frames {
-        width: w,
-        height: h,
-        pixels,
-    };
+    let frames = track::Frames::new(w, h, media::output_unless(&mut c, cancel)?);
     progress(0.2);
 
     let mapping = |ms: f64| Mapping::new(project, seq, target, ms - target.start_ms as f64);

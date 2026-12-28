@@ -430,8 +430,13 @@ pub fn run(c: &mut Command, cancel: &Cancel) -> Result<()> {
 }
 
 pub fn output(c: &mut Command) -> Result<Vec<u8>> {
+    output_unless(c, &Cancel::default())
+}
+
+/// Everything that a program writes, unless it is cancelled.
+pub fn output_unless(c: &mut Command, cancel: &Cancel) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    stream(c, &Cancel::default(), |bytes| {
+    stream(c, cancel, |bytes| {
         out.extend_from_slice(bytes);
         Ok(())
     })?;

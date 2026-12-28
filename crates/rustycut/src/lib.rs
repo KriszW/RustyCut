@@ -38,6 +38,8 @@ mod gpu;
 #[cfg(feature = "native")]
 mod hdr;
 #[cfg(feature = "native")]
+pub mod hide;
+#[cfg(feature = "native")]
 mod highlights;
 #[cfg(feature = "native")]
 pub mod job;
@@ -53,6 +55,8 @@ mod merge;
 mod net;
 #[cfg(feature = "native")]
 pub mod publish;
+#[cfg(feature = "native")]
+mod reframe;
 #[cfg(feature = "native")]
 pub mod render;
 #[cfg(feature = "native")]

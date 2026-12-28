@@ -21,6 +21,17 @@ pub struct Frames {
 }
 
 impl Frames {
+    /// A picture at the end that is not complete is left out.
+    pub fn new(width: usize, height: usize, mut pixels: Vec<u8>) -> Frames {
+        let size = width * height * 3;
+        pixels.truncate(pixels.len() / size * size);
+        Frames {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     fn size(&self) -> usize {
         self.width * self.height * 3
     }

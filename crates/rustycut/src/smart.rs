@@ -433,7 +433,7 @@ fn place_captions(track: &mut Track, mut spoken: Vec<Segment>, style: &CaptionSt
     }
 }
 
-const CAPTION_TRACK: &str = "Captions";
+pub(crate) const CAPTION_TRACK: &str = "Captions";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]

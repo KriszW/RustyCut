@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 const RATE: usize = 10;
 pub(crate) const STEP_MS: f64 = 1000.0 / RATE as f64;
 /// From this score on, a face is surely one.
-pub(crate) const MIN_SCORE: f32 = 0.6;
+const MIN_SCORE: f32 = 0.6;
 const MOST_THREADS: usize = 8;
 /// A face that was gone for this many pictures is somebody new.
 const LOST_AFTER: usize = RATE;
@@ -80,7 +80,7 @@ pub(crate) struct Sighting {
     pub height: f64,
     pub score: f32,
     /// How much the mouth moved since the last picture.
-    talk: f64,
+    pub talk: f64,
 }
 
 impl Track {
@@ -114,7 +114,7 @@ impl Track {
     }
 }
 
-fn median(mut values: Vec<f64>) -> f64 {
+pub(crate) fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     values.get(values.len() / 2).copied().unwrap_or(0.0)
 }
@@ -213,7 +213,7 @@ pub fn follow(
 /// Numbered pictures that nobody has looked at yet.
 type Waiting = Arc<Mutex<mpsc::Receiver<(usize, Vec<u8>)>>>;
 
-/// Finds the faces in a part of a video, [`STEP_MS`] apart.
+/// Finds the faces in a part of a video, [`STEP_MS`] apart, or in a picture.
 pub(crate) fn watch(
     source: &Path,
     asset: &Asset,
@@ -227,9 +227,11 @@ pub(crate) fn watch(
     let height = ((width as f64 * ratio / 2.0).round() as usize * 2).max(2);
     let total = (span.duration() as f64 / STEP_MS).ceil().max(1.0);
     let mut c = media::ffmpeg();
-    c.args(["-ss", &media::seconds(span.start)])
-        .args(["-t", &media::seconds(span.duration())])
-        .args(media::input(source))
+    if asset.kind == AssetKind::Video {
+        c.args(["-ss", &media::seconds(span.start)])
+            .args(["-t", &media::seconds(span.duration())]);
+    }
+    c.args(media::input(source))
         .args(["-an", "-vf"])
         .arg(format!(
             "fps={RATE}:start_time=0:round=up,scale={width}:{height}:flags=area,format=rgb24"
@@ -413,7 +415,9 @@ pub(crate) fn connect(pictures: &[Vec<Face>], lost_after: usize) -> Vec<Track> {
                 let size = now.width.max(last.width);
                 let distance = (now.x - last.x).hypot(now.y - last.y) / size;
                 let ratio = now.width / last.width;
-                if n - open.last_at <= lost_after && distance < 0.8 && (0.5..2.0).contains(&ratio) {
+                let gap = n - open.last_at;
+                let reach = 0.8 + 0.05 * gap.saturating_sub(LOST_AFTER) as f64;
+                if gap <= lost_after && distance < reach.min(1.5) && (0.5..2.0).contains(&ratio) {
                     pairs.push((distance, i, j));
                 }
             }

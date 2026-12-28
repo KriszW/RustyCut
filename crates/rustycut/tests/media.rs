@@ -983,6 +983,247 @@ fn what_is_hidden_stays_hidden_in_new_files() {
     assert!(refused.err().unwrap().to_string().contains("hidden"));
 }
 
+/// Three shots: one person walks and another one stands at x 1060, nobody, and one person at x 600.
+fn people(folder: &Folder) {
+    let face = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/face.jpg");
+    let graph = "[1:v]drawbox=color=white:t=fill:enable='between(t,3,3.99)',drawbox=color=navy:t=fill:enable='gte(t,4)'[bg];\
+                 [0:v]split=3[a][b][c];\
+                 [bg][a]overlay=x=60+100*t:y=80:enable='lt(t,2.99)'[d];\
+                 [d][b]overlay=x=960:y=200:enable='lt(t,2.99)'[e];\
+                 [e][c]overlay=x=500:y=300:enable='gte(t,4)'";
+    ffmpeg(
+        &[
+            "-loop",
+            "1",
+            "-framerate",
+            "30",
+            "-i",
+            face,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=gray:s=1280x720:r=30",
+            "-filter_complex",
+            graph,
+            "-t",
+            "6",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        &folder.root().join("people.mp4"),
+    );
+}
+
+/// How much neighbouring pixels differ in a part of a picture.
+fn detail(picture: &Pixmap, x: std::ops::Range<u32>, y: std::ops::Range<u32>) -> f64 {
+    let count = (x.len() * y.len()) as f64;
+    let pairs = y.flat_map(|y| x.clone().map(move |x| (x, y)));
+    let differ = pairs.map(|(x, y)| (rgb(picture, x, y)[1] - rgb(picture, x + 1, y)[1]).abs());
+    differ.sum::<i32>() as f64 / count
+}
+
+#[test]
+fn faces_stay_hidden_whatever_happens_to_a_clip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    people(&ws.folder);
+    let photo = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/face.jpg");
+    std::fs::copy(photo, ws.folder.root().join("photo.jpg")).unwrap();
+    ws.rescan().unwrap();
+    let of = |ws: &Workspace, name: &str| {
+        let mut assets = ws.project().assets.iter();
+        assets.find(|a| a.name == name).unwrap().clone()
+    };
+    let track_id = ws.project().sequences[0].tracks[0].id.clone();
+    for (id, file, start, length) in [("c", "people.mp4", 0, 6000), ("p", "photo.jpg", 7000, 1000)]
+    {
+        let mut clip = media_clip(&of(&ws, file).id, start, length, 0, 1.0);
+        clip.id = id.into();
+        let track_id = track_id.clone();
+        ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    }
+    let run = |ws: &mut Workspace, name: &str, args: serde_json::Value| {
+        rustycut::workspace::call(ws, name, args).map(|_| ())
+    };
+    let looks = |ws: &Workspace, at| frame(&ws.folder, ws.project(), at);
+    // The faces in the first and in the last shot, in a picture with a width of 320.
+    let left = |p: &Pixmap| detail(p, 55..80, 32..60);
+    let right = |p: &Pixmap| detail(p, 253..278, 62..90);
+    let last = |p: &Pixmap| detail(p, 138..163, 87..115);
+    let (first_before, last_before) = (looks(&ws, 1000), looks(&ws, 5000));
+
+    let which = serde_json::json!({"clip_id": "c", "which": "left"});
+    run(&mut ws, "hide_faces", which).unwrap();
+    let now = looks(&ws, 1000);
+    assert!(left(&now) < left(&first_before) / 4.0);
+    assert!((right(&now) - right(&first_before)).abs() < 0.2);
+    // Alone in the last shot.
+    assert!(last(&looks(&ws, 5000)) < last(&last_before) / 4.0);
+
+    run(&mut ws, "hide_faces", serde_json::json!({"clip_id": "c"})).unwrap();
+    let areas = of(&ws, "people.mp4").hidden_areas;
+    let names: Vec<&str> = areas.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["Face", "Face 2", "Face 3"], "{areas:?}");
+    assert!(areas.iter().all(|a| a.path.len() < 12), "{areas:?}");
+    assert_eq!(of(&ws, "people.mp4").hidden_at(3500.0).count(), 0);
+    let again = run(&mut ws, "hide_faces", serde_json::json!({"clip_id": "c"}));
+    assert!(again.unwrap_err().to_string().contains("already"));
+    run(&mut ws, "hide_faces", serde_json::json!({"clip_id": "p"})).unwrap();
+    assert_eq!(of(&ws, "photo.jpg").hidden_areas[0].path.len(), 1);
+
+    // Nobody can be found in what comes out, also when the clip is zoomed, turned round and cut.
+    run(&mut ws, "reverse", serde_json::json!({"clip_id": "c"})).unwrap();
+    let patch =
+        serde_json::json!({"clip_id": "c", "patch": {"scale": 1.4, "x": 0.1, "flip_h": true}});
+    run(&mut ws, "set_transform", patch).unwrap();
+    run(
+        &mut ws,
+        "split_clip",
+        serde_json::json!({"clip_id": "c", "at_ms": 3700}),
+    )
+    .unwrap();
+    let made = export(&ws.folder, ws.project());
+    std::fs::copy(made, ws.folder.root().join("made.mp4")).unwrap();
+    ws.rescan().unwrap();
+    let mut clip = media_clip(&of(&ws, "made.mp4").id, 20_000, 1000, 0, 1.0);
+    clip.id = "m".into();
+    ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    let found = run(&mut ws, "hide_faces", serde_json::json!({"clip_id": "m"}));
+    let areas = of(&ws, "made.mp4").hidden_areas;
+    assert!(
+        found.unwrap_err().to_string().contains("no faces"),
+        "{areas:?}"
+    );
+
+    run(&mut ws, "show_hidden", serde_json::json!({"clip_id": "p"})).unwrap();
+    assert!(of(&ws, "photo.jpg").hidden_areas.is_empty());
+    assert!(run(&mut ws, "show_hidden", serde_json::json!({"clip_id": "p"})).is_err());
+}
+
+#[test]
+fn a_chosen_thing_stays_hidden_while_it_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    people(&ws.folder);
+    ws.rescan().unwrap();
+    let asset_id = ws.project().assets[0].id.clone();
+    let track_id = ws.project().sequences[0].tracks[0].id.clone();
+    // The clip begins in the middle of the shot and is zoomed.
+    let mut clip = media_clip(&asset_id, 500, 1000, 1000, 1.0);
+    clip.id = "c".into();
+    clip.transform.scale = 2.0;
+    clip.transform.x = 0.5;
+    ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    // The walking face is at x 310 and y 180 of 1280 x 720 after 1.5 seconds.
+    let (x, y) = (
+        0.5 + (310.0 / 1280.0 - 0.5) * 2.0,
+        (180.0 / 720.0 - 0.5) * 2.0,
+    );
+    let object = serde_json::json!({
+        "clip_id": "c", "at_ms": 1000, "x": x, "y": y, "width": 0.2, "height": 0.4
+    });
+    rustycut::workspace::call(&mut ws, "hide_object", object).unwrap();
+    let asset = &ws.project().assets[0];
+    // Also in the parts of the shot that the clip does not show, but not in the next one.
+    for ms in [0, 500, 1500, 2500, 2950] {
+        let at: Vec<_> = asset.hidden_at(ms as f64).collect();
+        let [x, y, w, _] = at[0];
+        let want = (160.0 + 0.1 * ms as f64) / 1280.0;
+        assert!(
+            (x - want).abs() < 0.012 && (y - 0.25).abs() < 0.02,
+            "{ms}: {at:?}, {want}"
+        );
+        assert!((0.14..0.2).contains(&w), "{ms}: {at:?}");
+    }
+    assert_eq!(asset.hidden_at(3200.0).count(), 0);
+}
+
+#[test]
+fn a_vertical_version_shows_the_people_and_keeps_texts_inside() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    people(&ws.folder);
+    let sky = ws.folder.root().join("sky.mp4");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=2"], &sky);
+    ws.rescan().unwrap();
+    let id = |name: &str| {
+        let mut assets = ws.project().assets.iter();
+        assets.find(|a| a.name == name).unwrap().id.clone()
+    };
+    let (people, sky) = (id("people.mp4"), id("sky.mp4"));
+    let tracks: Vec<String> = ws.project().sequences[0]
+        .tracks
+        .iter()
+        .map(|t| t.id.clone())
+        .collect();
+    let mut title = Clip::new(
+        0,
+        2000,
+        ClipContent::Text(TextProps {
+            text: "A long title that goes over the whole width".into(),
+            size: 80.0,
+            ..Default::default()
+        }),
+    );
+    title.transform.y = -0.42;
+    let mut logo = rect(2000, 2000, "#ff0000", 300.0, 100.0);
+    logo.transform.x = -0.4;
+    for (track, clip) in [
+        // Only the last shot, then only the one without anybody, then another file.
+        (0, media_clip(&people, 0, 1500, 4200, 1.0)),
+        (0, media_clip(&people, 1500, 500, 3200, 1.0)),
+        (0, media_clip(&sky, 2000, 2000, 0, 1.0)),
+        (1, title),
+        (1, logo),
+    ] {
+        let track_id = tracks[track].clone();
+        ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    }
+    let lock = serde_json::json!({"track_id": tracks[0], "locked": true});
+    rustycut::workspace::call(&mut ws, "update_track", lock).unwrap();
+    let before = ws.project().sequences[0].clone();
+    let made = rustycut::workspace::call(&mut ws, "make_vertical", serde_json::json!({}));
+    let Ok(rustycut::workspace::ToolOutput::Json(made)) = made else {
+        unreachable!()
+    };
+    let p = ws.project();
+    assert_eq!(made["new_sequence_id"], p.sequences[1].id);
+    assert_eq!((p.sequences.len(), &p.sequences[0]), (2, &before));
+    let new = &p.sequences[1];
+    assert_eq!((new.width, new.height), (1080, 1920));
+    let names: Vec<&str> = new.tracks.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["Background", "Video", "Overlay", "Audio"]);
+    let video = &new.tracks[1];
+    assert!(video.locked);
+    // The face is at 600 of 1280. The picture stays there when it is gone for a moment.
+    let want = (0.5 - 600.0 / 1280.0) * 1920.0 * 1280.0 / 720.0 / 1080.0;
+    for clip in &video.clips[..2] {
+        let x = clip.keyframes[0].value;
+        assert_eq!(
+            (clip.media().unwrap().fit, clip.keyframes.len()),
+            (Fit::Cover, 1)
+        );
+        assert!((x - want).abs() < 0.03, "{x}, expected {want}");
+    }
+    assert_eq!(video.clips[2].media().unwrap().fit, Fit::Contain);
+    assert_eq!(new.tracks[0].clips.len(), 1);
+    let [title, logo] = &new.tracks[2].clips[..] else {
+        unreachable!()
+    };
+    let size = |clip| rustycut::evaluate::natural_size(p, new, clip);
+    let ClipContent::Text(text) = &title.content else {
+        unreachable!()
+    };
+    assert!(text.text.contains('\n') && text.size == 80.0, "{text:?}");
+    assert!(size(title).0 <= 1080.0);
+    let top = title.transform.y * 1920.0 - size(title).1 / 2.0;
+    assert!((-960.0..-900.0).contains(&top), "{top}");
+    let edge = logo.transform.x * 1080.0 - size(logo).0 * logo.transform.scale / 2.0;
+    assert!((-540.0..-480.0).contains(&edge), "{edge}");
+    let refused = serde_json::json!({"sequence_id": new.id});
+    assert!(rustycut::workspace::call(&mut ws, "make_vertical", refused).is_err());
+}
+
 /// Browsers write recordings while they happen, so the length is not known at the beginning.
 #[test]
 fn recordings_without_a_length_are_measured() {
