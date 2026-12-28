@@ -95,7 +95,7 @@ pub fn run(
             let mut found = faces(folder, asset, which, cancel, progress)?;
             if found.is_empty() {
                 return other(
-                    "no faces were found; hide_object can hide something at a certain place",
+                    "no faces were found. They can still be hidden one by one by their place",
                 );
             }
             found.retain(|path| areas.iter().all(|a| a.path != *path));

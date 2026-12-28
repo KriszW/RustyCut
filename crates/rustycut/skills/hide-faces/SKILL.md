@@ -5,17 +5,21 @@ description: Hides a face, a number plate, a name or a screen that must not be s
 
 # Hide something
 
-1. Find a moment when it can be seen well with `preview_frame`. If you cannot see pictures, ask the
-   user to select a layer on it and to use *Follow an object* in the app.
-2. Add an adjustment layer on a track above the video with `add_clip`, for exactly the time in which
-   it is visible: content type `adjustment`, `scale` in its transform about 1.3 times the size of the
-   object as a fraction of the canvas, `x` and `y` at its centre.
-3. Give it a `blur` of 40 with `set_effects`, and `set_mask` with the shape `ellipse` for a face or
-   `rectangle` for a sign, with a `feather` of 0.15.
-4. If it moves, call `follow_object` with the layer, the moment and the place of the object. The box
-   should be as tight as possible around it.
-5. Check at least the first, the middle and the last moment with `preview_frame`. If the layer lost
-   the object, split the layer there and follow it again in the second part.
+What is hidden belongs to the file. It stays hidden in every clip of it, also when that is cut, zoomed
+or reversed, so do this once for each file and not for each clip.
 
-One layer for every object. Tell the user to watch the whole video before publishing it, because a
-single frame is enough to recognise somebody.
+- **Everybody:** `hide_faces` with one clip of every video or picture that shows people.
+- **One person:** `hide_faces` with `which` set to `left`, `middle`, `right` or `largest`. That is
+  decided for every shot, so it only fits if the person is always in the same place. Otherwise use
+  `hide_object` for every shot with this person, once for each.
+- **Anything else:** find a moment when it can be seen well with `preview_frame` and call `hide_object`
+  with a box around it. If you cannot see pictures, ask the user to press *Hide something* in the app
+  and to draw the box.
+- **Too much was hidden:** `show_hidden` with the ids of the hidden areas that `get_project` lists.
+
+Then look at the first, a middle and the last moment of the clips with `preview_frame`. If something
+is still visible, call `hide_object` at that moment. A blurred layer with a mask is only needed for
+things that are not part of a video or picture.
+
+Tell the user to watch the whole video before publishing it, because a single frame is enough to
+recognise somebody, and a face from the side or far away can be missed.

@@ -8,14 +8,14 @@ description: Turns a horizontal edit into a 9:16 version for Shorts, Reels and T
 To find the best moments of a long recording, use `create_reels` instead. This skill converts an
 edit that already exists.
 
-1. Create the new version with `add_sequence`: `width` 1080, `height` 1920, the same `fps`, and the
-   same tracks and clips as the original. Leave out all ids; new ones are assigned. Never change the
-   size of the original sequence.
-2. Set `fit` to `cover` with `set_media` on every video and image clip.
-3. Horizontal footage now overflows on the left and right. Its picture is about 3.16 times as wide
-   as the canvas, so `x` from -1.08 to 1.08 pans without showing borders. Ask where the subject is
-   if you cannot tell; 0 keeps the centre.
-4. Text: keep it within 85 % of the width by adding line breaks or reducing the size, and keep `y`
-   between -0.25 and 0.27, because apps cover the rest with buttons.
-5. If everything in the picture matters, for example a screen recording, call `blur_background` on
-   the clip. It shows the whole picture in front of a blurred copy.
+1. Call `make_vertical`. It adds a new vertical sequence and leaves the original as it is. The picture
+   follows whoever speaks, and texts are made to fit. If everything in the picture matters, for
+   example in a screen recording, set `whole_picture`.
+2. Look at the new sequence, whose id is in the answer, with `preview_frame`, once for every clip.
+3. If the wrong thing is in the picture, move the clip with `set_transform`. Horizontal footage is
+   about 3.16 times as wide as the canvas, so `x` from -1.08 to 1.08 pans without showing borders.
+   A clip that follows somebody has keyframes for x; remove them first with `set_keyframes`.
+4. Keep texts between -0.25 and 0.27 for `y`, because apps cover the rest with buttons.
+
+For a sequence that is vertical already, start with step 3. `follow_speaker` lets one clip follow
+whoever speaks, and `blur_background` shows its whole picture in front of a blurred copy.
