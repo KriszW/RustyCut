@@ -69,6 +69,9 @@ pub struct AssistantReply {
     /// Whether something went wrong after the first changes. The user can ask to go on.
     #[serde(default)]
     pub unfinished: bool,
+    /// Whether something was not possible without the speech model, which the user can download.
+    #[serde(default)]
+    pub needs_speech_model: bool,
 }
 
 fn tools(can_look: bool) -> Vec<Value> {
@@ -186,6 +189,7 @@ said in it. If an answer needs more than that, say so instead of guessing.",
         messages,
         can_look,
         steps: Vec::new(),
+        needs_speech_model: false,
     };
     let (reply, unfinished) = match talk.answer() {
         Ok(reply) => (reply, false),
@@ -198,7 +202,10 @@ said in it. If an answer needs more than that, say so instead of guessing.",
         ),
     };
     let Talk {
-        mut ws, mut steps, ..
+        mut ws,
+        mut steps,
+        needs_speech_model,
+        ..
     } = talk;
     if unfinished {
         close(&mut steps);
@@ -231,6 +238,7 @@ said in it. If an answer needs more than that, say so instead of guessing.",
         sequence_id,
         steps,
         unfinished,
+        needs_speech_model,
         command: (!edits.is_empty() && !same).then(|| Command::batch("Assistant", edits)),
     })
 }
@@ -245,6 +253,7 @@ struct Talk<'a> {
     can_look: bool,
     /// See [`AssistantReply::steps`].
     steps: Vec<Value>,
+    needs_speech_model: bool,
 }
 
 impl Talk<'_> {
@@ -347,6 +356,12 @@ impl Talk<'_> {
                         note
                     }
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(e @ Error::NoSpeechModel) => {
+                        self.needs_speech_model = true;
+                        let next = "The user sees a button for the download below your answer. \
+Ask them to press it and do not try this again.";
+                        json!({"error": e.to_string(), "next": next}).to_string()
+                    }
                     Err(e) => json!({"error": e.to_string()}).to_string(),
                 };
                 let mut short: String = content.chars().take(REMEMBERED_RESULT).collect();

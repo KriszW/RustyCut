@@ -539,10 +539,7 @@ pub fn transcript(folder: &Folder, asset: &Asset) -> Result<Vec<Segment>> {
 }
 
 fn require_model() -> Result<std::path::PathBuf> {
-    transcribe::installed_model().map_or_else(
-        || other("this needs the speech model, which has not been downloaded yet"),
-        Ok,
-    )
+    transcribe::installed_model().ok_or(Error::NoSpeechModel)
 }
 
 pub fn reels(

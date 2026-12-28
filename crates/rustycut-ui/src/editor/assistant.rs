@@ -26,6 +26,8 @@ struct Turn {
     steps: Vec<Value>,
     /// Whether the model had to stop before it was done.
     unfinished: bool,
+    /// Whether the speech model was missing for it.
+    needs_speech_model: bool,
 }
 
 #[component]
@@ -136,6 +138,7 @@ pub fn Assistant() -> impl IntoView {
                         changes: changes.filter_map(|c| Some(c.as_str()?.into())).collect(),
                         steps: list("steps"),
                         unfinished: answer["unfinished"] == true,
+                        needs_speech_model: answer["needs_speech_model"] == true,
                         ..Default::default()
                     });
                 }
@@ -155,6 +158,20 @@ pub fn Assistant() -> impl IntoView {
                 }
             }
         });
+    };
+    let last_was = move |what: fn(&Turn) -> bool| {
+        !work.is_running() && turns.with(|t| t.last().is_some_and(what))
+    };
+    let can_listen = move || session.installed.with(|i| i.speech_model);
+    // Without the old answer, which says that it is not possible.
+    let again = move |_| {
+        let question = turns.try_update(|t| {
+            let asked = t.iter().rposition(|t| t.from_user)?;
+            t.drain(asked..).next()
+        });
+        if let Some(question) = question.flatten() {
+            send(question.text);
+        }
     };
     let keys = move |ev: KeyboardEvent| {
         let options = matching.get_untracked();
@@ -208,9 +225,7 @@ pub fn Assistant() -> impl IntoView {
                         {(!turn.from_user).then(|| view! { <Changes list=turn.changes.clone() /> })}
                     </div>
                 </For>
-                <Show when=move || {
-                    !work.is_running() && turns.with(|t| t.last().is_some_and(|t| t.unfinished))
-                }>
+                <Show when=move || last_was(|t| t.unfinished)>
                     <button
                         type="button"
                         class="button small go-on"
@@ -219,7 +234,15 @@ pub fn Assistant() -> impl IntoView {
                         "Go on"
                     </button>
                 </Show>
+                <Show when=move || last_was(|t| t.needs_speech_model) && can_listen()>
+                    <button type="button" class="button small go-on" on:click=again>
+                        "Try again"
+                    </button>
+                </Show>
             </div>
+            <Show when=move || last_was(|t| t.needs_speech_model) && !can_listen()>
+                <SpeechModel />
+            </Show>
             <Running work />
             <Show when=not_set_up>
                 <div class="hint">

@@ -429,6 +429,16 @@ def test_the_assistant_can_be_watched_and_stopped(browser: Browser, model: tuple
     page.get_by_role("button", name="Go on").click()
     expect(page.get_by_text("That is all.")).to_be_visible(timeout=20_000)
     expect(page.get_by_role("button", name="Go on")).to_have_count(0)
+
+    # What needs the speech model offers to download it.
+    calls[0]["function"] = {"name": "add_captions", "arguments": "{}"}
+    answers.append({"role": "assistant", "content": None, "tool_calls": calls})
+    answers += [{"role": "assistant", "content": "Please press the button."}] * 2
+    message.fill("Add captions")
+    message.press("Enter")
+    expect(page.get_by_text("Please press the button.")).to_be_visible(timeout=20_000)
+    hint = page.locator(".chat .hint", has_text="Captions need a speech model")
+    expect(hint.get_by_role("button", name="Download")).to_be_enabled()
     assert errors == []
 
 

@@ -30,6 +30,8 @@ pub enum Error {
     Form,
     #[error("there is no language model at {0}. The address usually ends in /v1")]
     NoLlm(String),
+    #[error("this needs the speech model, which has not been downloaded yet")]
+    NoSpeechModel,
     #[error("{0}")]
     Other(String),
     #[error("cancelled")]
