@@ -908,8 +908,9 @@ fn clips_can_be_reversed_frozen_and_cut_at_silences() {
     assert_eq!(tracks[1].clips[0].start_ms, clips[0].end_ms());
     assert_eq!(clips.len(), 1);
     assert_eq!((clips[0].id.as_str(), clips[0].start_ms), ("c", 1000));
+    // At least 100 ms stay on both sides, whatever is asked for.
     assert!(
-        (450..=600).contains(&clips[0].duration_ms),
+        (650..=800).contains(&clips[0].duration_ms),
         "{}",
         clips[0].duration_ms
     );

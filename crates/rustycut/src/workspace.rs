@@ -938,7 +938,7 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 .any(|t| t.name == name);
             if is_clip_tool {
                 o.insert("tool".into(), json!(name));
-                let tool: ClipTool = serde_json::from_value(args)
+                let mut tool: ClipTool = serde_json::from_value(args)
                     .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
                 ws.reload_if_changed()?;
                 let (assets, command) = ws.clip_tool(&tool)?;
@@ -1007,6 +1007,16 @@ mod tests {
             .map(|s| s.name.len() + s.description.len() + s.input_schema.to_string().len())
             .sum();
         assert!(letters < 42_000, "{letters}");
+                if let ClipTool::RemoveSilences {
+                    min_silence_ms,
+                    padding_ms,
+                    ..
+                } = &mut tool
+                {
+                    // Models like to choose so little that quiet words disappear.
+                    *min_silence_ms = (*min_silence_ms).max(300);
+                    *padding_ms = (*padding_ms).max(100);
+                }
     }
 
     #[test]

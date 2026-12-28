@@ -124,10 +124,10 @@ pub enum ClipTool {
     /// Cut out the parts of a clip where nobody speaks and close the gaps.
     RemoveSilences {
         clip_id: String,
-        /// Shorter pauses stay.
+        /// Shorter pauses stay. At least 300.
         #[serde(default = "min_silence")]
         min_silence_ms: Ms,
-        /// What to keep before and after each sound.
+        /// What to keep before and after each sound. At least 100, or the ends of words get lost.
         #[serde(default = "padding")]
         padding_ms: Ms,
     },
