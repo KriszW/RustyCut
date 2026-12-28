@@ -684,7 +684,7 @@ fn in_place(mut command: Value) -> Vec<Value> {
     first.into_iter().chain(others).collect()
 }
 
-fn clip_in_place(clip: &mut Value) {
+pub(crate) fn clip_in_place(clip: &mut Value) {
     let Some(clip) = clip.as_object_mut() else {
         return;
     };

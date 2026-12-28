@@ -308,7 +308,11 @@ fn the_same_video_is_not_used_as_music() {
     ws.apply(serde_json::from_value(first).unwrap()).unwrap();
     let (config, requests) = fake_llm(vec![
         call("add_clip", add(2)),
-        call("add_clip", add(2)),
+        // The same with its settings in the wrong place.
+        call(
+            "add_clip",
+            json!({"track_id": tracks[2], "clip": {"type": "media", "asset_id": asset, "start_ms": 0, "duration_ms": 5000}}),
+        ),
         call("add_clip", add(1)),
         call("add_clip", add(1)),
         say("Done."),
@@ -317,6 +321,7 @@ fn the_same_video_is_not_used_as_music() {
     let answer = assistant::run(&ws, &config, &ask("add music and a split screen")).unwrap();
     assert_eq!(answer.changes, ["Added “talk.mp4”"]);
     let last = requests.iter().last().unwrap();
+    assert!(content(&last, 3).contains("which file to add"));
     assert!(content(&last, 5).contains("which file to add"));
     assert!(content(&last, 7).contains("the same call again"));
     assert!(content(&last, 9).contains("applied"));

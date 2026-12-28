@@ -708,7 +708,11 @@ fn doubled(project: &Project, tool: &str, args: &Value) -> Option<(bool, String)
         let mut notes = commands.filter_map(|c| doubled(project, c["op"].as_str()?, c));
         return notes.next();
     }
-    let read = |v: &Value| serde_json::from_value::<Clip>(v.clone()).ok();
+    let read = |v: &Value| {
+        let mut clip = v.clone();
+        workspace::clip_in_place(&mut clip);
+        serde_json::from_value::<Clip>(clip).ok()
+    };
     let (seq, kind, clips) = match tool {
         "add_clip" => {
             let id = args["track_id"].as_str()?;
