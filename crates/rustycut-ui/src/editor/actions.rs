@@ -1,6 +1,6 @@
 //! What can be done with the selected clips: clipboard, trimming to the playhead, clip tools.
 
-use crate::session::Session;
+use crate::session::{Session, added_sequences};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -24,6 +24,8 @@ pub struct ClipTool {
 pub enum Needs {
     /// A video that is shown in the picture.
     Picture,
+    /// The same, or an image.
+    Visible,
     Sound,
     /// Something on an audio track.
     Music,
@@ -114,6 +116,14 @@ pub const TOOLS: [ClipTool; 12] = [
         Needs::SlowMotion,
     ),
 ];
+
+/// Also for images, and with its own place in the settings.
+pub const HIDE_FACES: ClipTool = tool(
+    "hide_faces",
+    "Hide all faces",
+    "Finds every face and blurs it wherever it moves",
+    Needs::Visible,
+);
 
 impl Session {
     /// Selects one clip, or nothing with an empty id.
@@ -428,6 +438,7 @@ impl Session {
             let picture = asset.kind == AssetKind::Video && !on_audio_track;
             match needs {
                 Needs::Picture => picture,
+                Needs::Visible => asset.kind.is_visible() && !on_audio_track,
                 Needs::Sound => asset.has_audio && !clip.audio.muted,
                 Needs::Music => on_audio_track,
                 Needs::Either => asset.kind != AssetKind::Image,
@@ -461,11 +472,15 @@ impl Session {
         self.tool.begin(label);
         let clip_id = options["clip_id"].as_str().unwrap_or_default().to_string();
         let subject = move || {
-            let clip = self
-                .project
-                .try_with_untracked(|p| Some(p.find_clip(&clip_id)?.2.clone()));
-            let clip = clip.flatten()?;
+            let found = self.project.try_with_untracked(|p| {
+                let clip = p.find_clip(&clip_id)?.2.clone();
+                let asset = clip.media().and_then(|m| p.asset(&m.asset_id));
+                let hidden = asset.map(|a| a.hidden_areas.clone());
+                Some((clip, hidden))
+            });
+            let (clip, hidden) = found.flatten()?;
             Some((
+                hidden,
                 clip.start_ms,
                 clip.duration_ms,
                 clip.content,
@@ -481,6 +496,10 @@ impl Session {
                 }
                 Ok(result) => {
                     if self.apply_result(&result).await {
+                        let command = serde_json::from_value::<Command>(result["command"].clone());
+                        if let Some(id) = command.iter().flat_map(added_sequences).next() {
+                            self.select_sequence(&id);
+                        }
                         self.toasts.info(format!("{label}: done"));
                     }
                 }

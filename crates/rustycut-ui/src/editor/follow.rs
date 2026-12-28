@@ -1,7 +1,8 @@
-//! Lets a clip follow something in a video: a box is drawn around it on the preview.
+//! Choosing something in the picture by drawing a box around it, for a clip that should follow it or
+//! to hide it.
 
 use super::stage::follow_pointer;
-use crate::session::Session;
+use crate::session::{Picking, Session};
 use crate::ui::*;
 use leptos::html;
 use leptos::prelude::*;
@@ -15,11 +16,11 @@ const SMALLEST: f64 = 0.01;
 
 /// Part of the canvas, from 0 to 1.
 #[derive(Clone, Copy, PartialEq)]
-struct Area {
-    left: f64,
-    top: f64,
-    width: f64,
-    height: f64,
+pub struct Area {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 impl Area {
@@ -32,7 +33,7 @@ impl Area {
         }
     }
 
-    fn style(&self) -> String {
+    pub fn style(&self) -> String {
         format!(
             "left: {}%; top: {}%; width: {}%; height: {}%",
             self.left * 100.0,
@@ -65,13 +66,20 @@ impl Session {
         })
     }
 
-    fn choose_object(self) {
-        if self.picking.get_untracked() {
-            self.picking.set(false);
+    /// Starts or ends choosing something in the picture.
+    pub fn pick(self, purpose: Picking) {
+        if self.picking.get_untracked() == Some(purpose) {
+            self.picking.set(None);
             return;
         }
         self.playing.set(false);
-        let times = untrack(|| self.shared_times());
+        let times = match purpose {
+            Picking::Follow => untrack(|| self.shared_times()),
+            Picking::Hide => {
+                let clip = self.clip.get_untracked();
+                clip.map(|c| (c.start_ms, c.end_ms())).into_iter().collect()
+            }
+        };
         let at = self.playhead.get_untracked();
         if !times
             .iter()
@@ -80,13 +88,20 @@ impl Session {
         {
             self.seek(first);
         }
-        self.picking.set(true);
+        self.picking.set(Some(purpose));
     }
 
-    fn follow(self, area: Area) {
-        self.picking.set(false);
+    fn picked(self, area: Area) {
+        let Some(purpose) = self.picking.get_untracked() else {
+            return;
+        };
+        self.picking.set(None);
+        let (label, tool) = match purpose {
+            Picking::Follow => ("Follow an object", "follow_object"),
+            Picking::Hide => ("Hide something", "hide_object"),
+        };
         let options = json!({
-            "tool": "follow_object",
+            "tool": tool,
             "clip_id": self.selected.get_untracked(),
             "at_ms": self.playhead.get_untracked(),
             "x": area.left + area.width / 2.0 - 0.5,
@@ -94,11 +109,14 @@ impl Session {
             "width": area.width,
             "height": area.height,
         });
-        self.run_tool("Follow an object", options);
+        self.run_tool(label, options);
     }
 
     /// Where the selected clip is, if it only covers a part of the picture.
     fn own_area(self) -> Option<Area> {
+        if self.picking.get() != Some(Picking::Follow) {
+            return None;
+        }
         let clip = self.clip.get()?;
         let (project, sequence) = (self.project.get(), self.sequence.get());
         let local = (self.playhead.get() - clip.start_ms) as f64;
@@ -139,9 +157,9 @@ pub fn FollowButton() -> impl IntoView {
                 type="button"
                 class="button quiet wide"
                 title="Moves along with a face, a car or anything else in a video"
-                aria-pressed=move || session.picking.get().to_string()
+                aria-pressed=move || (session.picking.get() == Some(Picking::Follow)).to_string()
                 disabled=move || session.tool.is_running()
-                on:click=move |_| session.choose_object()
+                on:click=move |_| session.pick(Picking::Follow)
             >
                 <IconView icon=Icon::Follow />
                 "Follow an object"
@@ -158,7 +176,7 @@ pub fn ObjectPicker() -> impl IntoView {
         // It belongs to the clip for which it was opened.
         let now = session.selected.get();
         if before.is_some_and(|b| b != now) {
-            session.picking.set(false);
+            session.picking.set(None);
         }
         now
     });
@@ -193,13 +211,13 @@ pub fn ObjectPicker() -> impl IntoView {
                 drawn.try_set(None);
                 let large = |a: &Area| a.width >= SMALLEST && a.height >= SMALLEST;
                 if let Some(area) = area.filter(|a| finished && large(a)) {
-                    session.follow(area);
+                    session.picked(area);
                 }
             },
         );
     };
     view! {
-        <Show when=move || session.picking.get()>
+        <Show when=move || session.picking.get().is_some()>
             <div class="picker" node_ref=surface on:pointerdown=draw>
                 <Show when=move || drawn.with(Option::is_none)>
                     <div class="picker-own" style=move || own.get().map(|a| a.style())></div>
@@ -217,12 +235,16 @@ pub fn PickerBar() -> impl IntoView {
     let own = Memo::new(move |_| session.own_area());
     let use_own = move |_| {
         if let Some(area) = own.get_untracked() {
-            session.follow(area);
+            session.picked(area);
         }
+    };
+    let request = move || match session.picking.get() {
+        Some(Picking::Hide) => "Draw a box around what nobody should recognise",
+        _ => "Draw a box around what it should follow",
     };
     view! {
         <div class="transport picker-bar">
-            <span role="status">"Draw a box around what it should follow"</span>
+            <span role="status">{request}</span>
             <Show when=move || own.with(Option::is_some)>
                 <button type="button" class="button small" on:click=use_own>
                     "Use dashed box"
@@ -231,7 +253,7 @@ pub fn PickerBar() -> impl IntoView {
             <button
                 type="button"
                 class="button small"
-                on:click=move |_| session.picking.set(false)
+                on:click=move |_| session.picking.set(None)
             >
                 "Cancel"
             </button>

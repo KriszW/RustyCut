@@ -4,6 +4,7 @@
 use super::actions::{Needs, TOOLS};
 use super::follow::FollowButton;
 use super::grade::GradeFields;
+use super::hide::HideFields;
 use super::ramp::{RampField, has_ramp};
 use super::stage::set_text;
 use crate::session::Session;
@@ -760,6 +761,7 @@ fn ClipFields(kind: Kind) -> impl IntoView {
             <Timing has_speed />
         </Section>
         {has_speed.then(|| view! { <Tools /> })}
+        {matches!(kind, Kind::Picture { .. }).then(|| view! { <HideFields /> })}
         {sound
             .then(|| {
                 view! {

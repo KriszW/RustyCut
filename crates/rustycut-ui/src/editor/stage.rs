@@ -3,9 +3,10 @@
 
 use super::cameras::Cameras;
 use super::follow::{ObjectPicker, PickerBar};
+use super::hide::PointedArea;
 use super::painter::{Painter, Shown};
 use super::scopes::Scopes;
-use crate::session::Session;
+use crate::session::{Picking, Session};
 use crate::ui::*;
 use leptos::html;
 use leptos::prelude::*;
@@ -108,7 +109,7 @@ pub fn Stage() -> impl IntoView {
             // At the very end the last frame stays visible.
             let last = (s.duration_ms() - 1).max(0);
             let mut layers = layers_at(s, at.min(last));
-            if session.picking.get() {
+            if session.picking.get() == Some(Picking::Follow) {
                 // It could hide what it should follow.
                 session
                     .selected
@@ -178,6 +179,7 @@ pub fn Stage() -> impl IntoView {
                     <Handles layers size zoom space guides />
                     <OtherPeople layers size zoom />
                     <ObjectPicker />
+                    <PointedArea />
                 </div>
             </div>
             <Show when=move || cameras.get() && has_cameras.get()>
@@ -187,7 +189,7 @@ pub fn Stage() -> impl IntoView {
                 <Scopes layers />
             </Show>
             <Show
-                when=move || session.picking.get()
+                when=move || session.picking.get().is_some()
                 fallback=move || view! { <Transport lines scopes cameras has_cameras /> }
             >
                 <PickerBar />

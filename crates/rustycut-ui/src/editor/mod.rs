@@ -7,6 +7,7 @@ mod cameras;
 mod export;
 mod follow;
 mod grade;
+mod hide;
 pub mod history;
 mod inspector;
 mod library;
@@ -370,7 +371,9 @@ fn handle_keys(session: Session) {
             (false, "arrowup") => session.jump(false),
             (false, "arrowdown") => session.jump(true),
             (false, "delete" | "backspace") => session.delete(ev.shift_key()),
-            (false, "escape") if session.picking.get_untracked() => session.picking.set(false),
+            (false, "escape") if session.picking.get_untracked().is_some() => {
+                session.picking.set(None)
+            }
             (false, "escape") => session.select(""),
             (false, "arrowleft") => session.seek(session.playhead.get_untracked() - step),
             (false, "arrowright") => session.seek(session.playhead.get_untracked() + step),

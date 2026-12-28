@@ -1,6 +1,6 @@
 //! Context menus of the timeline, and the small window for renaming things.
 
-use super::actions::TOOLS;
+use super::actions::{HIDE_FACES, TOOLS};
 use crate::session::Session;
 use crate::ui::*;
 use leptos::html;
@@ -105,7 +105,8 @@ fn clip_items(session: Session) -> Vec<Vec<Item>> {
                 s.blur_background()
             }));
         }
-        let usable = TOOLS.into_iter().filter(|t| session.can_use(t.needs));
+        let all = TOOLS.into_iter().chain([HIDE_FACES]);
+        let usable = all.filter(|t| session.can_use(t.needs));
         tools.extend(usable.map(|t| item(t.label, "", true, move |s| s.use_tool(t))));
         if !tools.is_empty() {
             groups.push(tools);

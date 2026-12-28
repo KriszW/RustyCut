@@ -14,6 +14,7 @@ pub fn Auto() -> impl IntoView {
     view! {
         <SmartEdit />
         <Reels />
+        <Vertical />
     }
 }
 
@@ -257,6 +258,46 @@ fn Reels() -> impl IntoView {
                 </p>
             </Show>
         </section>
+    }
+}
+
+/// Only for a sequence that is not vertical yet.
+#[component]
+fn Vertical() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let whole = RwSignal::new(false);
+    let possible = Memo::new(move |_| {
+        session
+            .sequence
+            .with(|s| s.width >= s.height && s.duration_ms() > 0)
+    });
+    let start = move |_| {
+        let options = json!({
+            "tool": "make_vertical",
+            "sequence_id": session.sequence.with_untracked(|s| s.id.clone()),
+            "whole_picture": whole.get_untracked(),
+        });
+        session.run_tool("Vertical version", options);
+    };
+    view! {
+        <Show when=move || possible.get()>
+            <section class="auto-section">
+                <h2>"Vertical version"</h2>
+                <p class="muted">
+                    "Turns this edit into one for Shorts, Reels and TikTok. The picture follows the person who speaks. The original stays as it is."
+                </p>
+                {checkbox("Always show the whole width", whole, Signal::derive(|| false))}
+                <button
+                    type="button"
+                    class="button primary wide"
+                    disabled=move || !session.can_edit.get() || session.tool.is_running()
+                    on:click=start
+                >
+                    <IconView icon=Icon::Vertical />
+                    "Make vertical version"
+                </button>
+            </section>
+        </Show>
     }
 }
 

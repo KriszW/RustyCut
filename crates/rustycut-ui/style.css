@@ -2425,6 +2425,32 @@ button.track-name:hover {
   border-color: var(--color-primary);
 }
 
+.tool[aria-pressed="true"] {
+  border-color: var(--color-primary);
+}
+
+.hidden-areas {
+  display: grid;
+  gap: 4px;
+  max-height: 220px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.hidden-areas li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hidden-areas span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .button.recording {
   background: #b91c1c;
   color: #fff;
@@ -2528,12 +2554,18 @@ button.track-name:hover {
 }
 
 .picker-own,
-.picker-box {
+.picker-box,
+.pointed-area {
   position: absolute;
   pointer-events: none;
 }
 
-.picker-own[style] {
+.pointed-area {
+  border-radius: 50%;
+}
+
+.picker-own[style],
+.pointed-area[style] {
   border: 2px dashed #fff;
   box-shadow: 0 0 0 1px rgb(0 0 0 / 0.6);
 }

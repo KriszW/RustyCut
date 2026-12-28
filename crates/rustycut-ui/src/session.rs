@@ -62,6 +62,15 @@ enum Send {
     Presence(Presence),
 }
 
+/// What happens with something that is chosen in the picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Picking {
+    /// The selected clip follows it.
+    Follow,
+    /// It is hidden in the selected clip.
+    Hide,
+}
+
 #[derive(Clone, Copy)]
 pub struct Session {
     pub source: StoredValue<Source>,
@@ -89,8 +98,10 @@ pub struct Session {
     pub pointer: RwSignal<Option<(f64, f64)>>,
     pub media: RwSignal<HashMap<String, MediaLinks>>,
     pub waveforms: RwSignal<HashMap<String, Arc<Vec<u8>>>>,
-    /// Whether something in the picture is being chosen for the selected clip to follow.
-    pub picking: RwSignal<bool>,
+    /// For what something in the picture is being chosen.
+    pub picking: RwSignal<Option<Picking>>,
+    /// The hidden area that is pointed at in the list.
+    pub pointed_area: RwSignal<Option<String>>,
     /// The clip tool that is running. There is only one at a time.
     pub tool: Work,
     pub installed: RwSignal<Installed>,
@@ -168,7 +179,8 @@ impl Session {
             pointer: RwSignal::new(None),
             media: RwSignal::new(HashMap::new()),
             waveforms: RwSignal::new(HashMap::new()),
-            picking: RwSignal::new(false),
+            picking: RwSignal::new(None),
+            pointed_area: RwSignal::new(None),
             tool: Work::new(),
             installed: RwSignal::new(Installed::default()),
             sender: StoredValue::new(Some(sender)),
@@ -972,7 +984,7 @@ fn local_storage() -> Option<web_sys::Storage> {
     window().local_storage().ok().flatten()
 }
 
-fn added_sequences(command: &Command) -> Vec<String> {
+pub fn added_sequences(command: &Command) -> Vec<String> {
     match command {
         Command::Batch { commands, .. } => commands.iter().flat_map(added_sequences).collect(),
         Command::AddSequence { sequence, .. } => vec![sequence.id.clone()],
