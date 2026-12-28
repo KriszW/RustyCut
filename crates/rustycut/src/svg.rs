@@ -97,6 +97,61 @@ fn measure(t: &TextProps, lines: &[&str]) -> Metrics {
     }
 }
 
+/// The same text in lines that are not wider than `room`, if its words allow it.
+pub fn wrapped(t: &TextProps, room: f64) -> String {
+    let width = |line: &str| match t.uppercase {
+        true => measure(t, &[&line.to_uppercase()]).widths[0],
+        false => measure(t, &[line]).widths[0],
+    };
+    let fill = |line: &str, room: f64| {
+        let mut lines: Vec<String> = Vec::new();
+        for word in line.split_whitespace() {
+            let joined = lines.last().map(|last| format!("{last} {word}"));
+            match (joined.filter(|j| width(j) <= room), lines.last_mut()) {
+                (Some(joined), Some(last)) => *last = joined,
+                _ => lines.push(word.into()),
+            }
+        }
+        lines
+    };
+    let lines = t.text.split('\n').flat_map(|line| {
+        if width(line) <= room {
+            return vec![line.to_string()];
+        }
+        // Lines of a similar length look better than a single word in the last one.
+        let mut best = fill(line, room);
+        for percent in (50..100).rev().step_by(5) {
+            let closer = fill(line, room * percent as f64 / 100.0);
+            if closer.len() > best.len() {
+                break;
+            }
+            best = closer;
+        }
+        best
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Wraps a text and makes it smaller until it is not wider than `room`.
+pub fn fit(t: &mut TextProps, room: f64) {
+    if text(t).width <= room {
+        return;
+    }
+    t.text = wrapped(t, room - margin(t) * 2.0);
+    let width = text(t).width;
+    if width > room {
+        let k = room / width;
+        t.size *= k;
+        t.stroke_width *= k;
+        t.letter_spacing *= k;
+    }
+}
+
+/// What is free around the letters.
+fn margin(t: &TextProps) -> f64 {
+    t.stroke_width + t.size * if t.background.is_empty() { 0.12 } else { 0.3 }
+}
+
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -244,7 +299,7 @@ pub fn text_at(t: &TextProps, at_ms: Ms, duration_ms: Ms) -> Drawing {
     let runs = runs(t, &lines, at_ms as f64, duration_ms);
     let m = measure(t, &lines);
     let line = t.size * t.line_height;
-    let pad = t.stroke_width + t.size * if t.background.is_empty() { 0.12 } else { 0.3 };
+    let pad = margin(t);
     let widest = m.widths.iter().copied().fold(0.0, f64::max);
     let width = (widest + pad * 2.0).max(1.0);
     let height = line * lines.len() as f64 + pad * 2.0;

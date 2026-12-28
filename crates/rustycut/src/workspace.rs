@@ -411,9 +411,13 @@ fn shorten(tool: &str, schema: &mut Value) {
     fn drop_noise(schema: &mut Value) {
         match schema {
             Value::Object(o) => {
-                // Whether a number has 64 bits does not matter to anybody.
+                // Whether a number has 64 bits does not matter to anybody, and nobody tries less than 0
+                // where that makes no sense.
                 if o.get("format").is_some_and(Value::is_string) {
                     o.remove("format");
+                }
+                if o.get("minimum").is_some_and(|m| m.as_f64() == Some(0.0)) {
+                    o.remove("minimum");
                 }
                 if o.get("default").is_some_and(Value::is_object) {
                     o.remove("default");
@@ -425,6 +429,10 @@ fn shorten(tool: &str, schema: &mut Value) {
         }
     }
     drop_noise(schema);
+    // Only create_reels knows how good a reel is.
+    if let Some(Value::Object(sequence)) = schema.pointer_mut("/properties/sequence/properties") {
+        sequence.remove("reel");
+    }
     let mut refer = |path: &str, text: &str| {
         if let Some(part) = schema.pointer_mut(path) {
             let kind = part["type"].clone();
@@ -799,15 +807,20 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 ws.reload_if_changed()?;
                 let (assets, command) = ws.clip_tool(&tool)?;
                 // Some tools make hundreds of edits, which would only fill the memory of an agent.
-                let edits = match ws.apply(command)? {
-                    Command::Batch { commands, .. } => commands.len(),
-                    _ => 1,
+                let (edits, new) = match ws.apply(command)? {
+                    Command::Batch { commands, .. } => (commands.len(), None),
+                    Command::AddSequence { sequence, .. } => (1, Some(sequence.id.clone())),
+                    _ => (1, None),
                 };
-                return done(json!({
+                let mut result = json!({
                     "new_files": assets,
                     "edits": edits,
                     "note": "Call get_sequence to see the result.",
-                }));
+                });
+                if let Some(id) = new {
+                    result["new_sequence_id"] = json!(id);
+                }
+                return done(result);
             }
             o.insert("op".into(), json!(name));
             let command: Command = serde_json::from_value(args)
