@@ -62,10 +62,12 @@ impl LlmConfig {
             sent => sent.map_err(|e| net::unreachable(&self.base_url, e)),
         };
         let mut response = send()?;
-        if response.status().is_server_error() {
+        for _ in 0..2 {
             // Ollama does this when the model wrote a tool call that is not valid. The next answer is
             // usually better.
-            response = send()?;
+            if response.status().is_server_error() {
+                response = send()?;
+            }
         }
         let message = self.read(response)?["choices"][0]["message"].take();
         if message.is_object() {
