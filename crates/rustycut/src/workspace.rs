@@ -196,6 +196,11 @@ impl Workspace {
         Ok(command)
     }
 
+    /// How many edits can be undone.
+    pub(crate) fn undo_steps(&self) -> usize {
+        self.undo.len()
+    }
+
     pub fn undo(&mut self) -> Result<bool> {
         self.reload_if_changed()?;
         let Some(command) = self.undo.pop() else {
@@ -361,7 +366,7 @@ struct CutOutArgs {
     /// Empty for the main sequence.
     #[serde(default)]
     sequence_id: String,
-    /// Times on the timeline before the cut.
+    /// What disappears; everything else stays. Times on the timeline before the cut.
     parts: Vec<Part>,
 }
 
@@ -578,7 +583,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         tool(
             "cut_out",
-            "Cut parts out of the video on all tracks and close the gaps. The best way to remove a passage, the beginning or the end.",
+            "Cut parts out of the video on all tracks and close the gaps. The best way to remove a passage, the beginning or the end. Too coarse for single words: whole sentences would go. The answer says what was removed; undo it if that is wrong.",
             schema_of::<CutOutArgs>(),
         ),
         tool(
@@ -634,11 +639,8 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args).map_err(|e| Error::Other(format!("invalid arguments: {e}")))
 }
 
-/// A short description of the project, its content and the skills that can be used.
-pub fn overview(ws: &Workspace) -> Value {
-    let project = &ws.project;
-    let asset = |a: &Asset| {
-        let mut asset = json!({
+const SHORTEST_PART: Ms = 200;
+
 /// Only where each line begins: models took the end of a line for its beginning.
 fn transcript_lines(times: &str, said: &[Segment]) -> Value {
     const PAUSE: Ms = 2000;
@@ -660,6 +662,11 @@ fn transcript_lines(times: &str, said: &[Segment]) -> Value {
     })
 }
 
+/// A short description of the project, its content and the skills that can be used.
+pub fn overview(ws: &Workspace) -> Value {
+    let project = &ws.project;
+    let asset = |a: &Asset| {
+        let mut asset = json!({
             "id": a.id, "name": a.name, "kind": a.kind, "duration_ms": a.duration_ms,
             "length": time(a.duration_ms), "width": a.width, "height": a.height, "has_audio": a.has_audio, "missing": a.missing,
         });
@@ -836,7 +843,7 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
         "set_motion" => {
             ws.reload_if_changed()?;
             let args: MotionArgs = parse(args)?;
-            let Some((_, _, clip)) = ws.project.find_clip(&args.clip_id) else {
+            let Some((seq, _, clip)) = ws.project.find_clip(&args.clip_id) else {
                 return other(format!("clip not found: {}", args.clip_id));
             };
             let from = args.from_ms.map_or(0, |at| at - clip.start_ms).max(0);
@@ -846,17 +853,47 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 let (start, end) = (clip.start_ms, clip.end_ms());
                 return other(format!("the clip is only there from {start} to {end} ms"));
             }
+            let part = Part {
+                from_ms: clip.start_ms + from,
+                to_ms: Some(clip.start_ms + to),
+            };
+            let words = smart::said_during(&ws.folder, &ws.project, seq, &part);
+            let end = time(clip.start_ms + to);
+            let moves = format!("{} to {end}{words}", time(part.from_ms));
             ws.apply(set_motion(clip, args.motion, from..to))?;
-            done(json!({"applied": name}))
+            done(json!({"applied": name, "during": moves}))
         }
         "cut_out" => {
             ws.reload_if_changed()?;
             let args: CutOutArgs = parse(args)?;
             let seq = ws.sequence(&args.sequence_id)?;
             let (id, before) = (seq.id.clone(), seq.duration_ms());
+            for part in &args.parts {
+                // Models guess such times to get rid of single words, and hit something else.
+                if part
+                    .to_ms
+                    .is_some_and(|to| to - part.from_ms < SHORTEST_PART)
+                {
+                    return other(format!(
+                        "the part from {} is too short to be a passage, so nothing was cut. Single words cannot be cut out. If the user wanted that, say that it does not work",
+                        part.from_ms
+                    ));
+                }
+            }
+            let removed = args.parts.iter().map(|part| {
+                let words = smart::said_during(&ws.folder, &ws.project, seq, part);
+                let to = part.to_ms.map_or(before, |to| to.min(before));
+                format!("{} to {}{words}", time(part.from_ms), time(to))
+            });
+            let removed: Vec<String> = removed.collect();
             ws.apply(cut_out(&ws.project, &id, None, &args.parts)?)?;
             let after = ws.sequence(&id)?.duration_ms();
-            done(json!({"applied": name, "removed_ms": before - after, "duration_ms": after}))
+            done(json!({
+                "applied": name,
+                "removed": removed,
+                "removed_ms": before - after,
+                "duration_ms": after,
+            }))
         }
         "set_speed_ramp" => {
             ws.reload_if_changed()?;
@@ -970,6 +1007,16 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 o.insert("tool".into(), json!(name));
                 let mut tool: ClipTool = serde_json::from_value(args)
                     .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
+                if let ClipTool::RemoveSilences {
+                    min_silence_ms,
+                    padding_ms,
+                    ..
+                } = &mut tool
+                {
+                    // Models like to choose so little that quiet words disappear.
+                    *min_silence_ms = (*min_silence_ms).max(300);
+                    *padding_ms = (*padding_ms).max(100);
+                }
                 ws.reload_if_changed()?;
                 let (assets, command) = ws.clip_tool(&tool)?;
                 // Some tools make hundreds of edits, which would only fill the memory of an agent.
@@ -985,6 +1032,11 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 });
                 if let Some(id) = new {
                     result["new_sequence_id"] = json!(id);
+                }
+                if let ClipTool::RemoveSilences { .. } = tool {
+                    result["note"] = json!(
+                        "Only silence was cut. Spoken sounds like \"um\" are still there; say so if the user wanted them gone."
+                    );
                 }
                 return done(result);
             }
@@ -1037,16 +1089,6 @@ mod tests {
             .map(|s| s.name.len() + s.description.len() + s.input_schema.to_string().len())
             .sum();
         assert!(letters < 42_000, "{letters}");
-                if let ClipTool::RemoveSilences {
-                    min_silence_ms,
-                    padding_ms,
-                    ..
-                } = &mut tool
-                {
-                    // Models like to choose so little that quiet words disappear.
-                    *min_silence_ms = (*min_silence_ms).max(300);
-                    *padding_ms = (*padding_ms).max(100);
-                }
     }
 
     #[test]

@@ -290,6 +290,7 @@ pub fn close_gaps(track: &Track) -> Command {
 /// A part of the timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Part {
+    /// To keep only the start of the video, this is where the rest begins.
     pub from_ms: Ms,
     /// Leave out for everything until the end.
     #[serde(default, skip_serializing_if = "Option::is_none")]

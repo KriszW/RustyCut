@@ -351,11 +351,19 @@ impl Folder {
         Ok(path)
     }
 
+    fn analysis_path(&self, asset: &Asset) -> Result<PathBuf> {
+        self.cache_path(&format!("{}-analysis.json", Self::cache_key(asset)))
+    }
+
+    /// What was found out about a file earlier.
+    pub(crate) fn known_analysis(&self, asset: &Asset) -> Option<Analysis> {
+        let json = std::fs::read(self.analysis_path(asset).ok()?).ok()?;
+        serde_json::from_slice(&json).ok()
+    }
+
     pub fn analysis(&self, asset: &Asset, model: Option<&Path>) -> Result<Analysis> {
-        let path = self.cache_path(&format!("{}-analysis.json", Self::cache_key(asset)))?;
-        let cached: Option<Analysis> = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
+        let path = self.analysis_path(asset)?;
+        let cached = self.known_analysis(asset);
         let name = |m: &Path| {
             m.file_name()
                 .unwrap_or_default()

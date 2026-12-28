@@ -4,6 +4,7 @@
 //! original sequences are never changed.
 
 use crate::analysis::{Analysis, Segment, Span, captions};
+use crate::arrange::Part;
 use crate::command::Command;
 use crate::evaluate::{local_at, natural_size};
 use crate::folder::Folder;
@@ -495,14 +496,47 @@ pub fn sequence_transcript(
     folder: &Folder,
     project: &Project,
     seq: &Sequence,
-) -> Result<Vec<Segment>> {
     asset_ids: &[String],
+) -> Result<Vec<Segment>> {
     let model = require_model()?;
     let mut said = speech(project, seq, asset_ids, WORDS_PER_LINE, |asset| {
         Ok(folder.analysis(asset, Some(&model))?.sentences())
     })?;
     said.sort_by_key(|s| s.start_ms);
     Ok(said)
+}
+
+/// What is said in a part of a sequence as `: “words”`, as far as somebody listened to its files before.
+pub(crate) fn said_during(
+    folder: &Folder,
+    project: &Project,
+    seq: &Sequence,
+    part: &Part,
+) -> String {
+    let heard = |asset: &Asset| {
+        let known = folder.known_analysis(asset);
+        Ok(known.map(|a| a.sentences()).unwrap_or_default())
+    };
+    let mut words = speech(project, seq, &[], 1, heard).unwrap_or_default();
+    words.sort_by_key(|w| w.start_ms);
+    words.retain(|w| {
+        let middle = (w.start_ms + w.end_ms) / 2;
+        middle >= part.from_ms && part.to_ms.is_none_or(|to| middle < to)
+    });
+    if words.is_empty() {
+        return String::new();
+    }
+    let words: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    format!(": “{}”", beginning_and_end(&words))
+}
+
+fn beginning_and_end(words: &[&str]) -> String {
+    const EACH: usize = 10;
+    if words.len() <= 2 * EACH {
+        return words.join(" ");
+    }
+    let (start, end) = (&words[..EACH], &words[words.len() - EACH..]);
+    format!("{} … {}", start.join(" "), end.join(" "))
 }
 
 /// Captions for a timeline that already exists, on their own track. An older caption track is
@@ -1180,8 +1214,8 @@ mod tests {
             .map(|c| (c.start_ms, c.end_ms()))
             .collect();
         assert_eq!(got, [(10_000, 10_500), (10_500, 11_000), (11_000, 11_500)]);
-    }
-}
         // The first word is not in the clip.
         let line = &spoken_during(&clip, &said, 4)[0];
         assert_eq!((line.start_ms, line.text.as_str()), (10_000, "bbb ccc ddd"));
+    }
+}

@@ -211,6 +211,7 @@ said in it. If an answer needs more than that, say so instead of guessing.",
     let (reply, unfinished) = match talk.answer() {
         Ok(reply) => (reply, false),
         Err(Error::Cancelled) => return Err(Error::Cancelled),
+        removed: Vec::new(),
         Err(e) if talk.ws.log().is_empty() => return Err(e),
         // Minutes of work would be lost.
         Err(e) => (
@@ -226,9 +227,11 @@ said in it. If an answer needs more than that, say so instead of guessing.",
     } = talk;
     if unfinished {
         close(&mut steps);
+        removed,
     }
     let (before, after) = (workspace.project(), ws.project());
-    let changes = changes(before, after, &seq_id);
+    let mut changes = changes(before, after, &seq_id);
+    changes.extend(what_is_gone(&removed));
     let mut new = after.sequences.iter();
     let new = new.find(|s| before.sequence(&s.id).is_none());
     let sequence_id = new.map(|s| s.id.clone());
@@ -279,9 +282,35 @@ struct Talk<'a> {
 
 impl Talk<'_> {
     /// Tells the user what is happening. How long it takes is only known for some tools.
+    /// What was cut out, each with the number of steps that could be undone afterwards.
+    removed: Vec<(usize, Gone)>,
     fn begin(&self, step: impl Into<String>) {
         let job = &self.ws.folder.job;
         job.step(step);
+enum Gone {
+    /// When they were there and what was said.
+    Parts(Value),
+    Silence,
+}
+
+/// Cuts say little without what was there. This is also how the user notices a wrong one.
+fn what_is_gone(removed: &[(usize, Gone)]) -> Vec<String> {
+    const MOST: usize = 6;
+    let parts = removed.iter().filter_map(|(_, gone)| match gone {
+        Gone::Parts(parts) => parts.as_array(),
+        Gone::Silence => None,
+    });
+    let parts: Vec<&str> = parts.flatten().filter_map(Value::as_str).collect();
+    let shown = parts.iter().take(MOST).map(|p| format!("Removed {p}"));
+    let more = parts.len().saturating_sub(MOST);
+    let more = (more > 0).then(|| format!("Removed {more} more parts"));
+    // Models like to say that these are gone as well.
+    let silence = removed.iter().any(|(_, g)| matches!(g, Gone::Silence));
+    let silence =
+        silence.then(|| "Only silence was removed. Sounds like “um” are still there".to_string());
+    shown.chain(more).chain(silence).collect()
+}
+
         job.progress(0.0);
     }
 
@@ -369,10 +398,22 @@ impl Talk<'_> {
                     Err(e) => other(format!("the arguments are not valid JSON: {e}")),
                 };
                 let content = match outcome {
-                    Ok(ToolOutput::Json(v)) => v.to_string(),
+                    Ok(ToolOutput::Json(v)) => {
+                        match name {
+                            "cut_out" => {
+                                let parts = Gone::Parts(v["removed"].clone());
+                                self.removed.push((edits, parts));
+                            }
+                            "remove_silences" => self.removed.push((edits, Gone::Silence)),
+                            _ => {}
+                        }
+                        v.to_string()
+                    }
                     Ok(ToolOutput::Png(png)) => {
                         seen = self.ws.log().len();
                         let text = format!("Picture {}:", pictures.len() / 2 + 1);
+                let edits = self.ws.undo_steps();
+                self.removed.retain(|(at, _)| *at <= edits);
                         let note = format!("{text} see the next message.");
                         pictures.push(json!({"type": "text", "text": text}));
                         pictures.push(picture(&png)?);
@@ -411,7 +452,8 @@ Ask them to press it and do not try this again.";
     /// video, and the request to check it.
     fn result(&mut self, seen: usize) -> Result<Value> {
         let after = self.ws.project();
-        let list = changes(self.before, after, self.sequence_id);
+        let mut list = changes(self.before, after, self.sequence_id);
+        list.extend(what_is_gone(&self.removed));
         let mut question = if list.is_empty() {
             "Measured in the project: nothing is different from before my request.".to_string()
         } else {

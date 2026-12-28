@@ -492,6 +492,50 @@ fn talk() -> (tempfile::TempDir, Workspace) {
 }
 
 #[test]
+fn everybody_sees_which_words_were_removed() {
+    let (_dir, mut ws) = talk();
+    let project = ws.project();
+    let clip = json!({"start_ms": 0, "duration_ms": 60_000, "content": {"type": "media", "asset_id": project.assets[0].id}});
+    let track = project.sequences[0].tracks[0].id.clone();
+    let add = json!({"op": "add_clip", "track_id": track, "clip": clip});
+    ws.apply(serde_json::from_value(add).unwrap()).unwrap();
+    let parts = json!([{"from_ms": 10_000, "to_ms": 20_000}, {"from_ms": 55_000}]);
+    let (config, requests) = fake_llm(vec![
+        call("cut_out", json!({"parts": [{"from_ms": 0, "to_ms": 5000}]})),
+        call("undo", json!({})),
+        call(
+            "cut_out",
+            json!({"parts": [{"from_ms": 7000, "to_ms": 7050}]}),
+        ),
+        call("cut_out", json!({"parts": parts})),
+        say("Done."),
+        say("Done."),
+    ]);
+    let answer = assistant::run(&ws, &config, &ask("remove the third point")).unwrap();
+    let removed: Vec<_> = answer
+        .changes
+        .iter()
+        .filter(|c| c.starts_with("Removed"))
+        .collect();
+    let right = [
+        "Removed 0:10.0 to 0:20.0: “Mondat 2. Mondat 3.”",
+        "Removed 0:55.0 to 1:00.0: “Mondat 11.”",
+    ];
+    assert_eq!(removed, right);
+    let requests: Vec<_> = requests.iter().collect();
+    assert!(
+        requests[3]
+            .to_string()
+            .contains("too short to be a passage")
+    );
+    let check = requests.last().unwrap().to_string();
+    assert!(
+        check.contains(right[0]) && !check.contains("Removed 0:00.0"),
+        "{check}"
+    );
+}
+
+#[test]
 fn reels_are_chosen_by_what_is_said() {
     let (_dir, mut ws) = talk();
     let passages = json!({"passages": [
