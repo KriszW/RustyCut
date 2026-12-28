@@ -179,6 +179,19 @@ fn sequence(before: &Project, after: &Project, old: &Sequence, new: &Sequence) -
     }
 
     let mut groups = Groups::default();
+    for clip in &added {
+        let ClipContent::Media(props) = &clip.content else {
+            continue;
+        };
+        let props = MediaProps {
+            speed: 1.0,
+            ..props.clone()
+        };
+        let plain = Clip::new(clip.start_ms, clip.duration_ms, ClipContent::Media(props));
+        for what in differences(&plain, clip, false) {
+            groups.add(what, clip);
+        }
+    }
     for track in &new.tracks {
         // Everything behind a change in length moves along, which nobody asked for.
         let old_track = old.track(&track.id);
@@ -310,7 +323,11 @@ fn differences(old: &Clip, new: &Clip, cut: bool) -> Vec<&'static str> {
     }
 
     let (a, b) = (&old.transform, &new.transform);
-    add((a.x, a.y) != (b.x, b.y), "Changed the position");
+    let moved = match place(a) == place(b) {
+        true => "Changed the position a little",
+        false => place(b),
+    };
+    add((a.x, a.y) != (b.x, b.y), moved);
     add(a.scale != b.scale, "Changed the size");
     add(a.rotation != b.rotation, "Rotated");
     add(a.opacity != b.opacity, "Changed the opacity");
@@ -368,6 +385,29 @@ fn differences(old: &Clip, new: &Clip, cut: bool) -> Vec<&'static str> {
         add(trimmed && !ramp, "Changed the length");
     }
     list
+}
+
+/// Models mix up where 0 is and then say that something is at the top.
+fn place(t: &Transform) -> &'static str {
+    const EDGE: f64 = 1.0 / 6.0;
+    let side = |v: f64| (v > -EDGE) as usize + (v > EDGE) as usize;
+    [
+        [
+            "Moved to the top left",
+            "Moved to the top",
+            "Moved to the top right",
+        ],
+        [
+            "Moved to the left",
+            "Moved to the middle",
+            "Moved to the right",
+        ],
+        [
+            "Moved to the bottom left",
+            "Moved to the bottom",
+            "Moved to the bottom right",
+        ],
+    ][side(t.y)][side(t.x)]
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -458,6 +498,7 @@ mod tests {
         let mut p = Project::new("Test", ProjectKind::Horizontal);
         let talk = json!({"id": "talk", "path": "talk.mp4", "name": "talk.mp4", "kind": "video", "duration_ms": 60_000, "has_audio": true});
         p.assets = vec![serde_json::from_value(talk).unwrap()];
+        p.sequences[0].tracks[1].id = "top".into();
         for (track, id, start, content) in [
             (0, "a", 0, json!({"type": "media", "asset_id": "talk"})),
             (
@@ -504,7 +545,7 @@ mod tests {
             [
                 "Changed a text to “Bye”",
                 "Changed the style: the text “Bye”",
-                "Changed the position: the text “Bye”"
+                "Moved to the bottom: the text “Bye”"
             ]
         );
         let face = |id: &str| json!({"id": id, "name": "Face", "path": [[0, 1, 1, 9, 9]]});
@@ -519,6 +560,15 @@ mod tests {
         p.sequences[0].fps = 60;
         let elsewhere = format!("In “{}”: Changed the frame rate to 60", p.sequences[0].name);
         assert_eq!(changes(&before, &p, "another"), [elsewhere]);
+        // What was done to a new clip is not in “Added”.
+        let zoom = json!([{"property": "scale", "at_ms": 0, "value": 1.0}, {"property": "scale", "at_ms": 900, "value": 1.2}]);
+        let talk = json!({"type": "media", "asset_id": "talk"});
+        let clip =
+            json!({"start_ms": 20_000, "duration_ms": 40_000, "content": talk, "keyframes": zoom});
+        assert_eq!(
+            after(json!([{"op": "add_clip", "track_id": "top", "clip": clip}]))[..2],
+            ["Added “talk.mp4”", "Changed the movement: “talk.mp4”"]
+        );
         // Edits that cancel each other out are none.
         let colour = json!({"op": "set_effects", "clip_id": "a", "patch": {"saturation": 1.0}});
         assert_eq!(after(json!([grey("a"), colour])), [""; 0]);
