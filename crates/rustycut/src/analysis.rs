@@ -103,7 +103,13 @@ impl Analysis {
     /// Parts that contain sound, with a little room left around them.
     pub fn sounding(&self, duration: Ms, min_silence: Ms, padding: Ms) -> Vec<Span> {
         // Measured against the loud parts so that quiet recordings work too.
-        let threshold = (self.percentile(0.95) - 26.0).clamp(-60.0, -28.0);
+        let (loud, quiet) = (self.percentile(0.95), self.percentile(0.05));
+        let mut threshold = (loud - 26.0).clamp(-60.0, -28.0);
+        // In a noisy room not even the pauses are that quiet. Music has no pauses, but what is quiet
+        // in it is much closer to what is loud.
+        if quiet > threshold - 3.0 && loud - quiet > 15.0 {
+            threshold = quiet + (loud - quiet) * 0.25;
+        }
         let mut spans: Vec<Span> = Vec::new();
         for (i, &db) in self.loudness.iter().enumerate() {
             if db < threshold {
@@ -244,6 +250,20 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn finds_pauses_in_a_noisy_room_but_not_in_music() {
+        let recording = |pause: f32| {
+            let mut a = Analysis {
+                loudness: vec![-16.0; 100],
+                ..Default::default()
+            };
+            a.loudness[40..60].fill(pause);
+            a.sounding(5000, 500, 0).len()
+        };
+        assert_eq!(recording(-37.0), 2);
+        assert_eq!(recording(-28.0), 1);
     }
 
     #[test]
