@@ -79,12 +79,13 @@ def cameras(tmp_path_factory: pytest.TempPathFactory) -> list[Path]:
 
 @pytest.fixture(scope="module")
 def people(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Two people. The one on the left moves to the right."""
+    """Two people below a black edge. The one on the left moves to the right."""
     face = Path(__file__).parents[1] / "crates" / "rustycut" / "tests" / "face.jpg"
     file = tmp_path_factory.mktemp("media") / "people.mp4"
+    edge = "drawbox=h=40:color=black:t=fill"
     both = "[0:v]split[a][b];[1:v][a]overlay=x=60+100*t:y=80[c];[c][b]overlay=x=960:y=200"
     command = ["ffmpeg", "-v", "error", "-loop", "1", "-framerate", "30", "-i", str(face)]
-    command += ["-f", "lavfi", "-i", "color=gray:s=1280x720:r=30", "-filter_complex", both]
+    command += ["-f", "lavfi", "-i", f"color=gray:s=1280x720:r=30,{edge}", "-filter_complex", both]
     subprocess.run([*command, "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(file)], check=True)
     return file
 
@@ -146,6 +147,14 @@ def drag(page: Page, x: float, y: float, dx: float, dy: float) -> None:
     page.mouse.move(x + dx / 2, y + dy / 2, steps=3)
     page.mouse.move(x + dx, y + dy, steps=3)
     page.mouse.up()
+
+
+def brightness(screenshot: bytes, box: dict[str, float]) -> int:
+    """The mean of the middle of a box, from 0 to 255."""
+    x, y, w, h = box["x"], box["y"], box["width"], box["height"]
+    middle = f"crop={w / 2:.0f}:{h / 2:.0f}:{x + w / 4:.0f}:{y + h / 4:.0f},scale=1:1:flags=area"
+    command = ["ffmpeg", "-v", "error", "-i", "-", "-vf", middle, "-pix_fmt", "gray", "-f", "rawvideo", "-"]
+    return subprocess.run(command, input=screenshot, capture_output=True, check=True).stdout[0]
 
 
 def test_two_people_edit_one_video(browser: Browser, video: Path):
@@ -598,6 +607,13 @@ def test_faces_are_hidden_and_a_vertical_version_is_made(browser: Browser, peopl
     expect(page.locator(".clip")).to_have_count(1)
 
     # Both faces are found, and the preview draws the blur.
+    stage = page.locator(".overlay").bounding_box()
+    assert stage
+    for _ in range(40):
+        visible = page.screenshot()
+        if brightness(visible, stage) > 60:
+            break
+        page.wait_for_timeout(500)
     page.get_by_role("button", name="Hide all faces").click()
     expect(page.get_by_text("Hide all faces: done")).to_be_visible(timeout=120_000)
     hidden = page.locator(".hidden-areas li")
@@ -616,6 +632,8 @@ def test_faces_are_hidden_and_a_vertical_version_is_made(browser: Browser, peopl
         box = page.locator(".pointed-area").bounding_box()
         assert box
         places.append((box["x"] + box["width"] / 2 - stage["x"]) / stage["width"])
+        # Its colours are those of the face and not of another part of the picture.
+        assert brightness(page.screenshot(), box) == pytest.approx(brightness(visible, box), abs=25)
     assert min(places) < 0.3 and max(places) > 0.7
     hidden.nth(places.index(max(places))).get_by_role("button").click()
     expect(hidden).to_have_count(1)

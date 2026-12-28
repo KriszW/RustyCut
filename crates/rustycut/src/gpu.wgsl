@@ -315,11 +315,11 @@ fn compose(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return vec4f(clamp(result, vec3f(0.0), vec3f(1.0)), 1.0);
 }
 
-// The next smaller version of a texture.
+// The next smaller version of a texture. Its size is a parameter, because browsers only tell the size
+// of the largest version.
 @fragment
 fn halve(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let size = vec2f(max(textureDimensions(t0) / 2u, vec2u(1u)));
-    return textureSampleLevel(t0, smooth_sampler, position.xy / size, 0.0);
+    return textureSampleLevel(t0, smooth_sampler, position.xy * p.scratch.zw, 0.0);
 }
 
 fn brightness(c: vec3f) -> f32 {

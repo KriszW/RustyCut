@@ -186,14 +186,20 @@ pub struct Source {
 impl Source {
     /// Makes sure that an image has the smaller version `level`.
     fn shrink(&mut self, index: usize, level: u32, steps: &mut Vec<Step>) {
+        let (width, height) = self.plane(index);
         for next in self.levels[index] + 1..=level {
             let mut inputs = [Image::Empty; 7];
             inputs[0] = Image::Level(index, next - 1);
+            let part = |size: u32| 1.0 / (size >> next).max(1) as f64;
+            let params = Params {
+                scratch: row([0.0, 0.0, part(width), part(height)]),
+                ..Default::default()
+            };
             steps.push(Step::Draw {
                 pipeline: Pipeline::Halve,
                 target: Image::Level(index, next),
                 inputs,
-                params: Box::default(),
+                params: Box::new(params),
                 area: None,
             });
         }
