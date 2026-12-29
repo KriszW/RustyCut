@@ -5,6 +5,7 @@ mod assistant;
 mod auto;
 mod cameras;
 mod export;
+mod facecam;
 mod follow;
 mod grade;
 mod hide;

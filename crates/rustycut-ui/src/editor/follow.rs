@@ -33,6 +33,11 @@ impl Area {
         }
     }
 
+    /// From the left, top, right and bottom edge.
+    pub fn from_edges([left, top, right, bottom]: [f64; 4]) -> Area {
+        Area::between((left, top), (right, bottom))
+    }
+
     pub fn style(&self) -> String {
         format!(
             "left: {}%; top: {}%; width: {}%; height: {}%",

@@ -90,6 +90,20 @@ def people(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return file
 
 
+@pytest.fixture(scope="module")
+def stream(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A game with a camera at x 40 to 360 and y 500 to 680 of 1280 x 720."""
+    face = Path(__file__).parents[1] / "crates" / "rustycut" / "tests" / "face.jpg"
+    file = tmp_path_factory.mktemp("media") / "stream.mp4"
+    game = "[1:v]scroll=h=0.013:v=0.007,drawbox=x=40:y=500:w=320:h=180:color=navy:t=fill[game];"
+    command = ["ffmpeg", "-v", "error", "-loop", "1", "-framerate", "30", "-i", str(face)]
+    command += ["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30", "-f", "lavfi", "-i", "sine=frequency=300"]
+    command += ["-filter_complex", f"{game}[0:v]scale=130:-2[a];[game][a]overlay=x=140:y=520[out]"]
+    command += ["-map", "[out]", "-map", "2:a", "-t", "8", "-c:v", "libx264", "-pix_fmt", "yuv420p"]
+    subprocess.run([*command, "-c:a", "aac", str(file)], check=True)
+    return file
+
+
 @pytest.fixture
 def model():
     """Pretends to be a language model. Without prepared answers it thinks forever."""
@@ -662,6 +676,79 @@ def test_faces_are_hidden_and_a_vertical_version_is_made(browser: Browser, peopl
     if shots:
         page.locator(".clip").click()
         page.screenshot(path=Path(shots) / "vertical.png")
+    assert errors == []
+
+
+@pytest.mark.parametrize("phone", [False, True])
+def test_the_facecam_is_put_above_or_below_the_game(browser: Browser, stream: Path, phone: bool):
+    page, errors = open_page(browser, phone)
+    sign_in(page)
+    page.get_by_role("button", name="New project").click()
+    page.get_by_label("Name").fill("Stream on a phone" if phone else "Stream")
+    page.get_by_text("16:9 for YouTube").click()
+    page.get_by_role("button", name="Create").click()
+    with page.expect_file_chooser() as chooser:
+        page.get_by_role("button", name="Add files").click()
+    chooser.value.set_files(stream)
+    page.get_by_role("button", name="stream.mp4").click()
+    expect(page.locator(".clip")).to_have_count(1)
+    page.get_by_role("button", name="Auto", exact=True).click()
+    section = page.locator(".auto-section").filter(has=page.get_by_role("button", name="Make vertical version"))
+    section.get_by_role("button", name="On top").click()
+
+    # A box can be drawn, corrected at a corner and moved, or the app looks for the camera.
+    section.get_by_role("button", name="Mark the facecam").click()
+    dialog = page.get_by_role("dialog", name="Where is the facecam?")
+    done = dialog.get_by_role("button", name="Done")
+    expect(done).to_be_disabled()
+    expect(dialog.locator("video")).to_be_visible(timeout=60_000)
+    picture = dialog.locator(".facecam-picture").bounding_box()
+    assert picture and picture["width"] / picture["height"] == pytest.approx(16 / 9, abs=0.02)
+    x, y, w, h = picture["x"], picture["y"], picture["width"], picture["height"]
+
+    def edges() -> list[float]:
+        box = dialog.locator(".picker-box").bounding_box()
+        assert box
+        left, top = (box["x"] - x) / w, (box["y"] - y) / h
+        return [left, top, left + box["width"] / w, top + box["height"] / h]
+
+    drag(page, x + 0.1 * w, y + 0.2 * h, 0.2 * w, 0.3 * h)
+    assert edges() == pytest.approx([0.1, 0.2, 0.3, 0.5], abs=0.02)
+    drag(page, x + 0.3 * w, y + 0.5 * h, 0.1 * w, 0.1 * h)
+    assert edges() == pytest.approx([0.1, 0.2, 0.4, 0.6], abs=0.02)
+    drag(page, x + 0.2 * w, y + 0.4 * h, -0.5 * w, 0.1 * h)
+    assert edges() == pytest.approx([0, 0.3, 0.3, 0.7], abs=0.02)
+    page.keyboard.press("Tab")
+    dialog.locator(".facecam-picture").focus()
+    for _ in range(10):
+        page.keyboard.press("Shift+ArrowRight")
+    assert edges() == pytest.approx([0, 0.3, 0.35, 0.7], abs=0.02)
+    dialog.get_by_role("button", name="Find it").click()
+    expect(done).to_be_disabled()
+    expect(done).to_be_enabled(timeout=120_000)
+    assert edges() == pytest.approx([40 / 1280, 500 / 720, 360 / 1280, 680 / 720], abs=0.02)
+    shots = os.environ.get("RUSTYCUT_E2E_SHOTS")
+    size = "phone" if phone else "desktop"
+    if shots:
+        page.wait_for_timeout(500)
+        page.screenshot(path=Path(shots) / f"facecam-mark-{size}.png")
+    done.click()
+    expect(dialog).to_have_count(0)
+
+    page.get_by_role("button", name="Make vertical version").click()
+    expect(page.get_by_text("Vertical version: done")).to_be_visible(timeout=120_000)
+    expect(page.locator(".clip")).to_have_count(2)
+    places = page.get_by_role("group", name="Facecam", exact=True)
+    top, bottom = (places.last.get_by_role("button", name=n) for n in ("On top", "At the bottom"))
+    expect(top).to_have_attribute("aria-pressed", "true")
+    bottom.click()
+    expect(bottom).to_have_attribute("aria-pressed", "true", timeout=60_000)
+    expect(top).to_have_attribute("aria-pressed", "false")
+    if shots:
+        page.wait_for_timeout(2000)
+        page.screenshot(path=Path(shots) / f"facecam-{size}.png")
+    page.get_by_role("button", name="Undo").click()
+    expect(top).to_have_attribute("aria-pressed", "true")
     assert errors == []
 
 

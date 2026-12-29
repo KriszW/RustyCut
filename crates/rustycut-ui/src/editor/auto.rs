@@ -1,11 +1,13 @@
 //! Preview features: smart edit and reels.
 
 use super::assistant::SpeechModel;
+use super::facecam::{FacecamChoice, FacecamSection, Source, sources_of_sequence};
 use crate::session::Session;
 use crate::ui::*;
 use crate::work::{Running, Work};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use rustycut::facecam::FacecamPlace;
 use rustycut::{AssetKind, Command, Ms, ReelInfo};
 use serde_json::{Value, json};
 
@@ -15,6 +17,7 @@ pub fn Auto() -> impl IntoView {
         <SmartEdit />
         <Reels />
         <Vertical />
+        <FacecamSection />
     }
 }
 
@@ -172,6 +175,7 @@ fn Reels() -> impl IntoView {
     let captions = RwSignal::new(true);
     let judge = RwSignal::new(true);
     let follow = RwSignal::new(true);
+    let facecam = RwSignal::new(FacecamPlace::None);
     let no_speech = Signal::derive(move || session.installed.with(|i| !i.speech_model));
     let no_judge =
         Signal::derive(move || session.installed.with(|i| !i.speech_model || !i.assistant));
@@ -189,6 +193,19 @@ fn Reels() -> impl IntoView {
         })
     };
     let nothing = Signal::derive(move || !session.can_edit.get() || videos().is_empty());
+    // The one that is used comes first.
+    let sources = Memo::new(move |_| {
+        session.project.with(|p| {
+            let mut assets: Vec<_> = p.assets.iter().collect();
+            assets.sort_by_key(|a| std::cmp::Reverse(a.duration_ms));
+            let wanted = source.get();
+            let assets = assets.into_iter();
+            assets
+                .filter(|a| wanted.is_empty() || a.id == wanted)
+                .filter_map(|a| Source::new(a, a.duration_ms / 3))
+                .collect::<Vec<_>>()
+        })
+    });
     let start = move || {
         let options = json!({
             "asset_id": source.get_untracked(),
@@ -196,6 +213,7 @@ fn Reels() -> impl IntoView {
             "captions": captions.get_untracked(),
             "judge_content": judge.get_untracked(),
             "follow_speaker": follow.get_untracked(),
+            "facecam": facecam.get_untracked(),
         });
         run(session, "reels", options, work);
     };
@@ -241,6 +259,7 @@ fn Reels() -> impl IntoView {
             {checkbox("Add captions", captions, no_speech)}
             {checkbox("Keep the person who speaks in the picture", follow, Signal::derive(|| false))}
             {checkbox("Let the language model judge what is said", judge, no_judge)}
+            <FacecamChoice place=facecam sources />
             <Show when=move || no_judge.get()>
                 <p class="muted">
                     "Without the speech model and a language model, reels are chosen only by sound, pauses and cuts."
@@ -266,6 +285,8 @@ fn Reels() -> impl IntoView {
 fn Vertical() -> impl IntoView {
     let session = expect_context::<Session>();
     let whole = RwSignal::new(false);
+    let facecam = RwSignal::new(FacecamPlace::None);
+    let sources = Memo::new(move |_| sources_of_sequence(session));
     let possible = Memo::new(move |_| {
         session
             .sequence
@@ -276,6 +297,7 @@ fn Vertical() -> impl IntoView {
             "tool": "make_vertical",
             "sequence_id": session.sequence.with_untracked(|s| s.id.clone()),
             "whole_picture": whole.get_untracked(),
+            "facecam": facecam.get_untracked(),
         });
         session.run_tool("Vertical version", options);
     };
@@ -287,6 +309,7 @@ fn Vertical() -> impl IntoView {
                     "Turns this edit into one for Shorts, Reels and TikTok. The picture follows the person who speaks. The original stays as it is."
                 </p>
                 {checkbox("Always show the whole width", whole, Signal::derive(|| false))}
+                <FacecamChoice place=facecam sources />
                 <button
                     type="button"
                     class="button primary wide"

@@ -471,6 +471,13 @@ impl Session {
         }
         self.tool.begin(label);
         let clip_id = options["clip_id"].as_str().unwrap_or_default().to_string();
+        // Only this one changes a whole sequence. The others add a new one.
+        let arranged = (options["tool"] == "place_facecam").then(|| {
+            options["sequence_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        });
         let subject = move || {
             let found = self.project.try_with_untracked(|p| {
                 let clip = p.find_clip(&clip_id)?.2.clone();
@@ -487,11 +494,16 @@ impl Session {
                 clip.keyframes,
             ))
         };
-        let before = subject();
+        let sequence = move || {
+            let id = arranged.as_ref()?;
+            let project = self.project.try_get_untracked()?;
+            project.sequence(id).cloned()
+        };
+        let before = (subject(), sequence());
         spawn_local(async move {
             match self.run_job("clip_tool", options, self.tool).await {
-                Ok(_) if subject() != before => {
-                    let text = "the clip was changed in the meantime. Please try again.";
+                Ok(_) if (subject(), sequence()) != before => {
+                    let text = "this was changed in the meantime. Please try again.";
                     self.toasts.error(format!("{label}: {text}"));
                 }
                 Ok(result) => {
