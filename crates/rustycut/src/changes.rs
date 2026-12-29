@@ -1,6 +1,8 @@
 //! Says in plain words what is different between two versions of a project. The assistant shows this
 //! below its answer, because language models also claim things that they did not do.
 
+use crate::facecam::{self, FacecamPlace, is_divided};
+use crate::facecam_sync::followers;
 use crate::model::*;
 
 /// More than this is not read by anybody.
@@ -159,7 +161,19 @@ fn sequence(before: &Project, after: &Project, old: &Sequence, new: &Sequence) -
         list.push("Changed the background colour".into());
     }
 
-    let find = |seq: &'_ Sequence, id: &str| all_clips(seq).any(|(_, c)| c.id == id);
+    let placed = facecam::place(new);
+    let placed = (placed != facecam::place(old)).then_some(placed);
+    list.extend(placed.map(|place| {
+        let text = match place {
+            FacecamPlace::Top => "Put the facecam at the top",
+            FacecamPlace::Bottom => "Put the facecam at the bottom",
+            FacecamPlace::None => "Made the facecam and the rest one picture again",
+        };
+        text.to_string()
+    }));
+    let followers = followers(old, new);
+    let all_clips = |seq| all_clips(seq).filter(|(_, c)| !followers.contains(&c.id));
+    let find = |seq, id: &str| all_clips(seq).any(|(_, c)| c.id == id);
     let mut added: Vec<&Clip> = Vec::new();
     let mut pieces: Vec<(&Clip, usize)> = Vec::new();
     for (_, clip) in all_clips(new).filter(|(_, c)| !find(old, &c.id)) {
@@ -212,7 +226,9 @@ fn sequence(before: &Project, after: &Project, old: &Sequence, new: &Sequence) -
                 continue;
             };
             let cut = pieces.iter().any(|(p, _)| same_file(p, clip));
-            for what in differences(was, clip, cut) {
+            let divided = placed.is_some() && (is_divided(old, was) || is_divided(new, clip));
+            let makes_room = divided.then(|| in_the_place_of(was, clip));
+            for what in differences(makes_room.as_ref().unwrap_or(was), clip, cut) {
                 groups.add(what, clip);
             }
             let moved = was.start_ms != clip.start_ms && was.start_ms <= follows;
@@ -264,7 +280,28 @@ fn sequence(before: &Project, after: &Project, old: &Sequence, new: &Sequence) -
             time(was)
         ));
     }
+    if list.is_empty() && !followers.is_empty() {
+        list.push("Adjusted the facecam".into());
+    }
     list
+}
+
+/// A clip as it was, but where another version of it is and as large as that.
+fn in_the_place_of(was: &Clip, is: &Clip) -> Clip {
+    let place = |k: &&Keyframe| {
+        use KeyframeProperty::{Scale, X, Y};
+        matches!(k.property, X | Y | Scale)
+    };
+    let mut clip = was.clone();
+    let t = &is.transform;
+    (clip.transform.x, clip.transform.y, clip.transform.scale) = (t.x, t.y, t.scale);
+    clip.keyframes.retain(|k| !place(&k));
+    clip.keyframes
+        .extend(is.keyframes.iter().filter(place).cloned());
+    if let (ClipContent::Media(media), Some(now)) = (&mut clip.content, is.media()) {
+        media.fit = now.fit;
+    }
+    clip
 }
 
 /// Where the first clip begins that is new, gone or has another length.
@@ -588,6 +625,53 @@ mod tests {
         // Edits that cancel each other out are none.
         let colour = json!({"op": "set_effects", "clip_id": "a", "patch": {"saturation": 1.0}});
         assert_eq!(after(json!([grey("a"), colour])), [""; 0]);
+    }
+
+    #[test]
+    fn a_facecam_is_one_thing_with_its_game() {
+        use crate::facecam::correct;
+        use crate::facecam::tests::{CORNER, arranged, project};
+        use crate::facecam_sync::in_step;
+        let whole = project(CORNER);
+        let open = whole.sequences[0].id.clone();
+        let mut top = whole.clone();
+        arranged(&mut top, FacecamPlace::Top);
+        assert_eq!(changes(&whole, &top, &open), ["Put the facecam at the top"]);
+        assert_eq!(
+            changes(&top, &whole, &open),
+            ["Made the facecam and the rest one picture again"]
+        );
+        let after = |edit: Command| {
+            let mut p = top.clone();
+            p.apply(&in_step(&top, edit)).unwrap();
+            changes(&top, &p, &open)
+        };
+        let edit = |edit: Value| after(serde_json::from_value(edit).unwrap());
+        assert_eq!(
+            edit(json!({"op": "split_clip", "clip_id": "b", "at_ms": 3000})),
+            ["Cut “game” in 1 place"]
+        );
+        assert_eq!(
+            edit(json!({"op": "set_speed", "clip_id": "b", "speed": 2.0}))[..1],
+            ["Changed the speed: “game”"]
+        );
+        let elsewhere = Facecam::new([0.7, 0.0, 1.0, 0.3], FoundBy::Hand);
+        let moved = correct(&top, "game", Some(elsewhere)).unwrap();
+        assert!(after(moved).contains(&"Changed where the facecam is in “game”".to_string()));
+        // What is only done to the camera is told.
+        let track = top.sequences[0].tracks.iter();
+        let camera = track
+            .flat_map(|t| &t.clips)
+            .find(|c| c.transform.crop_right > 0.0);
+        let id = &camera.unwrap().id;
+        assert_eq!(
+            edit(json!({"op": "remove_clip", "clip_id": id})),
+            ["Removed “game”"]
+        );
+        assert_eq!(
+            edit(json!({"op": "set_effects", "clip_id": id, "patch": {"saturation": 0.0}})),
+            ["Changed the colours: “game”"]
+        );
     }
 
     #[test]

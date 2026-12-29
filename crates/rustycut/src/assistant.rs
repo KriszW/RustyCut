@@ -593,6 +593,8 @@ fn step(tool: &str, args: &Value) -> String {
         "smart_edit" => "Editing the videos together",
         "create_reels" => "Making reels",
         "cut_out" => "Cutting",
+        "place_facecam" | "mark_facecam" => "Looking for the facecam",
+        "make_vertical" => "Making a vertical version",
         "set_transform" | "set_keyframes" | "set_motion" => "Moving things",
         "set_effects" | "set_look" | "set_look_area" => "Changing the colours",
         "set_audio" => "Changing the sound",

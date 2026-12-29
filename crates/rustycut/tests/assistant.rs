@@ -1,6 +1,7 @@
 //! Runs the assistant against a scripted server that speaks the OpenAI chat format.
 
 use rustycut::assistant::{self, AssistantRequest, ChatTurn};
+use rustycut::facecam::{self, FacecamPlace};
 use rustycut::job::{Job, Report};
 use rustycut::llm::LlmConfig;
 use rustycut::media::{Cancel, Error};
@@ -191,6 +192,52 @@ fn a_change_that_was_only_claimed_is_asked_for_again() {
     let answer = assistant::run(&ws, &config, &ask("how long is it?")).unwrap();
     assert_eq!(answer.reply, "It is 0.9 seconds long.");
     assert!(answer.changes.is_empty() && answer.command.is_none());
+}
+
+#[test]
+fn a_facecam_can_be_marked_and_placed_with_words() {
+    let (_dir, mut ws) = workspace();
+    let asset = json!({
+        "id": "game", "name": "game.mp4", "path": "game.mp4", "kind": "video",
+        "duration_ms": 9000, "width": 1920, "height": 1080,
+    });
+    let clip = json!({"id": "a", "start_ms": 0, "duration_ms": 4000, "content": {
+        "type": "media", "asset_id": "game", "fit": "cover",
+    }});
+    let sequence = ws.project().sequences[0].id.clone();
+    let track = ws.project().sequences[0].tracks[0].id.clone();
+    for edit in [
+        json!({"op": "add_asset", "asset": asset}),
+        json!({"op": "add_clip", "track_id": track, "clip": clip}),
+    ] {
+        ws.apply(serde_json::from_value(edit).unwrap()).unwrap();
+    }
+    let area = json!({"asset_id": "game", "area": [0.0, 0.7, 0.25, 1.0]});
+    let (config, _requests) = fake_llm(vec![
+        call("mark_facecam", area),
+        call(
+            "place_facecam",
+            json!({"sequence_id": sequence, "place": "bottom"}),
+        ),
+        call("split_clip", json!({"clip_id": "a", "at_ms": 1500})),
+        say("Your facecam is at the bottom now."),
+        say("Your facecam is at the bottom now."),
+    ]);
+    let request = ask("put my facecam from the corner at the bottom and cut at 1.5 seconds");
+    let answer = assistant::run(&ws, &config, &request).unwrap();
+    assert_eq!(
+        answer.changes,
+        [
+            "Put the facecam at the bottom",
+            "Cut “game.mp4” in 1 place",
+            "Found the facecam in “game.mp4”",
+        ]
+    );
+    ws.apply(answer.command.unwrap()).unwrap();
+    let seq = &ws.project().sequences[0];
+    assert_eq!(facecam::place(seq), FacecamPlace::Bottom);
+    let clips: Vec<usize> = seq.tracks.iter().map(|t| t.clips.len()).collect();
+    assert_eq!(clips.iter().sum::<usize>(), 4, "{clips:?}");
 }
 
 #[test]

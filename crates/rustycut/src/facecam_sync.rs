@@ -2,7 +2,7 @@
 //! moving only one of them would show a face from another moment.
 
 use crate::command::Command;
-use crate::facecam::{holds_main, is_camera};
+use crate::facecam::{self, holds_main, is_camera};
 use crate::model::*;
 
 /// An edit together with what the facecams have to do because of it. A facecam that somebody moved
@@ -70,8 +70,8 @@ fn follow((before, old): State, (after, new): State) -> Vec<Command> {
         all.find(|c| c.id == id)
     };
     let same_camera = |was: &Clip, is: &Clip| {
-        let facecam = facecam(before, was);
-        facecam.is_some() && facecam == self::facecam(after, is)
+        let known = known(before, was);
+        known.is_some() && known == self::known(after, is)
     };
 
     let (mut gone, mut added) = (Vec::new(), Vec::new());
@@ -100,9 +100,9 @@ fn follow((before, old): State, (after, new): State) -> Vec<Command> {
     }
 
     // Parts that were cut off or copied.
-    let known = |clip: &Clip| games(old).any(|c| c.id == clip.id);
+    let was_there = |clip: &Clip| games(old).any(|c| c.id == clip.id);
     let alone = |clip: &Clip| !cameras(new).any(|c| same_time(c, clip));
-    for part in games(new).filter(|c| !known(c) && alone(c)) {
+    for part in games(new).filter(|c| !was_there(c) && alone(c)) {
         let similar = |game: &Clip| {
             (game.transform.y - part.transform.y).abs() < 1e-9 && same_camera(game, part)
         };
@@ -127,13 +127,43 @@ fn follow((before, old): State, (after, new): State) -> Vec<Command> {
     gone
 }
 
-fn facecam(project: &Project, clip: &Clip) -> Option<Facecam> {
+fn known(project: &Project, clip: &Clip) -> Option<Facecam> {
     project.asset(&clip.media()?.asset_id)?.facecam
 }
 
 fn speeds(clip: &Clip) -> impl Iterator<Item = &Keyframe> {
     let keys = clip.keyframes.iter();
     keys.filter(|k| k.property == KeyframeProperty::Speed)
+}
+
+/// Ids of the facecams that only did what their game did, or that were placed together with it. For
+/// everybody who reads what was changed, they are not a change of their own.
+#[cfg(feature = "native")]
+pub(crate) fn followers(old: &Sequence, new: &Sequence) -> Vec<String> {
+    let placed = facecam::place(old) != facecam::place(new);
+    let find = |seq: &'_ Sequence, id: &str| cameras(seq).any(|c| c.id == id);
+    let goes_along = |camera: &Clip, here: &Sequence, there: &Sequence| {
+        let Some(game) = games(here).find(|g| same_time(camera, g)) else {
+            return false;
+        };
+        let other = games(there).find(|g| g.id == game.id);
+        placed || other.is_none_or(|game| cameras(there).any(|c| same_time(c, game)))
+    };
+    let gone = cameras(old).filter(|c| !find(new, &c.id) && goes_along(c, old, new));
+    let added = cameras(new).filter(|c| !find(old, &c.id) && goes_along(c, new, old));
+    let adapted = cameras(new).filter(|camera| {
+        let was = cameras(old).find(|c| c.id == camera.id);
+        let game = was.and_then(|was| games(old).find(|g| same_time(was, g)));
+        let now = game.and_then(|game| games(new).find(|g| g.id == game.id));
+        match (was, game, now) {
+            (Some(was), Some(game), Some(now)) => adapt(was, game, now) == **camera,
+            _ => false,
+        }
+    });
+    gone.chain(added)
+        .chain(adapted)
+        .map(|c| c.id.clone())
+        .collect()
 }
 
 /// Whether two clips show the same moments of the same file at the same time.
@@ -209,7 +239,7 @@ mod tests {
     fn times(p: &Project) -> [Vec<(Ms, Ms, Ms)>; 2] {
         let time = |c: &Clip| (c.start_ms, c.end_ms(), c.media().unwrap().source_in_ms);
         let seq = &p.sequences[0];
-        let shown = games(seq).filter(|c| facecam(p, c).is_some());
+        let shown = games(seq).filter(|c| known(p, c).is_some());
         [shown.map(time).collect(), cameras(seq).map(time).collect()]
     }
 
