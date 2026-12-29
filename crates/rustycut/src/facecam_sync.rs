@@ -2,7 +2,7 @@
 //! moving only one of them would show a face from another moment.
 
 use crate::command::Command;
-use crate::facecam::{self, holds_main, is_camera};
+use crate::facecam::{holds_main, is_camera};
 use crate::model::*;
 
 /// An edit together with what the facecams have to do because of it. A facecam that somebody moved
@@ -140,7 +140,7 @@ fn speeds(clip: &Clip) -> impl Iterator<Item = &Keyframe> {
 /// everybody who reads what was changed, they are not a change of their own.
 #[cfg(feature = "native")]
 pub(crate) fn followers(old: &Sequence, new: &Sequence) -> Vec<String> {
-    let placed = facecam::place(old) != facecam::place(new);
+    let placed = crate::facecam::place(old) != crate::facecam::place(new);
     let find = |seq: &'_ Sequence, id: &str| cameras(seq).any(|c| c.id == id);
     let goes_along = |camera: &Clip, here: &Sequence, there: &Sequence| {
         let Some(game) = games(here).find(|g| same_time(camera, g)) else {

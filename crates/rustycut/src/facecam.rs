@@ -38,6 +38,9 @@ const LEAST_KEPT: f64 = 0.051;
 /// How far the middle of the game may move away from the middle of the picture, as a part of the
 /// visible width.
 const SLIDE: f64 = 0.25;
+/// The game keeps this distance to a camera, as a part of the width of the video, because boxes are
+/// usually a little inside of the real edge.
+const BESIDE: f64 = 0.01;
 /// Texts keep this distance to the camera, as a part of the height.
 const GAP: f64 = 0.015;
 /// Texts that are larger than this are not a caption or a title.
@@ -463,6 +466,7 @@ fn divide(
 /// `visible` is the part of it that fits on the canvas.
 fn slide(t: &Transform, facecam: &Facecam, visible: f64) -> f64 {
     let [left, _, right, _] = facecam.edges();
+    let (left, right) = (left - BESIDE, right + BESIDE);
     let (from, to) = (t.crop_left, 1.0 - t.crop_right);
     let middle = (from + to) / 2.0;
     let seen = |at: f64| {
@@ -824,11 +828,15 @@ pub(crate) mod tests {
             let (from, to) = (shown.in_picture(-0.5, 0.2).0, shown.in_picture(0.5, 0.2).0);
             (to.min(facecam[2]) - from.max(facecam[0]), game.transform.x)
         };
-        assert_eq!(seen(CORNER).1, 0.0, "it was not visible anyway");
+        assert_eq!(
+            seen([0.0, 0.7, 0.2, 1.0]).1,
+            0.0,
+            "it is not visible anyway"
+        );
         let (common, x) = seen([0.25, 0.7, 0.35, 0.9]);
-        assert!(common < 0.001 && x < 0.0, "{common} {x}");
+        assert!(common < -0.009 && x < 0.0, "{common} {x}");
         let (common, x) = seen([0.65, 0.7, 0.75, 0.9]);
-        assert!(common < 0.001 && x > 0.0, "{common} {x}");
+        assert!(common < -0.009 && x > 0.0, "{common} {x}");
         assert_eq!(seen([0.4, 0.7, 0.6, 0.95]).1, 0.0, "too much would be lost");
     }
 
