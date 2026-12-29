@@ -177,8 +177,12 @@ impl Job {
             return ours.or(theirs).cloned();
         };
         match (o.as_object(), t.as_object()) {
-            // A text and a video have no settings in common.
-            (Some(a), Some(b)) if a.get("type") == b.get("type") => {
+            // A text and a video have no settings in common, and the left edge of one facecam does not
+            // fit to the width of another.
+            (Some(a), Some(b))
+                if a.get("type") == b.get("type")
+                    && path.last().is_none_or(|name| name != "facecam") =>
+            {
                 let names: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
                 let mut result = Map::new();
                 for name in names {
@@ -643,6 +647,23 @@ mod tests {
         assert_eq!(
             moved.conflicts,
             ["a.mp4, \"Face\", path was changed on both sides"]
+        );
+
+        let cam = |on: &Project, edges| {
+            change(on, |p| {
+                p.assets[0].facecam = Some(Facecam::new(edges, true));
+            })
+        };
+        let base = cam(&base, [0.0, 0.0, 0.5, 0.5]);
+        let (ours, theirs) = (
+            cam(&base, [0.4, 0.0, 0.9, 0.5]),
+            cam(&base, [0.0, 0.0, 0.8, 0.5]),
+        );
+        let merged = merge(&base, &ours, &theirs).unwrap();
+        assert_eq!(merged.project.assets, ours.assets);
+        assert_eq!(
+            merged.conflicts,
+            ["a.mp4, facecam was changed on both sides"]
         );
     }
 

@@ -249,12 +249,12 @@ said in it. If an answer needs more than that, say so instead of guessing.",
     let new = new.find(|s| before.sequence(&s.id).is_none());
     let sequence_id = new.map(|s| s.id.clone());
     // Edits that cancel each other out would only be an empty step for the undo button.
-    let shown = |p: &Project| -> Vec<Vec<crate::HiddenArea>> {
+    let known = |p: &Project| -> Vec<(Vec<crate::HiddenArea>, Option<crate::Facecam>)> {
         let old = p.assets.iter().filter(|a| before.asset(&a.id).is_some());
-        old.map(|a| a.hidden_areas.clone()).collect()
+        old.map(|a| (a.hidden_areas.clone(), a.facecam)).collect()
     };
     let same = before.sequences == after.sequences
-        && shown(before) == shown(after)
+        && known(before) == known(after)
         && before.skills == after.skills
         && before.name == after.name;
     let (mut edits, mut assets) = (Vec::new(), Vec::new());

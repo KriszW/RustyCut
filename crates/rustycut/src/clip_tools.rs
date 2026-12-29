@@ -480,6 +480,7 @@ impl Subject<'_> {
         let mut asset = self.adopt(file, suffix)?;
         if asset.kind == AssetKind::Video {
             asset.hidden_areas = hidden;
+            asset.facecam = self.asset.facecam;
         }
         let command = Command::SetMedia {
             clip_id: self.clip.id.clone(),
@@ -664,6 +665,7 @@ impl Subject<'_> {
             return other("there is no picture at this moment");
         }
         let mut asset = self.adopt(&file, "frame")?;
+        asset.facecam = self.asset.facecam;
         asset.hidden_areas = self.asset.hidden_areas.clone();
         asset.hidden_areas.retain_mut(|area| {
             let place = area.at(source as f64);

@@ -984,6 +984,7 @@ mod tests {
             transfer: String::new(),
             missing: false,
             hidden_areas: Vec::new(),
+            facecam: None,
         }
     }
 

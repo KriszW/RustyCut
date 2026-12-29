@@ -42,6 +42,7 @@ fn project(clips: usize) -> Project {
         transfer: "bt709".into(),
         missing: false,
         hidden_areas: Vec::new(),
+        facecam: None,
     };
     p.assets.push(asset);
     let media = |i: usize| {

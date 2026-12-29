@@ -35,6 +35,7 @@ const FIRST: &[&str] = &[
 /// And these are long, so they come last.
 const LAST: &[&str] = &[
     "reel",
+    "facecam",
     "hidden_areas",
     "keyframes",
     "markers",

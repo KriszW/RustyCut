@@ -130,6 +130,50 @@ pub struct Asset {
     /// Faces and other things that nobody may recognise, wherever this file is used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_areas: Vec<HiddenArea>,
+    /// Where the camera of the person is, in a recording of a game or a screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facecam: Option<Facecam>,
+}
+
+/// The place of a small camera picture inside a video, in ten-thousandths of the whole picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct Facecam {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Somebody marked or corrected it, so it is never looked for again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hand: bool,
+}
+
+impl Facecam {
+    /// The smallest one that somebody can mark, in ten-thousandths of the picture.
+    pub const SMALLEST: u32 = 200;
+
+    /// Left, top, right and bottom as shares of the whole picture.
+    pub fn edges(&self) -> [f64; 4] {
+        let share = |v: u32| v as f64 / 10_000.0;
+        let (right, bottom) = (self.left + self.width, self.top + self.height);
+        [self.left, self.top, right, bottom].map(share)
+    }
+
+    /// The place with these edges, moved and shrunk so that it is inside the picture.
+    pub fn new([left, top, right, bottom]: [f64; 4], by_hand: bool) -> Facecam {
+        let side = |from: f64, to: f64| {
+            let whole = |v: f64| (v.clamp(0.0, 1.0) * 10_000.0).round() as u32;
+            let from = whole(from).min(10_000 - Self::SMALLEST);
+            (from, whole(to).max(from + Self::SMALLEST) - from)
+        };
+        let ((left, width), (top, height)) = (side(left, right), side(top, bottom));
+        Facecam {
+            left,
+            top,
+            width,
+            height,
+            by_hand,
+        }
+    }
 }
 
 /// An ellipse that is blurred in every picture of a file. It belongs to the file and not to a clip,

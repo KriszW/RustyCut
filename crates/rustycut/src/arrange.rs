@@ -677,6 +677,7 @@ mod tests {
             transfer: String::new(),
             missing: false,
             hidden_areas: Vec::new(),
+            facecam: None,
         });
         for (track, id, start) in [(0, "a", 0), (0, "b", 1000), (0, "c", 2000), (1, "d", 1500)] {
             let content = ClipContent::Media(MediaProps {

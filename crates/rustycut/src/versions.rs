@@ -43,6 +43,12 @@ impl Project {
                     areas: old.hidden_areas.clone(),
                 });
             }
+            if now.is_some_and(|a| a.facecam != old.facecam) {
+                commands.push(Command::SetFacecam {
+                    asset_id: old.id.clone(),
+                    facecam: old.facecam,
+                });
+            }
         }
         let added = self
             .skills
@@ -155,6 +161,7 @@ mod tests {
             name: String::new(),
             path: vec![[0, 5000, 5000, 1000, 1000]],
         }];
+        now.assets[1].facecam = Some(Facecam::new([0.0, 0.0, 0.3, 0.3], false));
 
         let before = now.clone();
         let back = now.apply(&now.change_into(&old)).unwrap();

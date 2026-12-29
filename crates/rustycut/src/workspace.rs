@@ -330,6 +330,7 @@ const INTERNAL: &[&str] = &[
     "update_asset",
     "remove_asset",
     "set_hidden",
+    "set_facecam",
     "join_clip",
 ];
 
@@ -797,6 +798,9 @@ pub fn overview(ws: &Workspace) -> Value {
                 None => json!({"id": h.id, "name": h.name}),
             };
             asset["hidden_areas"] = a.hidden_areas.iter().map(area).collect();
+        }
+        if a.facecam.is_some() {
+            asset["has_facecam"] = json!(true);
         }
         asset
     };

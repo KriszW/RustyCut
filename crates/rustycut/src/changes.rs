@@ -66,6 +66,7 @@ pub fn changes(before: &Project, after: &Project, open: &str) -> Vec<String> {
         .filter_map(|a| Some((before.asset(&a.id)?, a)))
     {
         list.extend(hidden(old, new));
+        list.extend(facecam(old, new));
     }
     let files = after.assets.iter();
     let files = files.filter(|a| before.asset(&a.id).is_none());
@@ -109,6 +110,16 @@ fn hidden(old: &Asset, new: &Asset) -> Vec<String> {
         list.push(format!("Changed what is hidden in “{}”", new.name));
     }
     list
+}
+
+fn facecam(old: &Asset, new: &Asset) -> Option<String> {
+    let what = match (old.facecam, new.facecam) {
+        (old, new) if old == new => return None,
+        (None, _) => "Found the facecam in",
+        (_, None) => "Forgot the facecam in",
+        _ => "Changed where the facecam is in",
+    };
+    Some(format!("{what} “{}”", new.name))
 }
 
 /// Things that were changed in the same way are said together.
@@ -553,6 +564,11 @@ mod tests {
         assert_eq!(
             after(json!([hide(json!([face("a")]))])),
             ["Hid “Face” in “talk.mp4”"]
+        );
+        let facecam = json!({"left": 0, "top": 0, "width": 3000, "height": 3000});
+        assert_eq!(
+            after(json!([{"op": "set_facecam", "asset_id": "talk", "facecam": facecam}])),
+            ["Found the facecam in “talk.mp4”"]
         );
         // Nobody would look for it in a sequence that is not open.
         let before = project();

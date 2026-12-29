@@ -57,12 +57,17 @@ pub enum Command {
     RenameProject { name: String },
     /// Register a media file that is already in the project folder.
     AddAsset { asset: Asset },
-    /// Replace the stored details of a media file. Its hidden areas stay as they are.
+    /// Replace the stored details of a media file. Its hidden areas and its facecam stay as they are.
     UpdateAsset { asset: Asset },
     /// Replace all hidden areas of a media file.
     SetHidden {
         asset_id: String,
         areas: Vec<HiddenArea>,
+    },
+    /// Say where the camera of the person is in a video, or that there is none with null.
+    SetFacecam {
+        asset_id: String,
+        facecam: Option<Facecam>,
     },
     /// Forget a media file. It must not be used by any clip.
     RemoveAsset { asset_id: String },
@@ -390,6 +395,7 @@ impl Project {
                     .ok_or_else(|| EditError::NotFound("asset", asset.id.clone()))?;
                 let asset = Asset {
                     hidden_areas: slot.hidden_areas.clone(),
+                    facecam: slot.facecam,
                     ..asset.clone()
                 };
                 Ok(Command::UpdateAsset {
@@ -409,6 +415,21 @@ impl Project {
                 Ok(Command::SetHidden {
                     asset_id: asset_id.clone(),
                     areas: std::mem::replace(&mut asset.hidden_areas, areas.clone()),
+                })
+            }
+            Command::SetFacecam { asset_id, facecam } => {
+                check_facecam(facecam.as_ref())?;
+                let asset = self
+                    .assets
+                    .iter_mut()
+                    .find(|a| a.id == *asset_id)
+                    .ok_or_else(|| EditError::NotFound("asset", asset_id.clone()))?;
+                if !asset.kind.is_visible() && facecam.is_some() {
+                    return invalid("only videos and pictures can have a facecam");
+                }
+                Ok(Command::SetFacecam {
+                    asset_id: asset_id.clone(),
+                    facecam: std::mem::replace(&mut asset.facecam, *facecam),
                 })
             }
             Command::RemoveAsset { asset_id } => {
@@ -1362,7 +1383,21 @@ fn check_asset(asset: &Asset) -> Result<()> {
     if !(0..=MAX_DURATION).contains(&asset.duration_ms) {
         return invalid("media duration is out of range");
     }
+    check_facecam(asset.facecam.as_ref())?;
     check_hidden(&asset.hidden_areas)
+}
+
+fn check_facecam(facecam: Option<&Facecam>) -> Result<()> {
+    let fits = |from: u32, size: u32| {
+        let end = from.checked_add(size);
+        size >= Facecam::SMALLEST && end.is_some_and(|end| end <= 10_000)
+    };
+    match facecam {
+        Some(f) if !fits(f.left, f.width) || !fits(f.top, f.height) => {
+            invalid("the facecam has to be inside the picture and not too small")
+        }
+        _ => Ok(()),
+    }
 }
 
 fn check_hidden(areas: &[HiddenArea]) -> Result<()> {
@@ -1433,6 +1468,7 @@ mod tests {
                 transfer: String::new(),
                 missing: false,
                 hidden_areas: Vec::new(),
+                facecam: None,
             },
         })
         .unwrap();
@@ -1491,6 +1527,7 @@ mod tests {
             r#"{"op":"update_marker","marker_id":"m1","at_ms":2000,"label":"Later"}"#.into(),
             r#"{"op":"remove_marker","marker_id":"m2"}"#.into(),
             r#"{"op":"set_hidden","asset_id":"vid","areas":[{"id":"h","path":[[0,5000,5000,900,900]]}]}"#.into(),
+            r#"{"op":"set_facecam","asset_id":"vid","facecam":{"left":7000,"top":7000,"width":3000,"height":3000}}"#.into(),
             r#"{"op":"save_skill","skill":{"name":"a","description":"d","instructions":"i"}}"#.into(),
             r#"{"op":"save_skill","skill":{"name":"b","description":"new","instructions":"i"}}"#.into(),
             r#"{"op":"remove_skill","name":"b"}"#.into(),
@@ -1561,14 +1598,30 @@ mod tests {
         assert_eq!(at(&p, 3001.0), [[0.0; 4]; 0]);
 
         // Replacing a file must not show a face again.
+        let facecam = Facecam::new([0.7, 0.7, 1.2, 0.71], true);
+        p.apply(&Command::SetFacecam {
+            asset_id: "vid".into(),
+            facecam: Some(facecam),
+        })
+        .unwrap();
         let mut other = p.assets[0].clone();
         other.hidden_areas.clear();
+        other.facecam = None;
         other.size_bytes = 5;
         let back = p.apply(&Command::UpdateAsset { asset: other }).unwrap();
         assert_eq!(
             (p.assets[0].hidden_areas.len(), p.assets[0].size_bytes),
             (1, 5)
         );
+        assert_eq!(p.assets[0].facecam, Some(facecam));
+        let outside = Command::SetFacecam {
+            asset_id: "vid".into(),
+            facecam: Some(Facecam {
+                left: 7001,
+                ..facecam
+            }),
+        };
+        assert!(p.apply(&outside).is_err());
         p.apply(&hide(Vec::new())).unwrap();
         p.apply(&back).unwrap();
         assert_eq!(

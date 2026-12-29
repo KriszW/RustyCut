@@ -515,6 +515,7 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
             transfer: String::new(),
             missing: false,
             hidden_areas: Vec::new(),
+            facecam: None,
         });
     }
     let mut c = command("ffprobe", "RUSTYCUT_FFPROBE");
@@ -598,6 +599,7 @@ pub fn probe(file: &Path, relative: &str) -> Result<Asset> {
             .to_string(),
         missing: false,
         hidden_areas: Vec::new(),
+        facecam: None,
     })
 }
 
