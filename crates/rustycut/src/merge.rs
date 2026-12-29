@@ -651,7 +651,7 @@ mod tests {
 
         let cam = |on: &Project, edges| {
             change(on, |p| {
-                p.assets[0].facecam = Some(Facecam::new(edges, true));
+                p.assets[0].facecam = Some(Facecam::new(edges, FoundBy::Hand));
             })
         };
         let base = cam(&base, [0.0, 0.0, 0.5, 0.5]);

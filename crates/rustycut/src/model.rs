@@ -142,9 +142,21 @@ pub struct Facecam {
     pub top: u32,
     pub width: u32,
     pub height: u32,
-    /// Somebody marked or corrected it, so it is never looked for again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub by_hand: bool,
+    #[serde(default)]
+    pub found_by: FoundBy,
+}
+
+/// How sure it is that a facecam is there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundBy {
+    /// Its edges can be seen.
+    #[default]
+    Edges,
+    /// The box is a guess around the face.
+    Face,
+    /// Somebody marked or corrected it.
+    Hand,
 }
 
 impl Facecam {
@@ -159,7 +171,7 @@ impl Facecam {
     }
 
     /// The place with these edges, moved and shrunk so that it is inside the picture.
-    pub fn new([left, top, right, bottom]: [f64; 4], by_hand: bool) -> Facecam {
+    pub fn new([left, top, right, bottom]: [f64; 4], found_by: FoundBy) -> Facecam {
         let side = |from: f64, to: f64| {
             let whole = |v: f64| (v.clamp(0.0, 1.0) * 10_000.0).round() as u32;
             let from = whole(from).min(10_000 - Self::SMALLEST);
@@ -171,7 +183,7 @@ impl Facecam {
             top,
             width,
             height,
-            by_hand,
+            found_by,
         }
     }
 }

@@ -31,6 +31,8 @@ pub mod clip_tools;
 #[cfg(feature = "native")]
 mod document;
 #[cfg(feature = "native")]
+mod facecam_finder;
+#[cfg(feature = "native")]
 pub mod folder;
 #[cfg(feature = "native")]
 pub mod git;

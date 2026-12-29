@@ -1598,7 +1598,7 @@ mod tests {
         assert_eq!(at(&p, 3001.0), [[0.0; 4]; 0]);
 
         // Replacing a file must not show a face again.
-        let facecam = Facecam::new([0.7, 0.7, 1.2, 0.71], true);
+        let facecam = Facecam::new([0.7, 0.7, 1.2, 0.71], FoundBy::Hand);
         p.apply(&Command::SetFacecam {
             asset_id: "vid".into(),
             facecam: Some(facecam),

@@ -161,7 +161,7 @@ mod tests {
             name: String::new(),
             path: vec![[0, 5000, 5000, 1000, 1000]],
         }];
-        now.assets[1].facecam = Some(Facecam::new([0.0, 0.0, 0.3, 0.3], false));
+        now.assets[1].facecam = Some(Facecam::new([0.0, 0.0, 0.3, 0.3], FoundBy::Edges));
 
         let before = now.clone();
         let back = now.apply(&now.change_into(&old)).unwrap();

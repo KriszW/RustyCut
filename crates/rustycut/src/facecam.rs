@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FacecamPlace {
-    /// The picture is not divided.
     #[default]
     None,
     Top,
@@ -105,6 +104,53 @@ pub fn place(seq: &Sequence) -> FacecamPlace {
 
 fn is_camera(track: &Track) -> bool {
     track.kind == TrackKind::Visual && track.name == TRACK
+}
+
+/// Whether the picture of a sequence can be divided at all.
+pub fn check(project: &Project, seq: &Sequence) -> Result<()> {
+    if seq.height <= seq.width {
+        return Err(EditError::Invalid(
+            "only a vertical video can be divided; make a vertical version first".into(),
+        ));
+    }
+    let video = |clip: &Clip| {
+        main_asset(project, seq, clip).is_some_and(|asset| asset.kind == AssetKind::Video)
+    };
+    let mut tracks = seq.tracks.iter().filter(|t| t.locked && holds_main(t));
+    match tracks.find(|t| t.clips.iter().any(video)) {
+        Some(track) => Err(EditError::Locked(track.name.clone())),
+        None => Ok(()),
+    }
+}
+
+/// Whether the facecam of a clip has a part of its own.
+pub fn is_divided(seq: &Sequence, clip: &Clip) -> bool {
+    belonging(&old_cameras(seq), clip).is_some()
+}
+
+/// Moves captions that are about to be added away from a camera.
+pub fn make_room(project: &Project, seq: &Sequence, captions: &mut Track) {
+    let panels = old_cameras(seq).into_iter().filter_map(|camera| {
+        let asset = project.asset(&camera.media()?.asset_id)?;
+        let (shape, top) = (shape(asset, &camera.transform), camera.transform.y < 0.0);
+        Some(Panels::new(seq, shape, top))
+    });
+    let Some(panels) = panels.max_by(|a, b| a.camera.total_cmp(&b.camera)) else {
+        return;
+    };
+    let alone = Sequence {
+        tracks: vec![captions.clone()],
+        ..seq.clone()
+    };
+    for command in move_texts(project, &alone, None, Some(panels)) {
+        let Command::SetTransform { clip_id, patch } = command else {
+            continue;
+        };
+        let clips = captions.clips.iter_mut();
+        for clip in clips.filter(|c| c.id == clip_id) {
+            patch.apply(&mut clip.transform);
+        }
+    }
 }
 
 /// Clips of videos that are the picture itself and not something in front of it.
@@ -206,9 +252,7 @@ fn plan(
         .sequence(sequence_id)
         .ok_or_else(|| EditError::NotFound("sequence", sequence_id.into()))?;
     let invalid = |text: &str| Err(EditError::Invalid(text.into()));
-    if seq.height <= seq.width {
-        return invalid("only a vertical video can be divided; make a vertical version first");
-    }
+    check(project, seq)?;
     let old = old_cameras(seq);
     let mut commands = Vec::new();
     // What is left of the tracks, from the bottom to the top.
@@ -237,6 +281,7 @@ fn plan(
                 continue;
             }
             if track.locked {
+                // A picture on a track that has no videos.
                 return Err(EditError::Locked(track.name.clone()));
             }
             let mut new = clip.clone();
@@ -658,7 +703,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 has_audio: true,
-                facecam: (id == "game").then(|| Facecam::new(facecam, false)),
+                facecam: (id == "game").then(|| Facecam::new(facecam, FoundBy::Edges)),
                 ..serde_json::from_value(serde_json::json!({
                     "id": id, "name": id, "path": id, "kind": kind
                 }))
@@ -865,8 +910,8 @@ mod tests {
         p.sequences[0].tracks.extend(titles);
         let y = |p: &Project, id: &str| clip(p, id).transform.y;
         // Somebody moved the captions on purpose.
-        for n in 0..4 {
-            p.sequences[0].tracks[1].clips[n].transform.y = 0.05;
+        for clip in &mut p.sequences[0].tracks[1].clips {
+            clip.transform.y = 0.05;
         }
         let mut below = p.clone();
         arranged(&mut below, FacecamPlace::Bottom);
@@ -884,7 +929,7 @@ mod tests {
         let mut p = project(CORNER);
         let whole = arrange_copy(&mut p);
         arranged(&mut p, FacecamPlace::Bottom);
-        let place = Facecam::new([0.7, 0.05, 0.95, 0.35], true);
+        let place = Facecam::new([0.7, 0.05, 0.95, 0.35], FoundBy::Hand);
         let command = correct(&p, "game", Some(place)).unwrap();
         p.apply(&command).unwrap();
         assert_eq!(p.asset("game").unwrap().facecam, Some(place));
