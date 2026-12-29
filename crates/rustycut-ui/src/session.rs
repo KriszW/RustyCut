@@ -14,6 +14,7 @@ use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rustycut::arrange::Placed;
+use rustycut::facecam_sync::in_step;
 use rustycut::replica::{ClientMessage, Member, Outgoing, Presence, ServerMessage};
 use rustycut::{Asset, Clip, Command, Ms, Project, ProjectKind, Replica, Sequence, Track};
 use serde_json::{Value, json};
@@ -244,7 +245,8 @@ impl Session {
     /// Shows an edit without storing it, for example while dragging.
     pub fn preview(self, command: Command) {
         if self.can_edit.get_untracked() {
-            self.draft.set(Some(command));
+            let command = self.stored_project(|p| in_step(p, command));
+            self.draft.set(command);
         }
     }
 

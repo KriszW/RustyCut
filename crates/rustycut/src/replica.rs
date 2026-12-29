@@ -4,6 +4,7 @@
 //! the ones that are not confirmed yet on top of the last confirmed state.
 
 use crate::command::{Command, EditError};
+use crate::facecam_sync::in_step;
 use crate::model::{Ms, Project};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -166,7 +167,7 @@ impl Replica {
     }
 
     pub fn submit(&mut self, command: Command) -> Result<Outgoing, EditError> {
-        let (out, inverse) = self.stage(command)?;
+        let (out, inverse) = self.stage(in_step(&self.view, command))?;
         self.undo.push(inverse);
         self.redo.clear();
         Ok(out)

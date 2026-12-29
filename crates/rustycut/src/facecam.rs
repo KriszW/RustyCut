@@ -102,7 +102,7 @@ pub fn place(seq: &Sequence) -> FacecamPlace {
     }
 }
 
-fn is_camera(track: &Track) -> bool {
+pub(crate) fn is_camera(track: &Track) -> bool {
     track.kind == TrackKind::Visual && track.name == TRACK
 }
 
@@ -163,7 +163,7 @@ pub fn main_clips<'a>(
     clips.filter_map(|clip| Some((clip, main_asset(project, seq, clip)?)))
 }
 
-fn holds_main(track: &Track) -> bool {
+pub(crate) fn holds_main(track: &Track) -> bool {
     track.kind == TrackKind::Visual
         && !track.hidden
         && !is_camera(track)
@@ -685,15 +685,15 @@ fn is_still(clip: &Clip) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::arrange::blurred_background;
     use crate::evaluate::Mapping;
 
-    const CORNER: [f64; 4] = [0.02, 0.7, 0.24, 0.97];
+    pub(crate) const CORNER: [f64; 4] = [0.02, 0.7, 0.24, 0.97];
 
     /// A vertical sequence with two parts of a recording, a picture and captions.
-    fn project(facecam: [f64; 4]) -> Project {
+    pub(crate) fn project(facecam: [f64; 4]) -> Project {
         let mut p = Project::new("Test", ProjectKind::Vertical);
         for (id, kind) in [("game", AssetKind::Video), ("photo", AssetKind::Image)] {
             p.assets.push(Asset {
@@ -748,7 +748,7 @@ mod tests {
         p
     }
 
-    fn arranged(p: &mut Project, place: FacecamPlace) -> Command {
+    pub(crate) fn arranged(p: &mut Project, place: FacecamPlace) -> Command {
         let id = p.sequences[0].id.clone();
         let command = arrange(p, &id, place, &[]).unwrap();
         p.apply(&command).unwrap()

@@ -10,6 +10,7 @@ pub mod command;
 pub mod draw;
 pub mod evaluate;
 pub mod facecam;
+pub mod facecam_sync;
 pub mod look;
 pub mod lut;
 pub mod model;

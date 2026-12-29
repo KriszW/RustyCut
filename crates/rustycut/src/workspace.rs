@@ -11,6 +11,7 @@ use crate::clip_tools::{self, ClipTool};
 use crate::command::Command;
 use crate::document;
 use crate::facecam::{self, FacecamPlace};
+use crate::facecam_sync::in_step;
 use crate::folder::{Folder, PROJECT_FILE, parse_project};
 use crate::llm::LlmConfig;
 use crate::media::{Error, Result, io_err, other};
@@ -23,6 +24,7 @@ use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Clone)]
@@ -182,7 +184,12 @@ impl Workspace {
 
     fn run(&mut self, mut command: Command) -> Result<(Command, Command)> {
         command.assign_ids();
+        self.run_on(|_| command)
+    }
+
+    fn run_on(&mut self, edit: impl FnOnce(&Project) -> Command) -> Result<(Command, Command)> {
         self.update(|ws| {
+            let command = edit(&ws.project);
             let inverse = ws.project.apply(&command)?;
             ws.log.push(command.clone());
             Ok((command, inverse))
@@ -190,8 +197,9 @@ impl Workspace {
     }
 
     /// Applies an edit and returns it with all ids filled in.
-    pub fn apply(&mut self, command: Command) -> Result<Command> {
-        let (command, inverse) = self.run(command)?;
+    pub fn apply(&mut self, mut command: Command) -> Result<Command> {
+        command.assign_ids();
+        let (command, inverse) = self.run_on(|project| in_step(project, command))?;
         self.undo.push(inverse);
         self.redo.clear();
         Ok(command)
@@ -1195,7 +1203,14 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 .map_err(|e| Error::Other(format!("invalid arguments for {name}: {e}")))?;
             let mut widths = TextWidths::default();
             widths.check(&ws.project, &mut command);
-            let mut result = json!({"applied": name, "new_ids": new_ids(&ws.apply(command)?)});
+            // Facecams that follow the game are added again with the ids that they had.
+            let clips = ws.project.sequences.iter().flat_map(|s| &s.tracks);
+            let clips = clips.flat_map(|t| &t.clips);
+            let old: HashSet<String> = clips.map(|c| c.id.clone()).collect();
+            let applied = ws.apply(command)?;
+            let mut new = new_ids(&applied);
+            new.retain(|id| !old.contains(*id));
+            let mut result = json!({"applied": name, "new_ids": new});
             if let Some(note) = widths.note() {
                 result["note"] = json!(note);
             }
@@ -1366,6 +1381,31 @@ mod tests {
             [(Volume, 0.5), (Scale, 1.2), (Scale, 1.0)]
         );
         assert_eq!(moves(Value::Null), [(Volume, 0.5)]);
+    }
+
+    #[test]
+    fn a_facecam_that_follows_the_game_is_not_reported_as_new() {
+        use crate::facecam::tests::{CORNER, arranged, project};
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Vertical).unwrap();
+        ws.project = project(CORNER);
+        arranged(&mut ws.project, FacecamPlace::Top);
+        let count = |ws: &Workspace| {
+            let tracks = ws.project.sequences[0].tracks.iter();
+            tracks.map(|t| t.clips.len()).sum::<usize>()
+        };
+        let before = count(&ws);
+        let split = json!({"clip_id": "b", "at_ms": 3000, "new_clip_id": "b2"});
+        let Ok(ToolOutput::Json(done)) = call(&mut ws, "split_clip", split) else {
+            panic!("the split failed");
+        };
+        // The second half of the game and that of the camera.
+        let new = done["new_ids"].as_array().unwrap();
+        assert_eq!((new.len(), &new[0]), (2, &json!("b2")));
+        assert_eq!(count(&ws), before + 2);
+        // An agent takes back all of it at once.
+        assert!(ws.undo().unwrap());
+        assert_eq!(count(&ws), before);
     }
 
     #[test]
