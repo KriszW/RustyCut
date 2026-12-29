@@ -268,7 +268,7 @@ pub fn blurred_background(project: &Project, clip_id: &str) -> Result<Command> {
     Ok(Command::batch("Blurred background", vec![add, fit]))
 }
 
-const BACKGROUND: &str = "Background";
+pub(crate) const BACKGROUND: &str = "Background";
 
 /// Moves clips to the left until there are no gaps on the track.
 pub fn close_gaps(track: &Track) -> Command {

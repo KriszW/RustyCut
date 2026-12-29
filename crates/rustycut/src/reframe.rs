@@ -5,7 +5,7 @@ use crate::evaluate::{animated, natural_size};
 use crate::folder::Folder;
 use crate::media::{Cancel, Result, other};
 use crate::model::*;
-use crate::{smart, speaker, svg};
+use crate::{facecam, smart, speaker, svg};
 use std::collections::HashMap;
 
 /// Texts and other things keep this part of the width free, on both sides together.
@@ -54,7 +54,7 @@ pub fn vertical(
                     svg::fit(text, room);
                     if captions {
                         // The lower part is covered by the buttons of most apps.
-                        clip.transform.y = clip.transform.y.min(0.22);
+                        clip.transform.y = clip.transform.y.min(facecam::CAPTION_Y);
                     }
                 }
                 _ => {}
