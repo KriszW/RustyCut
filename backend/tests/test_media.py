@@ -1,3 +1,4 @@
+import json
 import subprocess
 from pathlib import Path
 
@@ -287,6 +288,31 @@ def test_smart_edit_and_reels_become_editable_sequences(anna: Person, video: Pat
         clip = reel["tracks"][0]["clips"][0]["id"]
         a.apply({"op": "set_transform", "clip_id": clip, "patch": {"scale": 1.2}})
         assert a.receive("applied")
+
+
+def test_reels_can_say_where_the_facecam_is(
+    anna: Person, video: Path, monkeypatch: pytest.MonkeyPatch
+):
+    project = anna.create_project()
+    asset = anna.upload(project, video)["id"]
+    facecam = {"left": 7000, "top": 6000, "width": 3000, "height": 4000, "found_by": "face"}
+    given: list[dict] = []
+
+    async def found(_, *arguments, **__):
+        given.append(json.loads(arguments[-1]))
+        reel = {"id": "reel", "name": "Reel", "width": 1080, "height": 1920, "fps": 30}
+        commands = [
+            {"op": "set_facecam", "asset_id": asset, "facecam": facecam},
+            {"op": "add_sequence", "sequence": {**reel, "tracks": []}},
+        ]
+        return {"command": {"op": "batch", "label": "Reels", "commands": commands}}
+
+    monkeypatch.setattr(jobs, "run_cli", found)
+    job = anna.finish_job(project, "reels", facecam="top")
+    assert (job["status"], job["result"]) == ("done", {"sequence_ids": ["reel"]}), job
+    assert given[0]["facecam"] == "top"
+    with anna.live(project) as a:
+        assert a.project["assets"][0]["facecam"] == facecam
 
 
 def test_a_job_tells_what_it_is_doing(anna: Person, monkeypatch: pytest.MonkeyPatch):

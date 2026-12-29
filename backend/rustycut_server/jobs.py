@@ -253,4 +253,5 @@ class JobRunner:
         await self._actors.ask(project_id, Apply(command=result["command"], author=LABELS[kind]))
         command = result["command"]
         added = command["commands"] if command["op"] == "batch" else [command]
-        return {"sequence_ids": [c["sequence"]["id"] for c in added]}
+        ids = [c["sequence"]["id"] for c in added if c["op"] == "add_sequence"]
+        return {"sequence_ids": ids}
