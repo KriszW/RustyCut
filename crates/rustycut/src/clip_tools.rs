@@ -6,6 +6,7 @@ use crate::analysis::Span;
 use crate::arrange::{self, Part};
 use crate::command::Command;
 use crate::evaluate::{Mapping, animated, effects_at, local_at, natural_size, played, speed_at};
+use crate::facecam::FacecamPlace;
 use crate::folder::Folder;
 use crate::hdr::Hdr;
 use crate::hide::{self, WhichFaces};
@@ -13,7 +14,7 @@ use crate::media::{self, Cancel, Error, Result, io_err, other};
 use crate::model::*;
 use crate::render::{retimed, video_start};
 use crate::smart::{self, CaptionOptions};
-use crate::{cameras, reframe, speaker, sync, track};
+use crate::{cameras, facecam_tools, reframe, speaker, sync, track};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -71,6 +72,26 @@ pub enum ClipTool {
         /// no faces are.
         #[serde(default)]
         whole_picture: bool,
+        /// Puts the facecam of a game or screen recording above or below the rest. Top is usual,
+        /// because apps cover the bottom.
+        #[serde(default)]
+        facecam: FacecamPlace,
+    },
+    /// Put the facecam of a game or screen recording above or below the rest in a vertical sequence,
+    /// or make it one picture again. The facecam is found by itself.
+    PlaceFacecam {
+        /// Empty for the main sequence.
+        #[serde(default)]
+        sequence_id: String,
+        /// `none` does not divide the picture.
+        place: FacecamPlace,
+    },
+    /// Correct which part of a video is the facecam, also where it is shown already.
+    MarkFacecam {
+        asset_id: String,
+        /// Left, top, right and bottom from 0 to 1. Leave out to search again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area: Option<[f64; 4]>,
     },
     /// Let a text, shape, picture or adjustment layer follow something that moves in a video, such as
     /// a face or a car. Replaces its keyframes for x and y.
@@ -196,7 +217,10 @@ impl ClipTool {
             | ClipTool::DetachAudio { clip_id }
             | ClipTool::BlurBackground { clip_id } => clip_id,
             ClipTool::MakeMulticam { clip_ids, .. } => clip_ids.first().map_or("", |id| id),
-            ClipTool::AddCaptions(_) | ClipTool::MakeVertical { .. } => "",
+            ClipTool::AddCaptions(_)
+            | ClipTool::MakeVertical { .. }
+            | ClipTool::PlaceFacecam { .. }
+            | ClipTool::MarkFacecam { .. } => "",
         }
     }
 }
@@ -250,15 +274,32 @@ pub fn run(
         ClipTool::MakeVertical {
             sequence_id,
             whole_picture,
+            facecam,
         } => {
             let (index, seq) = sequence(project, sequence_id)?;
-            let whole = *whole_picture;
-            let sequence = reframe::vertical(folder, project, seq, whole, cancel, &mut progress)?;
-            return Ok(Command::AddSequence {
+            let how = (*whole_picture, *facecam);
+            let (sequence, mut found) =
+                reframe::vertical(folder, project, seq, how, cancel, &mut progress)?;
+            let add = Command::AddSequence {
                 sequence,
                 index: Some(index + 1),
+            };
+            if found.is_empty() {
+                return Ok(add.into());
             }
-            .into());
+            found.push(add);
+            return Ok(Command::batch("Make vertical version", found).into());
+        }
+        ClipTool::PlaceFacecam { sequence_id, place } => {
+            let (_, seq) = sequence(project, sequence_id)?;
+            let place = *place;
+            return Ok(
+                facecam_tools::place(folder, project, seq, place, cancel, &mut progress)?.into(),
+            );
+        }
+        ClipTool::MarkFacecam { asset_id, area } => {
+            let job = |p| folder.job.progress(p);
+            return Ok(facecam_tools::mark(folder, project, asset_id, *area, cancel, &job)?.into());
         }
         // These belong to the file, so it does not matter whether the track is locked.
         ClipTool::HideFaces { .. } | ClipTool::HideObject { .. } | ClipTool::ShowHidden { .. } => {
@@ -363,6 +404,8 @@ pub fn run(
         | ClipTool::HideObject { .. }
         | ClipTool::ShowHidden { .. }
         | ClipTool::MakeVertical { .. }
+        | ClipTool::PlaceFacecam { .. }
+        | ClipTool::MarkFacecam { .. }
         | ClipTool::AddCaptions(_) => unreachable!("handled above"),
     }
 }

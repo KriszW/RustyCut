@@ -7,13 +7,13 @@ use crate::analysis::{Analysis, Segment, Span, captions};
 use crate::arrange::Part;
 use crate::command::Command;
 use crate::evaluate::{local_at, natural_size};
+use crate::facecam::{self, FacecamPlace};
 use crate::folder::Folder;
 use crate::highlights::{self, Highlight};
 use crate::llm::LlmConfig;
 use crate::media::{Error, Result, other};
 use crate::model::*;
-use crate::speaker;
-use crate::transcribe;
+use crate::{facecam_tools, speaker, transcribe};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +68,8 @@ pub struct ReelOptions {
     /// Moves the picture so that the person who speaks stays in it. Otherwise the middle of the
     /// video is shown.
     pub follow_speaker: bool,
+    /// Puts the facecam of a game or screen recording above or below the rest. Top is usual.
+    pub facecam: FacecamPlace,
 }
 
 impl Default for ReelOptions {
@@ -80,6 +82,7 @@ impl Default for ReelOptions {
             captions: true,
             judge_content: true,
             follow_speaker: true,
+            facecam: FacecamPlace::None,
         }
     }
 }
@@ -569,6 +572,9 @@ pub fn caption_sequence(
     if track.clips.is_empty() {
         return other("no speech was found in this sequence");
     }
+    if options.y.is_none() {
+        facecam::make_room(project, seq, &mut track);
+    }
     let mut commands: Vec<Command> = seq
         .tracks
         .iter()
@@ -598,12 +604,13 @@ fn require_model() -> Result<std::path::PathBuf> {
     transcribe::installed_model().ok_or(Error::NoSpeechModel)
 }
 
+/// New sequences with the best moments of a video, and the facecam if it was found for them.
 pub fn reels(
     folder: &Folder,
     project: &Project,
     options: &ReelOptions,
     llm: &LlmConfig,
-) -> Result<Vec<Sequence>> {
+) -> Result<Vec<Command>> {
     let job = &folder.job;
     let asset = if options.asset_id.is_empty() {
         project
@@ -619,6 +626,17 @@ pub fn reels(
     };
     if options.min_ms < 1000 || options.max_ms < options.min_ms || options.count == 0 {
         return other("the reel length or count is not valid");
+    }
+    let mut commands = Vec::new();
+    let mut facecam = asset.facecam;
+    if options.facecam != FacecamPlace::None && facecam.is_none() {
+        // Before everything else, because the rest can take long.
+        job.step("Looking for the facecam");
+        facecam = Some(facecam_tools::find(folder, asset, &job.cancel, &|_| ())?);
+        commands.push(Command::SetFacecam {
+            asset_id: asset.id.clone(),
+            facecam,
+        });
     }
     job.progress(0.05);
     let analysis = folder.analysis(asset, transcribe::installed_model().as_deref())?;
@@ -681,9 +699,29 @@ pub fn reels(
             seq
         })
         .collect::<Vec<_>>();
-    if options.follow_speaker {
+    let mut divided = vec![false; reels.len()];
+    if let Some(facecam) = facecam.filter(|_| options.facecam != FacecamPlace::None) {
+        let mut work = project.clone();
+        for command in &commands {
+            work.apply(command)?;
+        }
+        for (seq, divided) in reels.iter_mut().zip(&mut divided) {
+            let clip = &seq.tracks[0].clips[0];
+            *divided = facecam.found_by == FoundBy::Hand
+                || facecam_tools::is_shown(folder, clip, asset, &facecam, &job.cancel)?;
+            if *divided {
+                work.sequences.push(seq.clone());
+                let layout = facecam::arrange(&work, &seq.id, options.facecam, &[])?;
+                work.apply(&layout)?;
+                if let Some(new) = work.sequences.pop() {
+                    *seq = new;
+                }
+            }
+        }
+    }
+    if options.follow_speaker && divided.contains(&false) {
         job.step("Following who is talking");
-        for (i, seq) in reels.iter_mut().enumerate() {
+        for (i, seq) in reels.iter_mut().enumerate().filter(|(i, _)| !divided[*i]) {
             let canvas = seq.width as f64;
             let shown = natural_size(project, seq, &seq.tracks[0].clips[0]).0;
             let clip = &mut seq.tracks[0].clips[0];
@@ -699,7 +737,11 @@ pub fn reels(
             clip.keyframes = found.unwrap_or_default();
         }
     }
-    Ok(reels)
+    commands.extend(reels.into_iter().map(|sequence| Command::AddSequence {
+        sequence,
+        index: None,
+    }));
+    Ok(commands)
 }
 
 fn reel_title(a: &Analysis, span: Span, index: usize) -> String {

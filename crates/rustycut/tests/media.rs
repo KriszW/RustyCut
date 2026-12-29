@@ -1235,6 +1235,203 @@ fn a_vertical_version_shows_the_people_and_keeps_texts_inside() {
     assert!(rustycut::workspace::call(&mut ws, "make_vertical", refused).is_err());
 }
 
+/// Somebody plays for eight seconds, with a camera at x 40 to 360 and y 500 to 680 of 1280 x 720. After
+/// that the camera fills the picture.
+fn stream(folder: &Folder) {
+    let face = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/face.jpg");
+    let graph = "[1:v]scroll=h=0.013:v=0.007,drawbox=x=40:y=500:w=320:h=180:color=navy:t=fill,\
+                 drawbox=color=navy:t=fill:enable='gte(t,8)'[game];\
+                 [0:v]split[a][b];[a]scale=130:-2[a];[b]scale=400:-2[b];\
+                 [game][a]overlay=x=140:y=520:enable='lt(t,8)'[c];\
+                 [c][b]overlay=x=700:y=150:enable='gte(t,8)'[out]";
+    ffmpeg(
+        &[
+            "-loop",
+            "1",
+            "-framerate",
+            "30",
+            "-i",
+            face,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=300",
+            "-filter_complex",
+            graph,
+            "-map",
+            "[out]",
+            "-map",
+            "2:a",
+            "-t",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        &folder.root().join("stream.mp4"),
+    );
+}
+
+fn assert_facecam(facecam: Option<Facecam>) {
+    let facecam = facecam.unwrap();
+    assert_eq!(facecam.found_by, FoundBy::Edges);
+    let expected = [40.0 / 1280.0, 500.0 / 720.0, 360.0 / 1280.0, 680.0 / 720.0];
+    for (found, expected) in facecam.edges().into_iter().zip(expected) {
+        assert!((found - expected).abs() < 0.008, "{facecam:?}");
+    }
+}
+
+#[test]
+fn a_facecam_is_found_and_put_above_or_below_the_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    stream(&ws.folder);
+    ws.rescan().unwrap();
+    let asset_id = ws.project().assets[0].id.clone();
+    let track_id = ws.project().sequences[0].tracks[0].id.clone();
+    for (start, source) in [(0, 1000), (3000, 10_000)] {
+        let clip = media_clip(&asset_id, start, 3000, source, 1.0);
+        let track_id = track_id.clone();
+        ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    }
+    let before = ws.project().clone();
+    let run = |ws: &mut Workspace, name: &str, args: serde_json::Value| {
+        rustycut::workspace::call(ws, name, args).map(|_| ())
+    };
+    let bottom = serde_json::json!({"facecam": "bottom"});
+    run(&mut ws, "make_vertical", bottom).unwrap();
+    assert_facecam(ws.project().assets[0].facecam);
+    let id = ws.project().sequences[1].id.clone();
+    let seq = |ws: &Workspace| ws.project().sequence(&id).unwrap().clone();
+    let cameras = |ws: &Workspace| {
+        let tracks = seq(ws).tracks.into_iter();
+        let tracks = tracks.filter(|t| t.name == facecam::TRACK);
+        tracks.flat_map(|t| t.clips).collect::<Vec<_>>()
+    };
+    // Only the first clip shows a game. The other one follows the person.
+    let [camera] = &cameras(&ws)[..] else {
+        panic!("{:?}", seq(&ws))
+    };
+    assert_eq!((camera.start_ms, camera.end_ms()), (0, 3000));
+    let video = seq(&ws).tracks.into_iter().find(|t| t.name == "Video");
+    let x = &video.unwrap().clips[1].keyframes[0];
+    assert!(x.property == KeyframeProperty::X && x.value < -0.3, "{x:?}");
+
+    // The colours at the left edge, close to the top and to the bottom.
+    let ends = |ws: &Workspace, at: Ms| {
+        let out = ws.folder.root().join("frame.png.tmp");
+        render::frame(&ws.folder, ws.project(), &seq(ws), at, 320, &out).unwrap();
+        let picture = Pixmap::decode_png(&std::fs::read(out).unwrap()).unwrap();
+        let navy = |y| close(rgb(&picture, 4, y), [0, 0, 128], 24);
+        (navy(8), navy(picture.height() - 8))
+    };
+    assert_eq!(ends(&ws, 1000), (false, true));
+    assert_eq!(ends(&ws, 4000), (true, true));
+    // Everything was one step.
+    assert!(ws.undo().unwrap());
+    assert_eq!(ws.project().sequences, before.sequences);
+    assert_eq!(ws.project().assets, before.assets);
+    assert!(ws.redo().unwrap());
+
+    let top = serde_json::json!({"sequence_id": id, "place": "top"});
+    run(&mut ws, "place_facecam", top).unwrap();
+    assert_eq!(ends(&ws, 1000), (true, false));
+    assert_eq!(cameras(&ws).len(), 1);
+
+    // A smaller part of the camera, chosen by hand.
+    let area = serde_json::json!({"asset_id": asset_id, "area": [0.1, 0.72, 0.22, 0.92]});
+    run(&mut ws, "mark_facecam", area).unwrap();
+    let facecam = ws.project().assets[0].facecam.unwrap();
+    assert_eq!(facecam.found_by, FoundBy::Hand);
+    let crop = cameras(&ws)[0].transform.crop_left;
+    assert!((crop - 0.1).abs() < 0.02, "{crop}");
+    let wrong = serde_json::json!({"asset_id": asset_id, "area": [0.5, 0.1, 0.4, 0.3]});
+    assert!(run(&mut ws, "mark_facecam", wrong).is_err());
+    let again = serde_json::json!({"asset_id": asset_id});
+    run(&mut ws, "mark_facecam", again).unwrap();
+    assert_facecam(ws.project().assets[0].facecam);
+
+    let none = serde_json::json!({"sequence_id": id, "place": "none"});
+    run(&mut ws, "place_facecam", none).unwrap();
+    assert!(cameras(&ws).is_empty());
+    let main = serde_json::json!({"place": "top"});
+    let refused = run(&mut ws, "place_facecam", main).unwrap_err();
+    assert!(refused.to_string().contains("vertical"), "{refused}");
+}
+
+#[test]
+fn a_video_without_a_facecam_is_not_divided() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    let face = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/face.jpg");
+    ffmpeg(
+        &[
+            "-loop",
+            "1",
+            "-i",
+            face,
+            "-t",
+            "6",
+            "-vf",
+            "scale=-2:720,pad=1280:720:(ow-iw)/2:0:navy,format=yuv420p",
+        ],
+        &ws.folder.root().join("person.mp4"),
+    );
+    ws.rescan().unwrap();
+    let asset_id = ws.project().assets[0].id.clone();
+    let track_id = ws.project().sequences[0].tracks[0].id.clone();
+    let clip = media_clip(&asset_id, 0, 6000, 0, 1.0);
+    ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    let before = ws.project().clone();
+    for (tool, args) in [
+        ("make_vertical", serde_json::json!({"facecam": "top"})),
+        ("create_reels", serde_json::json!({"facecam": "top"})),
+        ("mark_facecam", serde_json::json!({"asset_id": asset_id})),
+    ] {
+        let refused = rustycut::workspace::call(&mut ws, tool, args)
+            .err()
+            .unwrap();
+        assert!(refused.to_string().contains("no facecam"), "{refused}");
+    }
+    assert_eq!(ws.project(), &before);
+}
+
+#[test]
+fn reels_show_the_facecam_where_there_is_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    stream(&ws.folder);
+    ws.rescan().unwrap();
+    let options = serde_json::json!({
+        "facecam": "top", "count": 2, "min_ms": 5000, "max_ms": 7000, "captions": false,
+        "judge_content": false
+    });
+    let made = rustycut::workspace::call(&mut ws, "create_reels", options);
+    let rustycut::workspace::ToolOutput::Json(made) = made.unwrap() else {
+        unreachable!()
+    };
+    assert_facecam(ws.project().assets[0].facecam);
+    let reels = &ws.project().sequences[1..];
+    assert!(!reels.is_empty());
+    for (reel, told) in reels.iter().zip(made["reels"].as_array().unwrap()) {
+        let clip = &reel.tracks[0].clips[0];
+        let from = clip.media().unwrap().source_in_ms;
+        // One picture if the camera fills it for the whole time.
+        let expected = if from < 8000 {
+            facecam::FacecamPlace::Top
+        } else {
+            facecam::FacecamPlace::None
+        };
+        assert_eq!(facecam::place(reel), expected, "from {from}: {told}");
+    }
+    assert!(ws.undo().unwrap());
+    assert_eq!(ws.project().sequences.len(), 1);
+    assert_eq!(ws.project().assets[0].facecam, None);
+}
+
 /// Browsers write recordings while they happen, so the length is not known at the beginning.
 #[test]
 fn recordings_without_a_length_are_measured() {

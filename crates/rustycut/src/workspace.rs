@@ -10,6 +10,7 @@ use crate::changes::time;
 use crate::clip_tools::{self, ClipTool};
 use crate::command::Command;
 use crate::document;
+use crate::facecam::{self, FacecamPlace};
 use crate::folder::{Folder, PROJECT_FILE, parse_project};
 use crate::llm::LlmConfig;
 use crate::media::{Error, Result, io_err, other};
@@ -295,13 +296,7 @@ impl Workspace {
     }
 
     pub fn reels(&mut self, options: &ReelOptions) -> Result<Command> {
-        let commands = smart::reels(&self.folder, &self.project, options, &self.llm)?
-            .into_iter()
-            .map(|sequence| Command::AddSequence {
-                sequence,
-                index: None,
-            })
-            .collect();
+        let commands = smart::reels(&self.folder, &self.project, options, &self.llm)?;
         self.apply(Command::batch("Create reels", commands))
     }
 }
@@ -450,6 +445,17 @@ fn shorten(tool: &str, schema: &mut Value) {
                     .is_some_and(|d| d.is_object() || d.is_null())
                 {
                     o.remove("default");
+                }
+                // Settings that can be null can also be left out, which means the same.
+                if let Some(Value::Array(kinds)) = o.get_mut("type") {
+                    kinds.retain(|k| k != "null");
+                    if let [kind] = &kinds[..] {
+                        let kind = kind.clone();
+                        o.insert("type".into(), kind);
+                    }
+                }
+                if o.get("additionalProperties") == Some(&json!(false)) {
+                    o.remove("additionalProperties");
                 }
                 o.values_mut().for_each(drop_noise);
             }
@@ -1078,14 +1084,19 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
             }))
         }
         "create_reels" => {
-            ws.reels(&parse(args)?)?;
+            let options: ReelOptions = parse(args)?;
+            ws.reels(&options)?;
             let reels: Vec<Value> = ws
                 .project
                 .sequences
                 .iter()
                 .filter_map(|s| {
                     let r = s.reel.as_ref()?;
-                    Some(json!({"sequence_id": s.id, "name": s.name, "duration_ms": s.duration_ms(), "score": r.score}))
+                    let mut reel = json!({"sequence_id": s.id, "name": s.name, "duration_ms": s.duration_ms(), "score": r.score});
+                    if options.facecam != FacecamPlace::None {
+                        reel["facecam"] = json!(facecam::place(s));
+                    }
+                    Some(reel)
                 })
                 .collect();
             done(json!({"reels": reels}))
@@ -1149,14 +1160,17 @@ pub fn call(ws: &mut Workspace, name: &str, args: Value) -> Result<ToolOutput> {
                 ws.reload_if_changed()?;
                 let (assets, command) = ws.clip_tool(&tool)?;
                 // Some tools make hundreds of edits, which would only fill the memory of an agent.
-                let (edits, new) = match ws.apply(command)? {
-                    Command::Batch { commands, .. } => (commands.len(), None),
-                    Command::AddSequence { sequence, .. } => (1, Some(sequence.id.clone())),
-                    _ => (1, None),
+                let edits = match ws.apply(command)? {
+                    Command::Batch { commands, .. } => commands,
+                    one => vec![one],
                 };
+                let new = edits.iter().find_map(|c| match c {
+                    Command::AddSequence { sequence, .. } => Some(sequence.id.clone()),
+                    _ => None,
+                });
                 let mut result = json!({
                     "new_files": assets,
-                    "edits": edits,
+                    "edits": edits.len(),
                     "note": "Call get_sequence to see the result.",
                 });
                 if let Some(id) = new {

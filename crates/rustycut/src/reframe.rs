@@ -1,26 +1,33 @@
 //! Makes a vertical version of a finished edit.
 
 use crate::arrange;
+use crate::command::Command;
 use crate::evaluate::{animated, natural_size};
+use crate::facecam::{self, FacecamPlace};
 use crate::folder::Folder;
 use crate::media::{Cancel, Result, other};
 use crate::model::*;
-use crate::{facecam, smart, speaker, svg};
+use crate::{facecam_tools, smart, speaker, svg};
 use std::collections::HashMap;
 
 /// Texts and other things keep this part of the width free, on both sides together.
 const MARGIN: f64 = 0.08;
 
+/// How much of the work it is to find the facecam.
+const FACECAM: f64 = 0.4;
+
 /// A copy of a sequence that fills a vertical canvas. The picture follows whoever speaks. Where
 /// nobody is seen, or if `whole` is set, everything stays visible in front of a blurred copy.
+/// Clips with a facecam are divided instead, if it has a place. The edits remember the facecams that
+/// were found for that.
 pub fn vertical(
     folder: &Folder,
     project: &Project,
     seq: &Sequence,
-    whole: bool,
+    (whole, place): (bool, FacecamPlace),
     cancel: &Cancel,
     progress: &mut dyn FnMut(f64),
-) -> Result<Sequence> {
+) -> Result<(Sequence, Vec<Command>)> {
     if seq.height > seq.width {
         return other("this sequence is vertical already");
     }
@@ -66,6 +73,23 @@ pub fn vertical(
     work.sequences.push(new);
     keep_inside(&mut work, seq, &main);
 
+    let mut found = Vec::new();
+    let mut before = 0.0;
+    if place != FacecamPlace::None {
+        let mut report = |p| progress(FACECAM * p);
+        let known = facecam_tools::prepare(folder, &work, &id, cancel, &mut report)?;
+        found = known.found;
+        for command in &found {
+            work.apply(command)?;
+        }
+        unlocked(&mut work, &id, |work| {
+            let layout = facecam::arrange(work, &id, place, &known.skip)?;
+            Ok(work.apply(&layout).map(|_| ())?)
+        })?;
+        before = FACECAM;
+    }
+    let progress = &mut |p| progress(before + (1.0 - before) * p);
+
     let Some(new) = work.sequence(&id) else {
         return other("sequence not found");
     };
@@ -74,6 +98,7 @@ pub fn vertical(
     let wide: Vec<Clip> = visible
         .flat_map(|t| &t.clips)
         .filter(|c| main.contains(&c.id) && shown(&work, new, c).0 > new.width as f64 * 1.02)
+        .filter(|c| !facecam::is_divided(new, c))
         .cloned()
         .collect();
     let canvas = new.width as f64;
@@ -135,9 +160,10 @@ pub fn vertical(
             c.keyframes.extend(path.iter().cloned());
         }
     }
-    work.sequences
-        .pop()
-        .map_or_else(|| other("sequence not found"), Ok)
+    match work.sequences.pop() {
+        Some(new) => Ok((new, found)),
+        None => other("sequence not found"),
+    }
 }
 
 /// Runs an edit although tracks are locked. That protects the original and not its copy.
