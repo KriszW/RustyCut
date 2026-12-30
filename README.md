@@ -7,8 +7,8 @@ An AI-assisted video editor for desktop, web and phone, with a server you host y
   [Everything it can do](#editing).
 - **Say what you want:** the assistant edits with natural language and can use *skills*.
 - **Smart edit and Reels (preview):** build a first cut from raw footage, or find the best moments
-  of a long video by what is said in them. Reels follow the person who speaks. The results are
-  normal sequences that you can keep editing.
+  of a long video by what is said in them. Reels follow the person who speaks, or show the facecam
+  of a stream above or below the game. The results are normal sequences that you can keep editing.
 - **Work together:** everybody sees each other's edits, selection and pointer live.
 - **Nothing gets lost:** earlier versions of every project, a trash, and undo that still works after
   you closed it.
@@ -55,6 +55,11 @@ Some things are not obvious at first:
   away can be missed.
 - **From 16:9 to 9:16:** *Auto → Make vertical version* turns an edit into a second one for Shorts, Reels and
   TikTok. The picture follows the person who speaks, and long texts get more lines.
+- **Facecam and game:** choose *On top* or *At the bottom* before you make reels or a vertical version of
+  a stream, a game or a screen recording. The facecam is found and gets a part of its own, and the game
+  fills the rest. Where the camera fills the whole picture for a while, the clip is cut and that part
+  follows the person. If the wrong area was found, press *Mark the facecam* and draw a box around it.
+  When you cut the game, the facecam is cut with it.
 - **Several cameras:** put one clip of each on the timeline, select all of them and press *Multi-camera*.
   Then click the camera that should be visible, or press its number.
 
@@ -283,6 +288,9 @@ the settings. `rustycut local-models` lists what Ollama and LM Studio have to of
 - **Reels are chosen in two steps.** The language model reads the transcript in parts and suggests
   passages; the measurements of sound, pace and natural breaks count 40 %. Faces are found by a small
   neural network, and whoever moves their lips is the speaker.
+- **A facecam is a small face that stays where it is** while the rest of the picture moves. Its box is
+  found by the edges around that face, which are the same in all of 48 pictures (`facecam_finder.rs`). It
+  is remembered with the video, so reels, vertical versions and corrections all use the same box.
 - **Two renderers make the same video.** One draws on the graphics card with its own shaders
   (`gpu.rs`, `gpu.wgsl`; Vulkan, DirectX 12 or Metal through wgpu). The other one uses the filters of
   FFmpeg. It takes over if there is no graphics card, or if anything goes wrong with it. FFmpeg
@@ -366,6 +374,9 @@ even with 10,000 clips.
   to 5 of 255.
 - Objects are followed by what they look like. That fails if they turn around completely or leave the
   picture for longer. The clip can then be split and follow the object again.
+- A person who is cut out in front of the game has no camera edges, so the box of such a facecam is only a
+  guess around the face. Of a round camera, the largest box inside the circle is shown. Both can be
+  corrected by hand. A video can have one facecam, in one place.
 - The clocks of two cameras are never exactly the same. After an hour, sound and picture can be apart by
   a few hundredths of a second. For long recordings, split the clips and match the parts.
 - Recording a voice needs HTTPS or `localhost`, because browsers block the microphone elsewhere.
