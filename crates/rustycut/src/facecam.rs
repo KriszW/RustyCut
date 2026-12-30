@@ -45,6 +45,8 @@ const BESIDE: f64 = 0.01;
 const GAP: f64 = 0.015;
 /// Texts that are larger than this are not a caption or a title.
 const TALLEST_TEXT: f64 = 0.4;
+/// For less time than this without the camera, texts do not go back, so that captions do not jump.
+const SHORT_BREAK: Ms = 3000;
 /// Where captions are in a vertical video that is not divided.
 pub(crate) const CAPTION_Y: f64 = 0.22;
 
@@ -133,7 +135,8 @@ pub fn is_divided(seq: &Sequence, clip: &Clip) -> bool {
 
 /// Moves captions that are about to be added away from a camera.
 pub fn make_room(project: &Project, seq: &Sequence, captions: &mut Track) {
-    let panels = old_cameras(seq).into_iter().filter_map(|camera| {
+    let cameras = old_cameras(seq);
+    let panels = cameras.iter().filter_map(|camera| {
         let asset = project.asset(&camera.media()?.asset_id)?;
         let (shape, top) = (shape(asset, &camera.transform), camera.transform.y < 0.0);
         Some(Panels::new(seq, shape, top))
@@ -145,7 +148,7 @@ pub fn make_room(project: &Project, seq: &Sequence, captions: &mut Track) {
         tracks: vec![captions.clone()],
         ..seq.clone()
     };
-    for command in move_texts(project, &alone, None, Some(panels)) {
+    for command in move_texts(project, &alone, None, Some((panels, spans(&cameras)))) {
         let Command::SetTransform { clip_id, patch } = command else {
             continue;
         };
@@ -366,6 +369,7 @@ fn plan(
             index: Some(row),
         });
     }
+    let after = after.map(|panels| (panels, spans(&covered)));
     commands.extend(move_texts(project, seq, before, after));
     Ok(commands)
 }
@@ -586,29 +590,52 @@ fn changes(old: &Clip, new: &Clip) -> Vec<Command> {
     commands
 }
 
-/// Texts that stay together.
+/// When one of the clips is visible, without short breaks.
+fn spans(clips: &[&Clip]) -> Vec<(Ms, Ms)> {
+    let mut all: Vec<(Ms, Ms)> = clips.iter().map(|c| (c.start_ms, c.end_ms())).collect();
+    all.sort_unstable();
+    let mut joined: Vec<(Ms, Ms)> = Vec::new();
+    for (start, end) in all {
+        match joined.last_mut() {
+            Some(last) if start - last.1 < SHORT_BREAK => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
+}
+
+/// A text or a shape with its upper and lower edge as offsets.
+type Placed<'a> = (&'a Clip, f64, f64);
+
+/// Texts at the same height, together with the shapes behind them.
 struct Block<'a> {
-    clips: Vec<&'a Clip>,
-    /// Upper and lower edge as offsets.
-    from: f64,
-    to: f64,
+    y: f64,
+    clips: Vec<Placed<'a>>,
     /// Whether it is one after another in the same place, like captions.
     series: bool,
 }
 
-/// Moves texts away from the camera, together with the shapes behind them.
+fn edges_of(clips: &[Placed]) -> (f64, f64) {
+    let whole = (f64::INFINITY, f64::NEG_INFINITY);
+    let edges = clips.iter();
+    edges.fold(whole, |(from, to), c| (from.min(c.1), to.max(c.2)))
+}
+
+/// Moves texts away from the camera while it is visible, together with the shapes behind them.
 fn move_texts(
     project: &Project,
     seq: &Sequence,
     before: Option<Panels>,
-    after: Option<Panels>,
+    after: Option<(Panels, Vec<(Ms, Ms)>)>,
 ) -> Vec<Command> {
     const SERIES: usize = 3;
     let half = |clip: &Clip| {
         natural_size(project, seq, clip).1 * clip.transform.scale / seq.height as f64 / 2.0
     };
+    let same = |a: f64, b: f64| (a - b).abs() < 0.0005;
+    let together = |a: &Clip, b: &Clip| a.start_ms < b.end_ms() && b.start_ms < a.end_ms();
     let mut blocks: Vec<Block> = Vec::new();
-    let mut shapes = Vec::new();
+    let mut shapes: Vec<Placed> = Vec::new();
     let tracks = seq.tracks.iter();
     for track in tracks.filter(|t| t.kind == TrackKind::Visual && !t.hidden && !t.locked) {
         let first = blocks.len();
@@ -617,37 +644,38 @@ fn move_texts(
             if half * 2.0 > TALLEST_TEXT {
                 continue;
             }
+            let placed = (clip, y - half, y + half);
             match clip.content {
-                ClipContent::Shape(_) => shapes.push((clip, y - half, y + half)),
-                ClipContent::Text(_) => {
-                    let same = |b: &&mut Block| (b.clips[0].transform.y - y).abs() < 0.0005;
-                    match blocks[first..].iter_mut().find(same) {
-                        Some(block) => {
-                            block.clips.push(clip);
-                            (block.from, block.to) =
-                                (block.from.min(y - half), block.to.max(y + half));
-                        }
-                        None => blocks.push(Block {
-                            clips: vec![clip],
-                            from: y - half,
-                            to: y + half,
-                            series: false,
-                        }),
-                    }
-                }
+                ClipContent::Shape(_) => shapes.push(placed),
+                ClipContent::Text(_) => match blocks[first..].iter_mut().find(|b| same(b.y, y)) {
+                    Some(block) => block.clips.push(placed),
+                    None => blocks.push(Block {
+                        y,
+                        clips: vec![placed],
+                        series: false,
+                    }),
+                },
                 _ => {}
             }
         }
+        // Some captions may have made room, and others not.
+        let usual = blocks[first..].iter().find(|b| same(b.y, CAPTION_Y));
+        let usual = usual.map_or(0, |b| b.clips.len());
+        for block in &mut blocks[first..] {
+            let others = if same(block.y, CAPTION_Y) { 0 } else { usual };
+            block.series = block.clips.len() + others >= SERIES;
+        }
     }
     for block in &mut blocks {
-        block.series = block.clips.len() >= SERIES;
+        let (mut from, mut to) = edges_of(&block.clips);
         let texts = block.clips.clone();
-        shapes.retain(|(shape, from, to)| {
-            let together = |t: &&Clip| t.start_ms < shape.end_ms() && shape.start_ms < t.end_ms();
-            let behind = *from < block.to && *to > block.from && texts.iter().any(together);
+        shapes.retain(|shape| {
+            let behind = shape.1 < to
+                && shape.2 > from
+                && texts.iter().any(|text| together(text.0, shape.0));
             if behind {
-                block.clips.push(shape);
-                (block.from, block.to) = (block.from.min(*from), block.to.max(*to));
+                block.clips.push(*shape);
+                (from, to) = (from.min(shape.1), to.max(shape.2));
             }
             !behind
         });
@@ -655,29 +683,45 @@ fn move_texts(
 
     let mut commands = Vec::new();
     for block in blocks {
-        let y = block.clips[0].transform.y;
-        let away = |panels: Option<Panels>, by: f64| {
-            panels.map_or(0.0, |p| p.move_away(block.from + by, block.to + by))
+        let away = |panels: Option<Panels>, clips: &[Placed], by: f64| {
+            let (from, to) = edges_of(clips);
+            panels.map_or(0.0, |p| p.move_away(from + by, to + by))
         };
         // Captions go back to where they were before they had to make room.
-        let usual = CAPTION_Y - y;
-        let made_room = away(before, usual) != 0.0 && (usual + away(before, usual)).abs() < 0.002;
-        let back = if block.series && made_room {
+        let usual = CAPTION_Y - block.y;
+        let made = away(before, &block.clips, usual);
+        let back = if block.series && made != 0.0 && (usual + made).abs() < 0.002 {
             usual
         } else {
             0.0
         };
-        let by = back + away(after, back);
-        if by.abs() < 0.0005 {
-            continue;
+        let covered = |clip: &Clip| {
+            let mut spans = after.iter().flat_map(|(_, spans)| spans);
+            spans.any(|(start, end)| clip.start_ms < *end && *start < clip.end_ms())
+        };
+        let (mut front, mut rest): (Vec<Placed>, Vec<Placed>) =
+            block.clips.into_iter().partition(|c| covered(c.0));
+        // A shape that is behind several texts keeps them together.
+        let linked = |rest: &[Placed], front: &[Placed]| {
+            let mut rest = rest.iter();
+            rest.position(|r| front.iter().any(|f| together(r.0, f.0)))
+        };
+        while let Some(i) = linked(&rest, &front) {
+            front.push(rest.remove(i));
         }
-        commands.extend(block.clips.iter().map(|clip| Command::SetTransform {
-            clip_id: clip.id.clone(),
-            patch: TransformPatch {
-                y: Some(clip.transform.y + by),
-                ..Default::default()
-            },
-        }));
+        let by = back + away(after.as_ref().map(|a| a.0), &front, back);
+        for (clips, by) in [(front, by), (rest, back)] {
+            if by.abs() < 0.0005 {
+                continue;
+            }
+            commands.extend(clips.iter().map(|(clip, ..)| Command::SetTransform {
+                clip_id: clip.id.clone(),
+                patch: TransformPatch {
+                    y: Some(clip.transform.y + by),
+                    ..Default::default()
+                },
+            }));
+        }
     }
     commands
 }
@@ -930,6 +974,39 @@ pub(crate) mod tests {
         assert!(edges(&p, clip(&p, "bar"))[1] > face[3]);
         assert!((y(&p, "title") - y(&p, "bar") - 0.01).abs() < 1e-9);
         assert_eq!(y(&p, "t0"), 0.05);
+    }
+
+    #[test]
+    fn captions_only_make_room_while_the_camera_is_visible() {
+        let mut p = project(CORNER);
+        let id = p.sequences[0].id.clone();
+        let heights = |p: &mut Project, place, skip: &[&str]| {
+            let skip: Vec<String> = skip.iter().map(|id| id.to_string()).collect();
+            p.apply(&arrange(p, &id, place, &skip).unwrap()).unwrap();
+            ["t0", "t1", "t2", "t3"].map(|id| clip(p, id).transform.y)
+        };
+        let usual = |y: f64| (y - CAPTION_Y).abs() < 1e-9;
+        let whole = heights(&mut p, FacecamPlace::Bottom, &["b"]);
+        assert_eq!(whole.map(usual), [false, false, true, true], "{whole:?}");
+        let both = heights(&mut p, FacecamPlace::Bottom, &[]);
+        assert!(both.iter().all(|y| (y - whole[0]).abs() < 1e-9), "{both:?}");
+        heights(&mut p, FacecamPlace::Bottom, &["b"]);
+        let top = heights(&mut p, FacecamPlace::Top, &["b"]);
+        assert_eq!(top.map(usual), [true; 4], "{top:?}");
+
+        // Shown again after a short break.
+        let mut short = project(CORNER);
+        let clips = &mut short.sequences[0].tracks[0].clips;
+        clips[1].duration_ms = 1000;
+        let mut again = clips[0].clone();
+        (again.id, again.start_ms) = ("again".into(), 3000);
+        clips.insert(2, again);
+        let id = short.sequences[0].id.clone();
+        let command = arrange(&short, &id, FacecamPlace::Bottom, &["b".into()]).unwrap();
+        short.apply(&command).unwrap();
+        for id in ["t0", "t1", "t2", "t3"] {
+            assert!(!usual(clip(&short, id).transform.y), "{id}");
+        }
     }
 
     #[test]
