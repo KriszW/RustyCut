@@ -1,7 +1,7 @@
 //! Divides pictures between the facecam and the rest: looks for the facecam where nobody knows it yet
-//! and leaves out the clips that do not show it.
+//! and leaves out the parts that do not show it.
 
-use crate::clip_tools::used;
+use crate::clip_tools::{to_timeline, used};
 use crate::command::Command;
 use crate::evaluate::natural_size;
 use crate::facecam::{self, FacecamPlace};
@@ -18,8 +18,19 @@ const SEARCH: f64 = 0.7;
 pub(crate) struct Known {
     /// Edits that remember the facecams that were found just now.
     pub found: Vec<Command>,
-    /// Clips that do not show the facecam of their video.
+    /// Cuts where a clip changes between the facecam and somebody who fills the picture.
+    pub cuts: Vec<Command>,
+    /// Clips that do not show the facecam of their video, after the cuts.
     pub skip: Vec<String>,
+}
+
+/// What a clip shows, as [`Known`].
+#[derive(Default)]
+pub(crate) struct Pieces {
+    pub cuts: Vec<Command>,
+    pub skip: Vec<String>,
+    /// Whether the facecam can be seen at all.
+    pub shown: bool,
 }
 
 /// The facecam of a video. Fails if there is none.
@@ -82,35 +93,63 @@ pub(crate) fn prepare(
             "no facecam was found in the videos of this sequence. {ADVICE}"
         ));
     }
-    let mut skip = Vec::new();
+    let (mut cuts, mut skip, mut shown) = (Vec::new(), Vec::new(), false);
     for (i, (clip, asset, facecam)) in clips.iter().enumerate() {
-        let sure = facecam.found_by == FoundBy::Hand || facecam::is_divided(seq, clip);
-        if !sure && !asset.missing && !is_shown(folder, clip, asset, facecam, cancel)? {
-            skip.push(clip.id.clone());
+        if facecam::is_divided(seq, clip) || asset.missing {
+            shown = true;
+        } else {
+            let pieces = pieces(folder, clip, asset, facecam, cancel)?;
+            cuts.extend(pieces.cuts);
+            skip.extend(pieces.skip);
+            shown |= pieces.shown;
         }
         progress(SEARCH + (1.0 - SEARCH) * (i + 1) as f64 / clips.len() as f64);
     }
-    if skip.len() == clips.len() {
+    if !shown {
         return other(format!(
             "the facecam cannot be seen in the parts that are used here. {ADVICE}"
         ));
     }
-    Ok(Known { found, skip })
+    Ok(Known { found, cuts, skip })
 }
 
-/// Whether a clip shows the facecam of its video in its usual place.
-pub(crate) fn is_shown(
+/// Finds out where a clip shows the facecam of its video in its usual place.
+pub(crate) fn pieces(
     folder: &Folder,
     clip: &Clip,
     asset: &Asset,
     facecam: &Facecam,
     cancel: &Cancel,
-) -> Result<bool> {
+) -> Result<Pieces> {
     let Some(media) = clip.media() else {
-        return Ok(false);
+        return Ok(Pieces::default());
     };
     let source = folder.asset_path(asset)?;
-    finder::is_shown(&source, asset, used(clip, media), facecam, cancel)
+    let mut cuts = Vec::new();
+    let mut parts = vec![(clip.id.clone(), false)];
+    for (span, shown) in finder::pieces(&source, asset, used(clip, media), facecam, cancel)? {
+        let at_ms = to_timeline(clip, media, span.start);
+        if at_ms >= clip.end_ms() {
+            break;
+        }
+        if at_ms > clip.start_ms {
+            let new_clip_id = new_id("clip");
+            cuts.push(Command::SplitClip {
+                clip_id: parts[parts.len() - 1].0.clone(),
+                at_ms,
+                new_clip_id: new_clip_id.clone(),
+            });
+            parts.push((new_clip_id, shown));
+        } else {
+            parts[0].1 = shown;
+        }
+    }
+    let skip = parts.iter().filter(|(_, shown)| !shown);
+    Ok(Pieces {
+        cuts,
+        skip: skip.map(|(id, _)| id.clone()).collect(),
+        shown: parts.iter().any(|(_, shown)| *shown),
+    })
 }
 
 /// Divides the picture of a vertical sequence, or makes it one picture again that follows whoever
@@ -128,11 +167,12 @@ pub(crate) fn place(
     let mut work = project.clone();
     if place != FacecamPlace::None {
         let known = prepare(folder, project, &seq.id, cancel, progress)?;
-        for command in &known.found {
+        let before = [known.found, known.cuts].concat();
+        for command in &before {
             work.apply(command)?;
         }
         let layout = facecam::arrange(&work, &seq.id, place, &known.skip)?;
-        return Ok(around(known.found, layout, Vec::new()));
+        return Ok(around(before, layout, Vec::new()));
     }
 
     let layout = facecam::arrange(project, &seq.id, place, &[])?;

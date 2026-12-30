@@ -1,5 +1,6 @@
 //! Runs FFmpeg and FFprobe as separate programs.
 
+use crate::analysis::Span;
 use crate::hdr::Hdr;
 use crate::lut::Lut;
 use crate::model::*;
@@ -763,6 +764,34 @@ pub fn waveform(source: &Path, target: &Path) -> Result<()> {
         Ok(())
     })?;
     std::fs::write(target, peaks).map_err(io_err(target.display()))
+}
+
+/// The first picture after the largest change in a part of a video.
+pub(crate) fn largest_change(source: &Path, part: Span, cancel: &Cancel) -> Result<Option<Ms>> {
+    let mut c = ffmpeg();
+    c.args(["-ss", &seconds(part.start)])
+        .args(["-t", &seconds(part.duration())])
+        .args(input(source))
+        .args(["-an", "-vf"])
+        .arg("scale=320:-2,select='gte(scene,0)',metadata=print:file=-")
+        .args(["-f", "null", "-"]);
+    let text = output_unless(&mut c, cancel)?;
+    let mut largest = (0.0, None);
+    let mut at = None;
+    for line in String::from_utf8_lossy(&text).lines() {
+        if let Some(time) = line.split("pts_time:").nth(1) {
+            let seconds = time.split_whitespace().next().unwrap_or_default();
+            at = seconds.parse::<f64>().ok();
+        } else if let Some(score) = line.strip_prefix("lavfi.scene_score=") {
+            let score: f64 = score.trim().parse().unwrap_or(0.0);
+            if score > largest.0 {
+                largest = (score, at);
+            }
+        }
+    }
+    // Not later than the picture, or it would still belong to what is before it.
+    let before = largest.1.map(|s| (s * 1000.0 + 0.1).floor() as Ms);
+    Ok(before.map(|ms| part.start + ms))
 }
 
 /// Times where the picture changes abruptly.

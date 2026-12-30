@@ -15,8 +15,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many pictures are looked at, spread over the whole video.
 const PICTURES: usize = 48;
-/// The same to find out whether a part of a video shows the camera.
-const PICTURES_OF_PART: (Ms, Ms) = (3, 8);
+/// How far they are apart to find out which parts of a video show the camera, in short parts and in
+/// longer ones. Each of them takes a while.
+const EVERY: (Ms, Ms) = (1000, 3000);
+/// How many there are at least, how many are close to each other, and how many there are at most.
+const PICTURES_OF_PART: (Ms, Ms, Ms) = (3, 8, 120);
+/// A change is close enough to be found by comparing all pictures.
+const CLOSE: Ms = 2000;
+/// How many more are taken to get closer to a change.
+const CLOSER: usize = 8;
+/// So many pictures have to speak for a change, and for a video that does not begin with the camera,
+/// because faces that are small are not always recognised.
+const CHANGE: f64 = 1.5;
+const HARD_TO_SEE: f64 = 1.0;
 const MOST_THREADS: usize = 6;
 /// Longer side of the pictures.
 const LONGEST: f64 = 1280.0;
@@ -61,7 +72,8 @@ const INSET: f64 = 0.002;
 
 /// One picture of a video.
 struct Sample {
-    /// Three bytes for each pixel.
+    at: Ms,
+    /// Three bytes for each pixel, if they are needed.
     picture: Vec<u8>,
     /// Left, upper, right and lower edge as shares of the picture.
     faces: Vec<[f64; 4]>,
@@ -79,31 +91,126 @@ pub(crate) fn find(
         start: 0,
         end: asset.duration_ms,
     };
-    let (size, samples) = look(source, asset, whole, PICTURES, cancel, progress)?;
+    let (size, samples) = look(source, asset, whole, (PICTURES, true), cancel, progress)?;
     Ok(in_samples(&samples, size))
 }
 
-/// Whether a part of a video shows the facecam. That is not the case while somebody uses it for the
-/// whole picture.
-pub(crate) fn is_shown(
+/// Divides a part of a video where it changes between the facecam and somebody who fills the whole
+/// picture, and says which of the pieces show the facecam.
+pub(crate) fn pieces(
     source: &Path,
     asset: &Asset,
     span: Span,
     facecam: &Facecam,
     cancel: &Cancel,
-) -> Result<bool> {
-    let (least, most) = PICTURES_OF_PART;
-    let count = (span.duration() / 1000).clamp(least, most) as usize;
-    let (_, samples) = look(source, asset, span, count, cancel, &|_| ())?;
+) -> Result<Vec<(Span, bool)>> {
+    let votes = |span: Span, count: usize| -> Result<Vec<(Ms, f64)>> {
+        let (_, samples) = look(source, asset, span, (count, false), cancel, &|_| ())?;
+        Ok(samples.iter().map(|s| (s.at, vote(s, facecam))).collect())
+    };
+    let (least, close, most) = PICTURES_OF_PART;
+    let count = (span.duration() / EVERY.0).clamp(least, close);
+    let count = (span.duration() / EVERY.1).clamp(count, most);
+    let seen = votes(span, count as usize)?;
+    // Somebody marked it, although nobody can be recognised there.
+    if facecam.found_by == FoundBy::Hand && seen.iter().all(|(_, v)| *v <= 0.0) {
+        return Ok(vec![(span, true)]);
+    }
+    let shown = smooth(&seen);
+    let mut pieces = Vec::new();
+    let mut start = span.start;
+    for i in (1..shown.len()).filter(|i| shown[*i] != shown[i - 1]) {
+        let mut gap = around_change(&seen, i, shown[i], span);
+        while gap.duration() > CLOSE {
+            let closer = votes(gap, CLOSER)?;
+            let new = around_change(&closer, change(&closer, shown[i]), shown[i], gap);
+            // Nobody is seen for longer.
+            if new.duration() * 4 > gap.duration() * 3 {
+                break;
+            }
+            gap = new;
+        }
+        let at = media::largest_change(source, gap, cancel)?;
+        let at = at.unwrap_or((gap.start + gap.end) / 2);
+        pieces.push((Span { start, end: at }, shown[i - 1]));
+        start = at;
+    }
+    let end = span.end;
+    pieces.push((Span { start, end }, shown.last().is_none_or(|s| *s)));
+    Ok(pieces)
+}
+
+/// Whether a picture shows the facecam, which is above zero, or somebody somewhere else.
+fn vote(sample: &Sample, facecam: &Facecam) -> f64 {
     let [left, top, right, bottom] = facecam.edges();
+    let (width, height) = (right - left, bottom - top);
+    let size = |f: &[f64; 4]| (f[2] - f[0], f[3] - f[1]);
     let inside = |f: &[f64; 4]| {
         let (x, y) = ((f[0] + f[2]) / 2.0, (f[1] + f[3]) / 2.0);
-        (left..right).contains(&x) && (top..bottom).contains(&y)
+        let fits = size(f).0 < width && size(f).1 < height;
+        fits && (left..right).contains(&x) && (top..bottom).contains(&y)
     };
-    let in_camera = samples.iter().any(|s| s.faces.iter().any(inside));
-    let elsewhere = samples.iter().filter(|s| !s.faces.is_empty()).count();
-    // Nobody at all just means that the face is hard to see.
-    Ok(in_camera || elsewhere * 2 < samples.len())
+    let large = |f: &[f64; 4]| size(f).0 > width / 2.0 || size(f).1 > height / 2.0;
+    if sample.faces.iter().any(inside) {
+        1.0
+    } else if sample.faces.iter().any(large) {
+        -1.0
+    } else if sample.faces.is_empty() {
+        0.0
+    } else {
+        // Games have faces, too.
+        -0.5
+    }
+}
+
+/// Whether the facecam is there at each of the pictures, with as few changes as possible.
+fn smooth(votes: &[(Ms, f64)]) -> Vec<bool> {
+    // What it costs if the facecam is not there or if it is.
+    let mut costs = [HARD_TO_SEE, 0.0];
+    let mut changed = Vec::new();
+    for (_, vote) in votes {
+        let by_change = [costs[1] + CHANGE, costs[0] + CHANGE];
+        changed.push([by_change[0] < costs[0], by_change[1] < costs[1]]);
+        costs = [
+            costs[0].min(by_change[0]) + vote.max(0.0),
+            costs[1].min(by_change[1]) + (-vote).max(0.0),
+        ];
+    }
+    let mut state = costs[1] <= costs[0];
+    let mut shown: Vec<bool> = (changed.iter().rev())
+        .map(|changed| {
+            let now = state;
+            state ^= changed[usize::from(now)];
+            now
+        })
+        .collect();
+    shown.reverse();
+    shown
+}
+
+/// The best place for the only change. After it, the facecam is there or not.
+fn change(votes: &[(Ms, f64)], after: bool) -> usize {
+    let wrong = |votes: &[(Ms, f64)], shown: bool| -> f64 {
+        let against = votes.iter().filter(|(_, v)| (*v > 0.0) != shown);
+        against.map(|(_, v)| v.abs()).sum()
+    };
+    let total = |i: &usize| wrong(&votes[..*i], !after) + wrong(&votes[*i..], after);
+    let places = 0..=votes.len();
+    places
+        .min_by(|a, b| total(a).total_cmp(&total(b)))
+        .unwrap_or(0)
+}
+
+/// From the last picture that certainly belongs to what was before a change to the first one that
+/// belongs to what comes after it.
+fn around_change(votes: &[(Ms, f64)], i: usize, after: bool, whole: Span) -> Span {
+    let sure = |shown: bool| move |(_, v): &&(Ms, f64)| *v != 0.0 && (*v > 0.0) == shown;
+    let before = votes[..i].iter().rev().find(sure(!after));
+    let next = votes[i..].iter().find(sure(after));
+    Span {
+        start: before.map_or(whole.start, |(at, _)| *at),
+        end: next.map_or(whole.end, |(at, _)| *at),
+    }
 }
 
 /// Takes pictures out of a part of a video.
@@ -111,7 +218,7 @@ fn look(
     source: &Path,
     asset: &Asset,
     span: Span,
-    count: usize,
+    (count, keep): (usize, bool),
     cancel: &Cancel,
     progress: &(dyn Fn(f64) + Sync),
 ) -> Result<((usize, usize), Vec<Sample>)> {
@@ -141,7 +248,8 @@ fn look(
             // There is no picture after the last one, although the sound may go on.
             if picture.len() == width * height * 3 {
                 let faces = faces_with(&mut detector, &picture, width, height, MIN_SCORE);
-                samples.push((n, Sample { picture, faces }));
+                let picture = if keep { picture } else { Vec::new() };
+                samples.push((n, Sample { at, picture, faces }));
             }
             progress((done.fetch_add(1, Ordering::Relaxed) + 1) as f64 / count as f64);
         }
@@ -706,6 +814,7 @@ mod tests {
             (0..SIZE.0 * SIZE.1).flat_map(pixel).collect()
         };
         let sample = |n| Sample {
+            at: 0,
             picture: picture(n),
             faces: faces.to_vec(),
         };
@@ -792,6 +901,36 @@ mod tests {
         let [l, t, r, b] = found.edges();
         assert_eq!((l, b), (0.0, 1.0));
         assert!((0.6..0.74).contains(&t) && (0.27..0.35).contains(&r));
+    }
+
+    #[test]
+    fn a_change_needs_more_than_a_picture_or_two() {
+        let shown = |votes: &[f64]| {
+            let votes: Vec<_> = votes.iter().map(|v| (0, *v)).collect();
+            smooth(&votes)
+                .iter()
+                .map(|s| u8::from(*s))
+                .collect::<Vec<_>>()
+        };
+        // A face that is hard to see, and one in the game.
+        assert_eq!(shown(&[1.0, 0.0, 0.0, -1.0, 1.0, -0.5, -0.5]), [1; 7]);
+        assert_eq!(shown(&[0.0; 3]), [1; 3]);
+        assert_eq!(shown(&[-1.0; 3]), [0; 3]);
+        let both = [-1.0, -1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, -1.0, -1.0];
+        assert_eq!(shown(&both), [0, 0, 0, 1, 1, 1, 1, 1, 0, 0]);
+
+        let votes: Vec<_> = (0..).step_by(100).zip(both).collect();
+        let whole = Span {
+            start: 0,
+            end: 1000,
+        };
+        assert_eq!(change(&votes[..8], true), 3);
+        let around = |i, after| {
+            let span = around_change(&votes, i, after, whole);
+            (span.start, span.end)
+        };
+        assert_eq!(around(3, true), (200, 300));
+        assert_eq!(around(8, false), (700, 800));
     }
 
     #[test]

@@ -199,7 +199,7 @@ fn a_facecam_can_be_marked_and_placed_with_words() {
     let (_dir, mut ws) = workspace();
     let asset = json!({
         "id": "game", "name": "game.mp4", "path": "game.mp4", "kind": "video",
-        "duration_ms": 9000, "width": 1920, "height": 1080,
+        "duration_ms": 9000, "width": 1920, "height": 1080, "missing": true,
     });
     let clip = json!({"id": "a", "start_ms": 0, "duration_ms": 4000, "content": {
         "type": "media", "asset_id": "game", "fit": "cover",

@@ -1363,6 +1363,47 @@ fn a_facecam_is_found_and_put_above_or_below_the_game() {
 }
 
 #[test]
+fn a_clip_is_cut_where_the_camera_fills_the_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
+    stream(&ws.folder);
+    ws.rescan().unwrap();
+    let asset_id = ws.project().assets[0].id.clone();
+    let track_id = ws.project().sequences[0].tracks[0].id.clone();
+    let clip = media_clip(&asset_id, 0, 7500, 1000, 2.0);
+    ws.apply(Command::AddClip { track_id, clip }).unwrap();
+    let before = ws.project().clone();
+    let parts = |ws: &Workspace, track: &str| {
+        let seq = &ws.project().sequences[1];
+        let tracks = seq.tracks.iter().filter(|t| t.name == track);
+        let clips = tracks.flat_map(|t| &t.clips);
+        clips
+            .map(|c| (c.start_ms, c.end_ms(), c.media().unwrap().source_in_ms))
+            .collect::<Vec<_>>()
+    };
+    let args = serde_json::json!({"facecam": "top"});
+    rustycut::workspace::call(&mut ws, "make_vertical", args).unwrap();
+    // The camera fills the picture from 8000 ms on, which is 3500 ms at twice the speed.
+    assert_eq!(parts(&ws, "Video"), [(0, 3500, 1000), (3500, 7500, 8000)]);
+    assert_eq!(parts(&ws, facecam::TRACK), [(0, 3500, 1000)]);
+    let video = ws.project().sequences[1].tracks.iter();
+    let video = video.clone().find(|t| t.name == "Video").unwrap();
+    let x = &video.clips[1].keyframes[0];
+    assert!(x.property == KeyframeProperty::X && x.value < -0.3, "{x:?}");
+    assert!(ws.undo().unwrap());
+    assert_eq!(ws.project(), &before);
+
+    // The same for a vertical version that is there already.
+    rustycut::workspace::call(&mut ws, "make_vertical", serde_json::json!({})).unwrap();
+    assert_eq!(parts(&ws, "Video").len(), 1);
+    let id = ws.project().sequences[1].id.clone();
+    let args = serde_json::json!({"sequence_id": id, "place": "bottom"});
+    rustycut::workspace::call(&mut ws, "place_facecam", args).unwrap();
+    assert_eq!(parts(&ws, "Video"), [(0, 3500, 1000), (3500, 7500, 8000)]);
+    assert_eq!(parts(&ws, facecam::TRACK), [(0, 3500, 1000)]);
+}
+
+#[test]
 fn a_video_without_a_facecam_is_not_divided() {
     let dir = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(dir.path(), "Test", ProjectKind::Horizontal).unwrap();
@@ -1417,15 +1458,22 @@ fn reels_show_the_facecam_where_there_is_one() {
     let reels = &ws.project().sequences[1..];
     assert!(!reels.is_empty());
     for (reel, told) in reels.iter().zip(made["reels"].as_array().unwrap()) {
-        let clip = &reel.tracks[0].clips[0];
-        let from = clip.media().unwrap().source_in_ms;
-        // One picture if the camera fills it for the whole time.
-        let expected = if from < 8000 {
-            facecam::FacecamPlace::Top
-        } else {
-            facecam::FacecamPlace::None
-        };
-        assert_eq!(facecam::place(reel), expected, "from {from}: {told}");
+        let cameras: Vec<_> = (reel.tracks.iter())
+            .filter(|t| t.name == facecam::TRACK)
+            .flat_map(|t| &t.clips)
+            .map(|c| (c.start_ms, c.end_ms()))
+            .collect();
+        let main = &reel.tracks[0].clips;
+        // One picture where the camera fills it.
+        let expected: Vec<_> = (main.iter())
+            .filter(|c| c.media().unwrap().source_in_ms < 8000)
+            .map(|c| (c.start_ms, c.end_ms()))
+            .collect();
+        assert_eq!(cameras, expected, "{told}");
+        for clip in main {
+            let from = clip.media().unwrap().source_in_ms;
+            assert!(from >= 8000 || from + clip.duration_ms <= 8000, "{clip:?}");
+        }
     }
     assert!(ws.undo().unwrap());
     assert_eq!(ws.project().sequences.len(), 1);

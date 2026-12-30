@@ -18,8 +18,8 @@ const FACECAM: f64 = 0.4;
 
 /// A copy of a sequence that fills a vertical canvas. The picture follows whoever speaks. Where
 /// nobody is seen, or if `whole` is set, everything stays visible in front of a blurred copy.
-/// Clips with a facecam are divided instead, if it has a place. The edits remember the facecams that
-/// were found for that.
+/// Where a facecam can be seen, the picture is divided instead, if that has a place. The edits
+/// remember the facecams that were found for that.
 pub fn vertical(
     folder: &Folder,
     project: &Project,
@@ -82,7 +82,14 @@ pub fn vertical(
         for command in &found {
             work.apply(command)?;
         }
+        main.extend(known.cuts.iter().filter_map(|cut| match cut {
+            Command::SplitClip { new_clip_id, .. } => Some(new_clip_id.clone()),
+            _ => None,
+        }));
         unlocked(&mut work, &id, |work| {
+            for cut in &known.cuts {
+                work.apply(cut)?;
+            }
             let layout = facecam::arrange(work, &id, place, &known.skip)?;
             Ok(work.apply(&layout).map(|_| ())?)
         })?;

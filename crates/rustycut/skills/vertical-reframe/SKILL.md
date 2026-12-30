@@ -30,6 +30,8 @@ own. Put it on top if the user does not say where, because apps cover the bottom
   it is corrected.
 - The camera is a clip on the track Facecam. When the game is cut or moved, it goes along, so only
   edit the game.
+- Where the camera fills the whole picture for a while, the clip is cut, and that part is not divided.
+  This is right.
 
 ## Other framing
 

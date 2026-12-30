@@ -699,42 +699,56 @@ pub fn reels(
             seq
         })
         .collect::<Vec<_>>();
-    let mut divided = vec![false; reels.len()];
     if let Some(facecam) = facecam.filter(|_| options.facecam != FacecamPlace::None) {
         let mut work = project.clone();
         for command in &commands {
             work.apply(command)?;
         }
-        for (seq, divided) in reels.iter_mut().zip(&mut divided) {
+        for seq in &mut reels {
             let clip = &seq.tracks[0].clips[0];
-            *divided = facecam.found_by == FoundBy::Hand
-                || facecam_tools::is_shown(folder, clip, asset, &facecam, &job.cancel)?;
-            if *divided {
-                work.sequences.push(seq.clone());
-                let layout = facecam::arrange(&work, &seq.id, options.facecam, &[])?;
-                work.apply(&layout)?;
-                if let Some(new) = work.sequences.pop() {
-                    *seq = new;
-                }
+            let pieces = facecam_tools::pieces(folder, clip, asset, &facecam, &job.cancel)?;
+            if !pieces.shown {
+                continue;
+            }
+            work.sequences.push(seq.clone());
+            for cut in &pieces.cuts {
+                work.apply(cut)?;
+            }
+            let layout = facecam::arrange(&work, &seq.id, options.facecam, &pieces.skip)?;
+            work.apply(&layout)?;
+            if let Some(new) = work.sequences.pop() {
+                *seq = new;
             }
         }
     }
-    if options.follow_speaker && divided.contains(&false) {
-        job.step("Following who is talking");
-        for (i, seq) in reels.iter_mut().enumerate().filter(|(i, _)| !divided[*i]) {
+    if options.follow_speaker {
+        for (i, seq) in reels.iter_mut().enumerate() {
             let canvas = seq.width as f64;
-            let shown = natural_size(project, seq, &seq.tracks[0].clips[0]).0;
-            let clip = &mut seq.tracks[0].clips[0];
-            let found = speaker::follow(
-                &source,
-                asset,
-                &analysis,
-                clip,
-                (canvas, shown),
-                &job.cancel,
-                |p| job.progress(0.8 + 0.2 * (i as f64 + p) / count),
-            )?;
-            clip.keyframes = found.unwrap_or_default();
+            let whole: Vec<String> = facecam::main_clips(project, seq)
+                .filter(|(clip, _)| !facecam::is_divided(seq, clip))
+                .map(|(clip, _)| clip.id.clone())
+                .collect();
+            for (n, id) in whole.iter().enumerate() {
+                job.step("Following who is talking");
+                let Some(at) = seq.tracks[0].clips.iter().position(|c| c.id == *id) else {
+                    continue;
+                };
+                let shown = natural_size(project, seq, &seq.tracks[0].clips[at]).0;
+                let clip = &mut seq.tracks[0].clips[at];
+                let found = speaker::follow(
+                    &source,
+                    asset,
+                    &analysis,
+                    clip,
+                    (canvas, shown),
+                    &job.cancel,
+                    |p| {
+                        let p = (n as f64 + p) / whole.len() as f64;
+                        job.progress(0.8 + 0.2 * (i as f64 + p) / count)
+                    },
+                )?;
+                clip.keyframes = found.unwrap_or_default();
+            }
         }
     }
     commands.extend(reels.into_iter().map(|sequence| Command::AddSequence {

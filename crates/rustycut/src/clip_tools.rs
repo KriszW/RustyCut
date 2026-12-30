@@ -1227,7 +1227,7 @@ fn follow_object(
     .into())
 }
 
-fn to_timeline(clip: &Clip, media: &MediaProps, source_ms: Ms) -> Ms {
+pub(crate) fn to_timeline(clip: &Clip, media: &MediaProps, source_ms: Ms) -> Ms {
     clip.start_ms + local_at(clip, (source_ms - media.source_in_ms) as f64).round() as Ms
 }
 
