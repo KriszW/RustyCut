@@ -1,0 +1,1067 @@
+/// Every edit is a command. Applying one is deterministic and returns the command that undoes it.
+namespace rustycut
+
+const MAX_BATCH: u64 = 5_000
+const MAX_TEXT: u64 = 2_000
+const MAX_MARKERS: u64 = 2_000
+const MAX_CURVE_POINTS: u64 = 16
+/// How many areas of a picture can be hidden at the same moment.
+const MAX_HIDDEN: i64 = 128
+const MAX_HIDDEN_POINTS: u64 = 100_000
+const MAX_DURATION: i64 = 86_400_000
+/// Container durations are rounded, so allow clips to run slightly past the reported end.
+const SOURCE_SLACK_MS: f64 = 60.0
+const MAX_SKILLS: u64 = 100
+const MAX_SKILL_DESCRIPTION: u64 = 1_024
+const MAX_SKILL_INSTRUCTIONS: u64 = 20_000
+
+/// The Rust version documents what each of them does.
+@derive(Eq)
+pub enum Command {
+    Batch { label: str, commands: Vec<Command> }
+    RenameProject { name: str }
+    AddAsset { asset: Asset }
+    UpdateAsset { asset: Asset }
+    SetHidden { asset_id: str, areas: Vec<HiddenArea> }
+    SetFacecam { asset_id: str, facecam: Option<Facecam> }
+    RemoveAsset { asset_id: str }
+    AddSequence { sequence: Sequence, index: Option<u64> }
+    RemoveSequence { sequence_id: str }
+    UpdateSequence {
+        sequence_id: str
+        name: Option<str>
+        width: Option<u32>
+        height: Option<u32>
+        fps: Option<u32>
+        background: Option<str>
+    }
+    AddMarker { sequence_id: str, marker: Marker }
+    UpdateMarker { marker_id: str, at_ms: Option<i64>, label: Option<str>, color: Option<str> }
+    RemoveMarker { marker_id: str }
+    AddTrack { sequence_id: str, track: Track, index: Option<u64> }
+    RemoveTrack { track_id: str }
+    UpdateTrack {
+        track_id: str
+        name: Option<str>
+        muted: Option<bool>
+        hidden: Option<bool>
+        locked: Option<bool>
+    }
+    MoveTrack { track_id: str, index: u64 }
+    AddClip { track_id: str, clip: Clip }
+    RemoveClip { clip_id: str, ripple: bool }
+    MoveClip { clip_id: str, start_ms: i64, track_id: Option<str> }
+    TrimClip { clip_id: str, start_ms: i64, duration_ms: i64 }
+    SplitClip { clip_id: str, at_ms: i64, new_clip_id: str }
+    JoinClip { clip_id: str, next_clip_id: str }
+    SetTransform { clip_id: str, patch: TransformPatch }
+    SetEffects { clip_id: str, patch: EffectsPatch }
+    SetKey { clip_id: str, key: Option<ChromaKey> }
+    SetMask { clip_id: str, mask: Option<Mask> }
+    SetLookArea { clip_id: str, area: Option<Mask> }
+    SetAudio { clip_id: str, patch: AudioPatch }
+    SetText { clip_id: str, patch: TextPatch }
+    SetShape { clip_id: str, patch: ShapePatch }
+    SetMedia { clip_id: str, patch: MediaPatch }
+    SetSpeed { clip_id: str, speed: f64, duration_ms: Option<i64> }
+    SetFades { clip_id: str, fade_in_ms: i64, fade_out_ms: i64 }
+    SetTransition { clip_id: str, transition: Option<Transition> }
+    SetExit { clip_id: str, exit: Option<Transition> }
+    SetKeyframes { clip_id: str, keyframes: Vec<Keyframe> }
+    SaveSkill { skill: Skill }
+    RemoveSkill { name: str }
+}
+
+/// Whether a clip has to fit its source file.
+@derive(Copy, Eq)
+priv enum Source {
+    Check
+    /// Files can be replaced by shorter ones at any time. A clip that has become too long shows its
+    /// last frame, and it must still be possible to open the project and to move the clip.
+    Trust
+}
+
+/// Where a clip is: the sequence, the track and the place on it.
+@derive(Copy, Eq)
+priv struct At { s: u64, t: u64, c: u64 }
+
+priv fn invalid(why: str) -> Refused { Refused { why: why.clone() } }
+
+priv fn not_found(kind: str, id: str) -> Refused { Refused { why: "$kind not found: $id" } }
+
+priv fn locked(track: Track) -> Refused { Refused { why: "track \"${track.name}\" is locked" } }
+
+/// Takes out an element that is known to be there.
+priv fn pull<T>(mut v: Vec<T>, i: u64) -> T fails { Refused } {
+    v.remove(i) catch { _ => fail Refused { why: "there is nothing at place $i" } }
+}
+
+priv fn put<T>(mut v: Vec<T>, i: u64, move x: T) fails { Refused } {
+    v.insert(i, move x) catch { _ => fail Refused { why: "there is no place $i" } }
+}
+
+/// Cuts a clip in two at a position inside it.
+priv fn split(clip: Clip, at_ms: i64, new_id: str) -> (Clip, Clip) {
+    let left_len = at_ms - clip.start_ms
+    let right = clip.clone()
+    right.id = new_id.clone()
+    right.start_ms = at_ms
+    right.duration_ms = clip.duration_ms - left_len
+    right.transition = .None
+    right.fade_in_ms = 0
+    right.audio.fade_in_ms = 0
+    shift_source(mut right, left_len)
+    let left = clip.clone()
+    left.duration_ms = left_len
+    left.exit = .None
+    left.fade_out_ms = 0
+    left.audio.fade_out_ms = 0
+    (left, right)
+}
+
+/// Moves the source position and keyframes when the start of a clip moves by `delta` ms.
+priv fn shift_source(mut clip: Clip, delta: i64) {
+    let skipped = played(clip, delta.to_f64()).round().to_i64()
+    if clip.content is .Media(m) {
+        let media = m.clone()
+        media.source_in_ms += skipped
+        clip.content = .Media { media }
+    }
+    for i in 0..clip.keyframes.len() { clip.keyframes[i].at_ms -= delta }
+}
+
+priv fn same_media(a: Clip, b: Clip) -> bool {
+    if a.content is .Media(x) {
+        if b.content is .Media(y) { x == y } else { false }
+    } else {
+        !(b.content is .Media(_))
+    }
+}
+
+/// Checks a project that was read from a file or sent by somebody else, which can contain anything.
+pub fn Project.checked(move p: Project) -> Project fails { Refused } {
+    let project = Project {
+        schema_version: p.schema_version
+        id: p.id.clone()
+        name: p.name.clone()
+        kind: p.kind
+        sequences: []
+    }
+    check_name(project.name)?
+    for skill in p.skills { let _ = project.save_skill(skill)? }
+    for asset in p.assets { let _ = project.add_asset(asset)? }
+    for sequence in p.sequences { let _ = project.add_sequence(sequence, .None)? }
+    if project.sequences.is_empty() { fail invalid("the project has no sequences") }
+    project
+}
+
+/// Applies a command and returns its inverse. On error the project is unchanged.
+pub fn Project.apply(mut p: Project, command: Command) -> Command fails { Refused } {
+    match command {
+        .Batch { label, commands } => {
+            if commands.len() > MAX_BATCH { fail invalid("a batch can hold at most $MAX_BATCH commands") }
+            let next = p.clone()
+            let inverse: Vec<Command> = Vec.with_capacity(commands.len())
+            for c in commands { inverse.push(next.apply(c)?) }
+            inverse.reverse()
+            p = next
+            .Batch { label: label.clone(), commands: inverse }
+        }
+        .RenameProject { name } => {
+            check_name(name)?
+            .RenameProject { name: std.mem.replace(mut p.name, name.clone()) }
+        }
+        .AddAsset { asset } => p.add_asset(asset)?
+        .UpdateAsset { asset } => p.update_asset(asset)?
+        .SetHidden { asset_id, areas } => {
+            check_hidden(areas)?
+            let a = p.locate_asset(asset_id)?
+            if !p.assets[a].kind.is_visible() && !areas.is_empty() {
+                fail invalid("only videos and pictures can have hidden areas")
+            }
+            let old = std.mem.replace(mut p.assets[a].hidden_areas, areas.clone())
+            .SetHidden { asset_id: asset_id.clone(), areas: old }
+        }
+        .SetFacecam { asset_id, facecam } => {
+            check_facecam(facecam)?
+            let a = p.locate_asset(asset_id)?
+            if !p.assets[a].kind.is_visible() && facecam is .Some(_) {
+                fail invalid("only videos and pictures can have a facecam")
+            }
+            let old = std.mem.replace(mut p.assets[a].facecam, facecam)
+            .SetFacecam { asset_id: asset_id.clone(), facecam: old }
+        }
+        .RemoveAsset { asset_id } => p.remove_asset(asset_id)?
+        .AddSequence { sequence, index } => p.add_sequence(sequence, index)?
+        .RemoveSequence { sequence_id } => {
+            if p.sequences.len() == 1 { fail invalid("the last sequence cannot be removed") }
+            let s = p.locate_sequence(sequence_id)?
+            .AddSequence { sequence: pull(mut p.sequences, s)?, index: .Some(s) }
+        }
+        .UpdateSequence { sequence_id, name, width, height, fps, background } => {
+            let s = p.locate_sequence(sequence_id)?
+            let next = p.sequences[s].clone()
+            let inverse = Command.UpdateSequence {
+                sequence_id: sequence_id.clone()
+                name: swap_field(name, mut next.name)
+                width: swap_field(width, mut next.width)
+                height: swap_field(height, mut next.height)
+                fps: swap_field(fps, mut next.fps)
+                background: swap_field(background, mut next.background)
+            }
+            check_sequence(next)?
+            p.sequences[s] = next
+            inverse
+        }
+        .AddMarker { sequence_id, marker } => {
+            if p.find_marker(marker.id) is .Some(_) { fail invalid("marker id ${marker.id} is already used") }
+            let s = p.locate_sequence(sequence_id)?
+            let markers = p.sequences[s].markers.clone()
+            markers.push(marker.clone())
+            p.sequences[s].markers = sorted_markers(move markers)?
+            .RemoveMarker { marker_id: marker.id.clone() }
+        }
+        .UpdateMarker { marker_id, at_ms, label, color } => {
+            let (s, m) = p.locate_marker(marker_id)?
+            let markers = p.sequences[s].markers.clone()
+            let inverse = Command.UpdateMarker {
+                marker_id: marker_id.clone()
+                at_ms: swap_field(at_ms, mut markers[m].at_ms)
+                label: swap_field(label, mut markers[m].label)
+                color: swap_field(color, mut markers[m].color)
+            }
+            p.sequences[s].markers = sorted_markers(move markers)?
+            inverse
+        }
+        .RemoveMarker { marker_id } => {
+            let (s, m) = p.locate_marker(marker_id)?
+            let sequence_id = p.sequences[s].id.clone()
+            .AddMarker { sequence_id, marker: pull(mut p.sequences[s].markers, m)? }
+        }
+        .AddTrack { sequence_id, track, index } => {
+            p.check_new_track(track)?
+            let s = p.locate_sequence(sequence_id)?
+            let count = p.sequences[s].tracks.len()
+            put(mut p.sequences[s].tracks, std.num.min(index ?? count, count), track.clone())?
+            .RemoveTrack { track_id: track.id.clone() }
+        }
+        .RemoveTrack { track_id } => {
+            let (s, t) = p.locate_track(track_id)?
+            if p.sequences[s].tracks[t].locked { fail locked(p.sequences[s].tracks[t]) }
+            let sequence_id = p.sequences[s].id.clone()
+            .AddTrack { sequence_id, track: pull(mut p.sequences[s].tracks, t)?, index: .Some(t) }
+        }
+        .UpdateTrack { track_id, name, muted, hidden, locked } => {
+            if name is .Some(n) { check_name(n)? }
+            let (s, t) = p.locate_track(track_id)?
+            .UpdateTrack {
+                track_id: track_id.clone()
+                name: swap_field(name, mut p.sequences[s].tracks[t].name)
+                muted: swap_field(muted, mut p.sequences[s].tracks[t].muted)
+                hidden: swap_field(hidden, mut p.sequences[s].tracks[t].hidden)
+                locked: swap_field(locked, mut p.sequences[s].tracks[t].locked)
+            }
+        }
+        .MoveTrack { track_id, index } => {
+            let (s, t) = p.locate_track(track_id)?
+            let track = pull(mut p.sequences[s].tracks, t)?
+            let place = std.num.min(index, p.sequences[s].tracks.len())
+            put(mut p.sequences[s].tracks, place, move track)?
+            .MoveTrack { track_id: track_id.clone(), index: t }
+        }
+        .AddClip { track_id, clip } => {
+            let (s, t) = p.locate_track(track_id)?
+            p.check_new_clip_id(clip.id)?
+            p.check_clip(clip, p.sequences[s].tracks[t].kind, .Check)?
+            insert_clip(mut p.sequences[s].tracks[t], clip.clone())?
+            .RemoveClip { clip_id: clip.id.clone(), ripple: false }
+        }
+        .RemoveClip { clip_id, ripple } => p.remove_clip(clip_id, ripple)?
+        .MoveClip { clip_id, start_ms, track_id } => p.move_clip(clip_id, start_ms, track_id)?
+        .TrimClip { clip_id, start_ms, duration_ms } => p.edit_clip(clip_id) { mut clip =>
+            let inverse = Command.TrimClip {
+                clip_id: clip_id.clone()
+                start_ms: clip.start_ms
+                duration_ms: clip.duration_ms
+            }
+            shift_source(mut clip, start_ms - clip.start_ms)
+            clip.start_ms = start_ms
+            clip.duration_ms = duration_ms
+            inverse
+        }?
+        .SplitClip { clip_id, at_ms, new_clip_id } => p.split_clip(clip_id, at_ms, new_clip_id)?
+        .JoinClip { clip_id, next_clip_id } => p.join_clip(clip_id, next_clip_id)?
+        .SetTransform { clip_id, patch } => p.edit_clip(clip_id) { mut clip =>
+            Command.SetTransform { clip_id: clip_id.clone(), patch: patch.apply(mut clip.transform) }
+        }?
+        .SetEffects { clip_id, patch } => p.edit_clip(clip_id) { mut clip =>
+            Command.SetEffects { clip_id: clip_id.clone(), patch: patch.apply(mut clip.effects) }
+        }?
+        .SetKey { clip_id, key } => p.edit_clip(clip_id) { mut clip =>
+            Command.SetKey { clip_id: clip_id.clone(), key: std.mem.replace(mut clip.key, key.clone()) }
+        }?
+        .SetLookArea { clip_id, area } => p.edit_clip(clip_id) { mut clip =>
+            Command.SetLookArea { clip_id: clip_id.clone(), area: std.mem.replace(mut clip.look_area, area) }
+        }?
+        .SetMask { clip_id, mask } => p.edit_clip(clip_id) { mut clip =>
+            Command.SetMask { clip_id: clip_id.clone(), mask: std.mem.replace(mut clip.mask, mask) }
+        }?
+        .SetAudio { clip_id, patch } => p.edit_clip(clip_id) { mut clip =>
+            Command.SetAudio { clip_id: clip_id.clone(), patch: patch.apply(mut clip.audio) }
+        }?
+        .SetText { clip_id, patch } => p.edit_clip(clip_id) { mut clip =>
+            let .Text(old) = clip.content else { fail invalid("this clip is not text") }
+            let text = old.clone()
+            let inverse = Command.SetText { clip_id: clip_id.clone(), patch: patch.apply(mut text) }
+            clip.content = .Text { text }
+            inverse
+        }?
+        .SetShape { clip_id, patch } => p.edit_clip(clip_id) { mut clip =>
+            let .Shape(old) = clip.content else { fail invalid("this clip is not a shape") }
+            let shape = old.clone()
+            let inverse = Command.SetShape { clip_id: clip_id.clone(), patch: patch.apply(mut shape) }
+            clip.content = .Shape { shape }
+            inverse
+        }?
+        .SetMedia { clip_id, patch } => p.edit_clip(clip_id) { mut clip =>
+            let .Media(old) = clip.content else { fail invalid("this clip has no media file") }
+            let media = old.clone()
+            let inverse = Command.SetMedia { clip_id: clip_id.clone(), patch: patch.apply(mut media) }
+            clip.content = .Media { media }
+            inverse
+        }?
+        .SetSpeed { clip_id, speed, duration_ms } => p.set_speed(clip_id, speed, duration_ms)?
+        .SetFades { clip_id, fade_in_ms, fade_out_ms } => p.edit_clip(clip_id) { mut clip =>
+            Command.SetFades {
+                clip_id: clip_id.clone()
+                fade_in_ms: std.mem.replace(mut clip.fade_in_ms, fade_in_ms)
+                fade_out_ms: std.mem.replace(mut clip.fade_out_ms, fade_out_ms)
+            }
+        }?
+        .SetTransition { clip_id, transition } => p.edit_clip(clip_id) { mut clip =>
+            Command.SetTransition {
+                clip_id: clip_id.clone()
+                transition: std.mem.replace(mut clip.transition, transition)
+            }
+        }?
+        .SetExit { clip_id, exit } => p.edit_clip(clip_id) { mut clip =>
+            Command.SetExit { clip_id: clip_id.clone(), exit: std.mem.replace(mut clip.exit, exit) }
+        }?
+        .SetKeyframes { clip_id, keyframes } => p.edit_clip(clip_id) { mut clip =>
+            let next = keyframes.clone()
+            next.sort_by_key { k => k.at_ms }
+            Command.SetKeyframes {
+                clip_id: clip_id.clone()
+                keyframes: std.mem.replace(mut clip.keyframes, move next)
+            }
+        }?
+        .SaveSkill { skill } => p.save_skill(skill)?
+        .RemoveSkill { name } => {
+            let .Some(i) = p.skills.find_index({ s => s.name == name }) else { fail not_found("skill", name) }
+            .SaveSkill { skill: pull(mut p.skills, i)? }
+        }
+    }
+}
+
+priv fn Project.add_asset(mut p: Project, asset: Asset) -> Command fails { Refused } {
+    check_asset(asset)?
+    if p.assets.any({ a => a.id == asset.id || a.path == asset.path }) {
+        fail invalid("${asset.path} is already in the project")
+    }
+    p.assets.push(asset.clone())
+    .RemoveAsset { asset_id: asset.id.clone() }
+}
+
+priv fn Project.update_asset(mut p: Project, asset: Asset) -> Command fails { Refused } {
+    check_asset(asset)?
+    if p.assets.any({ a => a.id != asset.id && a.path == asset.path }) {
+        fail invalid("${asset.path} is already in the project")
+    }
+    let a = p.locate_asset(asset.id)?
+    let next = asset.clone()
+    next.hidden_areas = p.assets[a].hidden_areas.clone()
+    next.facecam = p.assets[a].facecam
+    .UpdateAsset { asset: std.mem.replace(mut p.assets[a], move next) }
+}
+
+priv fn Project.remove_asset(mut p: Project, asset_id: str) -> Command fails { Refused } {
+    let a = p.locate_asset(asset_id)?
+    let used: u64 = 0
+    for seq in p.sequences {
+        for track in seq.tracks {
+            for clip in track.clips { if clip.uses(asset_id) { used += 1 } }
+        }
+    }
+    if used > 0 { fail invalid("${p.assets[a].name} is used by $used clip(s); remove them first") }
+    .AddAsset { asset: pull(mut p.assets, a)? }
+}
+
+priv fn Project.add_sequence(mut p: Project, sequence: Sequence, index: Option<u64>) -> Command fails { Refused } {
+    check_id(sequence.id)?
+    if p.sequences.any({ s => s.id == sequence.id }) { fail invalid("a sequence with this id already exists") }
+    check_sequence(sequence)?
+    for track in sequence.tracks { p.check_new_track(track)? }
+    let ids: Vec<str> = []
+    for track in sequence.tracks {
+        ids.push(track.id.clone())
+        for clip in track.clips { ids.push(clip.id.clone()) }
+    }
+    for marker in sequence.markers { ids.push(marker.id.clone()) }
+    if has_double(move ids) { fail invalid("ids inside the sequence are not unique") }
+    let count = p.sequences.len()
+    put(mut p.sequences, std.num.min(index ?? count, count), sequence.clone())?
+    .RemoveSequence { sequence_id: sequence.id.clone() }
+}
+
+priv fn has_double(move ids: Vec<str>) -> bool {
+    ids.sort_unstable()
+    for i in 1..ids.len() {
+        if ids[i - 1] == ids[i] { return true }
+    }
+    false
+}
+
+priv fn Project.remove_clip(mut p: Project, clip_id: str, ripple: bool) -> Command fails { Refused } {
+    let at = p.locate_unlocked(clip_id)?
+    let track_id = p.sequences[at.s].tracks[at.t].id.clone()
+    let clip = pull(mut p.sequences[at.s].tracks[at.t].clips, at.c)?
+    let inverse: Vec<Command> = []
+    if ripple {
+        for i in at.c..p.sequences[at.s].tracks[at.t].clips.len() {
+            inverse.push(.MoveClip {
+                clip_id: p.sequences[at.s].tracks[at.t].clips[i].id.clone()
+                start_ms: p.sequences[at.s].tracks[at.t].clips[i].start_ms
+                track_id: .None
+            })
+            p.sequences[at.s].tracks[at.t].clips[i].start_ms -= clip.duration_ms
+        }
+        inverse.reverse()
+    }
+    if inverse.is_empty() { return .AddClip { track_id, clip } }
+    inverse.push(.AddClip { track_id, clip })
+    .Batch { label: "Restore clip", commands: inverse }
+}
+
+priv fn Project.move_clip(mut p: Project, clip_id: str, start_ms: i64, track_id: Option<str>) -> Command fails { Refused } {
+    let at = p.locate_unlocked(clip_id)?
+    let target = at.t
+    if track_id is .Some(id) {
+        let (s, t) = p.locate_track(id)?
+        if s != at.s { fail invalid("a clip can only move within its own sequence") }
+        target = t
+    }
+    let clip = p.sequences[at.s].tracks[at.t].clips[at.c].clone()
+    let old_start = clip.start_ms
+    clip.start_ms = start_ms
+    p.check_clip(clip, p.sequences[at.s].tracks[target].kind, .Trust)?
+    check_space(p.sequences[at.s].tracks[target], clip)?
+    let old_track = p.sequences[at.s].tracks[at.t].id.clone()
+    let _ = pull(mut p.sequences[at.s].tracks[at.t].clips, at.c)?
+    insert_clip(mut p.sequences[at.s].tracks[target], move clip)?
+    .MoveClip { clip_id: clip_id.clone(), start_ms: old_start, track_id: .Some(old_track) }
+}
+
+priv fn Project.split_clip(mut p: Project, clip_id: str, at_ms: i64, new_clip_id: str) -> Command fails { Refused } {
+    p.check_new_clip_id(new_clip_id)?
+    let at = p.locate_unlocked(clip_id)?
+    let start = p.sequences[at.s].tracks[at.t].clips[at.c].start_ms
+    let end = p.sequences[at.s].tracks[at.t].clips[at.c].end_ms()
+    if at_ms <= start || at_ms >= end {
+        fail invalid("split position $at_ms is outside the clip ($start-$end ms)")
+    }
+    let (left, right) = split(p.sequences[at.s].tracks[at.t].clips[at.c], at_ms, new_clip_id)
+    p.sequences[at.s].tracks[at.t].clips[at.c] = left
+    put(mut p.sequences[at.s].tracks[at.t].clips, at.c + 1, move right)?
+    .JoinClip { clip_id: clip_id.clone(), next_clip_id: new_clip_id.clone() }
+}
+
+priv fn Project.join_clip(mut p: Project, clip_id: str, next_clip_id: str) -> Command fails { Refused } {
+    let at = p.locate_unlocked(clip_id)?
+    let next = at.c + 1
+    if next >= p.sequences[at.s].tracks[at.t].clips.len()
+        || p.sequences[at.s].tracks[at.t].clips[next].id != next_clip_id {
+        fail invalid("the clips are not next to each other")
+    }
+    let right = p.sequences[at.s].tracks[at.t].clips[next].clone()
+    let whole = p.sequences[at.s].tracks[at.t].clips[at.c].clone()
+    whole.duration_ms += right.duration_ms
+    whole.exit = right.exit
+    whole.fade_out_ms = right.fade_out_ms
+    whole.audio.fade_out_ms = right.audio.fade_out_ms
+    // Joining must not throw away what somebody did to one of the halves.
+    let (a, b) = split(whole, right.start_ms, right.id)
+    if a != p.sequences[at.s].tracks[at.t].clips[at.c] || b != right {
+        fail invalid("the two parts were changed since the clip was split")
+    }
+    p.sequences[at.s].tracks[at.t].clips[at.c] = whole
+    let _ = pull(mut p.sequences[at.s].tracks[at.t].clips, next)?
+    .SplitClip { clip_id: clip_id.clone(), at_ms: right.start_ms, new_clip_id: next_clip_id.clone() }
+}
+
+priv fn Project.set_speed(mut p: Project, clip_id: str, speed: f64, duration: Option<i64>) -> Command fails { Refused } {
+    if !(speed >= 0.1 && speed <= 10.0) { fail invalid("speed must be between 0.1 and 10") }
+    let at = p.locate_unlocked(clip_id)?
+    let kind = p.sequences[at.s].tracks[at.t].kind
+    let clip = p.sequences[at.s].tracks[at.t].clips[at.c].clone()
+    let old_duration = clip.duration_ms
+    let .Media(old) = clip.content else { fail invalid("only video and audio clips have a speed") }
+    let media = old.clone()
+    if clip.is_moving(.Speed) { fail invalid("the speed of this clip has keyframes; remove those first") }
+    let old_speed = std.mem.replace(mut media.speed, speed)
+    clip.content = .Media { media }
+    let wanted = duration ?? (old_duration.to_f64() * old_speed / speed).round().to_i64()
+    clip.duration_ms = std.num.max(wanted, 1)
+    p.check_clip(clip, kind, .Check)?
+    let delta = clip.duration_ms - old_duration
+    p.sequences[at.s].tracks[at.t].clips[at.c] = clip
+    for i in at.c + 1..p.sequences[at.s].tracks[at.t].clips.len() {
+        p.sequences[at.s].tracks[at.t].clips[i].start_ms += delta
+    }
+    .SetSpeed { clip_id: clip_id.clone(), speed: old_speed, duration_ms: .Some(old_duration) }
+}
+
+priv fn Project.save_skill(mut p: Project, skill: Skill) -> Command fails { Refused } {
+    check_skill(skill)?
+    // They are sorted by name.
+    let i: u64 = 0
+    while i < p.skills.len() && p.skills[i].name < skill.name { i += 1 }
+    if i < p.skills.len() && p.skills[i].name == skill.name {
+        return .SaveSkill { skill: std.mem.replace(mut p.skills[i], skill.clone()) }
+    }
+    if p.skills.len() >= MAX_SKILLS { fail invalid("a project can have at most $MAX_SKILLS skills") }
+    put(mut p.skills, i, skill.clone())?
+    .RemoveSkill { name: skill.name.clone() }
+}
+
+/// Runs an edit on a copy of the clip and stores it only if the result is valid.
+priv fn Project.edit_clip(mut p: Project, clip_id: str, edit: (mut Clip) -> Command fails E) -> Command fails { Refused, E } {
+    let at = p.locate_unlocked(clip_id)?
+    let clip = p.sequences[at.s].tracks[at.t].clips[at.c].clone()
+    let inverse = edit(mut clip)?
+    let kind = p.sequences[at.s].tracks[at.t].kind
+    let same_source = same_media(clip, p.sequences[at.s].tracks[at.t].clips[at.c])
+        && clip.duration_ms <= p.sequences[at.s].tracks[at.t].clips[at.c].duration_ms
+    p.check_clip(clip, kind, if same_source { .Trust } else { .Check })?
+    check_space(p.sequences[at.s].tracks[at.t], clip)?
+    p.sequences[at.s].tracks[at.t].clips[at.c] = clip
+    p.sequences[at.s].tracks[at.t].clips.sort_by_key { c => c.start_ms }
+    inverse
+}
+
+priv fn Project.locate_asset(p: Project, id: str) -> u64 fails { Refused } {
+    let .Some(a) = p.assets.find_index({ a => a.id == id }) else { fail not_found("asset", id) }
+    a
+}
+
+priv fn Project.locate_sequence(p: Project, id: str) -> u64 fails { Refused } {
+    let .Some(s) = p.sequences.find_index({ s => s.id == id }) else { fail not_found("sequence", id) }
+    s
+}
+
+priv fn Project.find_marker(p: Project, id: str) -> Option<(u64, u64)> {
+    for s in 0..p.sequences.len() {
+        if p.sequences[s].markers.find_index({ m => m.id == id }) is .Some(m) { return .Some((s, m)) }
+    }
+    .None
+}
+
+priv fn Project.locate_marker(p: Project, id: str) -> (u64, u64) fails { Refused } {
+    let .Some(found) = p.find_marker(id) else { fail not_found("marker", id) }
+    found
+}
+
+/// Everybody needs the same order, even if several markers are at the same place.
+priv fn sorted_markers(move markers: Vec<Marker>) -> Vec<Marker> fails { Refused } {
+    markers.sort_by { a, b => if a.at_ms == b.at_ms { a.id.cmp(b.id) } else { a.at_ms.cmp(b.at_ms) } }
+    check_markers(markers)?
+    markers
+}
+
+priv fn Project.find_track(p: Project, id: str) -> Option<(u64, u64)> {
+    for s in 0..p.sequences.len() {
+        if p.sequences[s].tracks.find_index({ t => t.id == id }) is .Some(t) { return .Some((s, t)) }
+    }
+    .None
+}
+
+priv fn Project.locate_track(p: Project, id: str) -> (u64, u64) fails { Refused } {
+    let .Some(found) = p.find_track(id) else { fail not_found("track", id) }
+    found
+}
+
+priv fn Project.find_clip(p: Project, id: str) -> Option<At> {
+    for s in 0..p.sequences.len() {
+        for t in 0..p.sequences[s].tracks.len() {
+            if p.sequences[s].tracks[t].clips.find_index({ c => c.id == id }) is .Some(c) {
+                return .Some(At { s, t, c })
+            }
+        }
+    }
+    .None
+}
+
+priv fn Project.locate_unlocked(p: Project, clip_id: str) -> At fails { Refused } {
+    let .Some(at) = p.find_clip(clip_id) else { fail not_found("clip", clip_id) }
+    if p.sequences[at.s].tracks[at.t].locked { fail locked(p.sequences[at.s].tracks[at.t]) }
+    at
+}
+
+priv fn Project.check_new_clip_id(p: Project, id: str) fails { Refused } {
+    check_id(id)?
+    if p.find_clip(id) is .Some(_) { fail invalid("clip id $id is already used") }
+}
+
+priv fn Project.check_new_track(p: Project, track: Track) fails { Refused } {
+    check_id(track.id)?
+    check_name(track.name)?
+    if p.find_track(track.id) is .Some(_) { fail invalid("track id ${track.id} is already used") }
+    let ids: Vec<str> = Vec.with_capacity(track.clips.len())
+    for clip in track.clips { ids.push(clip.id.clone()) }
+    if has_double(move ids) { fail invalid("clip ids on the track are not unique") }
+    let end: i64 = 0
+    for clip in track.clips {
+        p.check_new_clip_id(clip.id)?
+        p.check_clip(clip, track.kind, .Trust)?
+        if clip.start_ms < end { fail invalid("clips on a track must be sorted and must not overlap") }
+        end = clip.end_ms()
+    }
+}
+
+priv fn Project.check_clip(p: Project, clip: Clip, track: TrackKind, source: Source) fails { Refused } {
+    if clip.start_ms < 0 { fail invalid("a clip cannot start before 0") }
+    if clip.duration_ms < 1 || clip.end_ms() > MAX_DURATION { fail invalid("clip duration is out of range") }
+    let t = clip.transform
+    range("x", t.x, -10.0, 10.0)?
+    range("y", t.y, -10.0, 10.0)?
+    range("scale", t.scale, 0.01, 20.0)?
+    range("rotation", t.rotation, -36_000.0, 36_000.0)?
+    range("opacity", t.opacity, 0.0, 1.0)?
+    range("crop_left", t.crop_left, 0.0, 0.95)?
+    range("crop_right", t.crop_right, 0.0, 0.95)?
+    range("crop_top", t.crop_top, 0.0, 0.95)?
+    range("crop_bottom", t.crop_bottom, 0.0, 0.95)?
+    if t.crop_left + t.crop_right > 0.95 || t.crop_top + t.crop_bottom > 0.95 {
+        fail invalid("crop removes the whole picture")
+    }
+    p.check_effects(clip.effects)?
+    if clip.key is .Some(key) {
+        check_color("key colour", key.color, false)?
+        range("tolerance", key.tolerance, 0.0, 1.0)?
+        range("softness", key.softness, 0.0, 1.0)?
+        range("spill", key.spill, 0.0, 1.0)?
+        if KeyPlan.new(key) is .None { fail invalid("grey, black and white cannot be keyed; choose a colour") }
+    }
+    if clip.content is .Adjustment && clip.look_area is .Some(_) {
+        fail invalid("an adjustment layer is limited with its mask")
+    }
+    if clip.mask is .Some(mask) { check_mask(mask)? }
+    if clip.look_area is .Some(mask) { check_mask(mask)? }
+    range("volume", clip.audio.volume, 0.0, 2.0)?
+    for v in [clip.fade_in_ms, clip.fade_out_ms, clip.audio.fade_in_ms, clip.audio.fade_out_ms] {
+        if v < 0 || v > MAX_DURATION { fail invalid("fade length is out of range") }
+    }
+    for transition in [clip.transition, clip.exit] {
+        if transition is .Some(tr) && (tr.duration_ms < 1 || tr.duration_ms > 10_000) {
+            fail invalid("transition length must be between 1 and 10000 ms")
+        }
+    }
+    if clip.keyframes.len() > 500 { fail invalid("a clip can have at most 500 keyframes") }
+    for k in clip.keyframes { check_keyframe(k)? }
+    match clip.content {
+        .Media(m) => p.check_media(clip, m, track, source)?
+        _ if track == .Audio => fail invalid("text, shapes and adjustments cannot be placed on an audio track")
+        .Adjustment => {}
+        .Text(text) => check_text(text)?
+        .Shape(shape) => {
+            range("width", shape.width, 1.0, 8000.0)?
+            range("height", shape.height, 1.0, 8000.0)?
+            range("stroke_width", shape.stroke_width, 0.0, 500.0)?
+            range("corner_radius", shape.corner_radius, 0.0, 4000.0)?
+            check_color("fill", shape.fill, true)?
+            check_color("stroke_color", shape.stroke_color, true)?
+        }
+    }
+}
+
+priv fn Project.check_effects(p: Project, e: Effects) fails { Refused } {
+    range("brightness", e.brightness, 0.0, 2.0)?
+    range("contrast", e.contrast, 0.0, 2.0)?
+    range("saturation", e.saturation, 0.0, 2.0)?
+    range("hue", e.hue, -180.0, 180.0)?
+    range("blur", e.blur, 0.0, 100.0)?
+    range("temperature", e.temperature, -1.0, 1.0)?
+    range("tint", e.tint, -1.0, 1.0)?
+    range("shadows", e.shadows, -1.0, 1.0)?
+    range("highlights", e.highlights, -1.0, 1.0)?
+    range("fade", e.fade, 0.0, 1.0)?
+    range("sharpen", e.sharpen, 0.0, 1.0)?
+    range("vignette", e.vignette, 0.0, 1.0)?
+    range("lut_strength", e.lut_strength, 0.0, 1.0)?
+    for wheel in [e.wheels.lift, e.wheels.gamma, e.wheels.gain] {
+        for i in 0..3 { range("a colour wheel", wheel.at[i], -1.0, 1.0)? }
+    }
+    check_curve(e.curves.master)?
+    check_curve(e.curves.red)?
+    check_curve(e.curves.green)?
+    check_curve(e.curves.blue)?
+    if e.lut != "" {
+        let a = p.locate_asset(e.lut)?
+        if p.assets[a].kind != .Lut { fail invalid("${p.assets[a].name} is not a .cube file") }
+    }
+}
+
+priv fn check_mask(mask: Mask) fails { Refused } {
+    range("mask position", mask.x, -5.0, 5.0)?
+    range("mask position", mask.y, -5.0, 5.0)?
+    range("mask width", mask.width, 0.01, 3.0)?
+    range("mask height", mask.height, 0.01, 3.0)?
+    range("mask rotation", mask.rotation, -36_000.0, 36_000.0)?
+    range("corner_radius", mask.corner_radius, 0.0, 1.0)?
+    range("feather", mask.feather, 0.0, 1.0)?
+}
+
+priv fn check_keyframe(k: Keyframe) fails { Refused } {
+    if k.at_ms.abs() > MAX_DURATION { fail invalid("keyframe time is out of range") }
+    match k.property {
+        .X | .Y => range("keyframe position", k.value, -10.0, 10.0)?
+        .Scale => range("keyframe scale", k.value, 0.01, 20.0)?
+        .Rotation => range("keyframe rotation", k.value, -36_000.0, 36_000.0)?
+        .Opacity => range("keyframe opacity", k.value, 0.0, 1.0)?
+        .Volume => range("keyframe volume", k.value, 0.0, 2.0)?
+        .Speed => range("keyframe speed", k.value, 0.1, 10.0)?
+        .Brightness | .Contrast | .Saturation => range("keyframe colour", k.value, 0.0, 2.0)?
+        .Hue => range("keyframe hue", k.value, -180.0, 180.0)?
+        .Blur => range("keyframe blur", k.value, 0.0, 100.0)?
+        .Temperature | .Tint | .Shadows | .Highlights => range("keyframe colour", k.value, -1.0, 1.0)?
+        .Fade | .LutStrength => range("keyframe colour", k.value, 0.0, 1.0)?
+    }
+}
+
+priv fn check_text(t: TextProps) fails { Refused } {
+    if t.text.char_count() > MAX_TEXT { fail invalid("text can have at most $MAX_TEXT characters") }
+    for c in t.text.chars() {
+        let code: u32 = c
+        if (code < 32 || (code >= 127 && code < 160)) && code != 10 {
+            fail invalid("text contains control characters")
+        }
+    }
+    range("size", t.size, 4.0, 1000.0)?
+    range("stroke_width", t.stroke_width, 0.0, 100.0)?
+    range("line_height", t.line_height, 0.5, 4.0)?
+    range("letter_spacing", t.letter_spacing, -50.0, 200.0)?
+    if t.animation_ms < 1 || t.animation_ms > 60_000 { fail invalid("animation_ms must be between 1 and 60000") }
+    check_color("color", t.color, false)?
+    check_color("highlight_color", t.highlight_color, true)?
+    check_color("background", t.background, true)?
+    check_color("stroke_color", t.stroke_color, true)?
+}
+
+priv fn Project.check_media(p: Project, clip: Clip, m: MediaProps, track: TrackKind, source: Source) fails { Refused } {
+    let a = p.locate_asset(m.asset_id)?
+    range("speed", m.speed, 0.1, 10.0)?
+    if m.source_in_ms < 0 { fail invalid("the clip would start before the beginning of the file") }
+    if source == .Trust { return }
+    let kind = p.assets[a].kind
+    let name = p.assets[a].name.clone()
+    if kind == .Lut { fail invalid("$name is a look for other clips; set it as their lut") }
+    if track == .Audio && !p.assets[a].has_audio { fail invalid("$name has no sound") }
+    if track == .Visual && kind == .Audio { fail invalid("$name belongs on an audio track") }
+    if kind != .Image {
+        let end = m.source_in_ms.to_f64() + played(clip, clip.duration_ms.to_f64())
+        let length = p.assets[a].duration_ms
+        if end > length.to_f64() + SOURCE_SLACK_MS {
+            fail invalid("the clip needs ${end.round().to_i64()} ms of $name but the file is only $length ms long")
+        }
+    }
+}
+
+priv fn check_space(track: Track, clip: Clip) fails { Refused } {
+    if track.locked { fail locked(track) }
+    let start = clip.start_ms
+    let end = clip.end_ms()
+    for c in track.clips {
+        if c.id != clip.id && start < c.end_ms() && c.start_ms < end {
+            fail invalid("clip would overlap ${c.id} (${c.start_ms}-${c.end_ms()} ms) on track \"${track.name}\"")
+        }
+    }
+}
+
+priv fn insert_clip(mut track: Track, move clip: Clip) fails { Refused } {
+    check_space(track, clip)?
+    let start = clip.start_ms
+    let i = track.clips.view_of().partition_point({ c => c.start_ms < start })
+    put(mut track.clips, i, move clip)?
+}
+
+priv fn range(name: str, v: f64, min: f64, max: f64) fails { Refused } {
+    // It is also wrong if it is not a number.
+    if !(v >= min && v <= max) { fail invalid("$name must be between ${plain(min)} and ${plain(max)}") }
+}
+
+/// Whole numbers are written without a point.
+priv fn plain(v: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    out
+}
+
+priv fn check_curve(points: Vec<Point>) fails { Refused } {
+    if points.len() > MAX_CURVE_POINTS { fail invalid("a curve can have at most $MAX_CURVE_POINTS points") }
+    for p in points {
+        range("a point of a curve", p.x, 0.0, 1.0)?
+        range("a point of a curve", p.y, 0.0, 1.0)?
+    }
+    for i in 1..points.len() {
+        if points[i].x - points[i - 1].x < 0.001 {
+            fail invalid("the points of a curve must be sorted and not above each other")
+        }
+    }
+}
+
+priv fn check_id(id: str) fails { Refused } {
+    let ok = id.len() > 0 && id.len() <= 64
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { ok = false }
+    }
+    if !ok { fail invalid("ids may only contain letters, digits, _ and -") }
+}
+
+priv fn is_blank(text: str) -> bool {
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn check_name(name: str) fails { Refused } {
+    if is_blank(name) || name.char_count() > 200 { fail invalid("a name must have 1 to 200 characters") }
+}
+
+/// Colours end up inside SVG markup, so only plain hex is accepted.
+priv fn check_color(name: str, color: str, allow_empty: bool) fails { Refused } {
+    if allow_empty && color.len() == 0 { return }
+    let ok = (color.len() == 7 || color.len() == 9) && color.byte(0) == '#'
+    for i in 1..color.len() {
+        if !std.text.is_ascii_hexdigit(color.byte(i)) { ok = false }
+    }
+    if !ok { fail invalid("$name must look like #rrggbb or #rrggbbaa") }
+}
+
+priv fn check_sequence(seq: Sequence) fails { Refused } {
+    check_name(seq.name)?
+    if seq.width < 16 || seq.width > 7680 || seq.height < 16 || seq.height > 7680 {
+        fail invalid("width and height must be between 16 and 7680")
+    }
+    if seq.width % 2 != 0 || seq.height % 2 != 0 { fail invalid("width and height must be even") }
+    if seq.fps < 1 || seq.fps > 120 { fail invalid("fps must be between 1 and 120") }
+    check_markers(seq.markers)?
+    check_color("background", seq.background, false)?
+}
+
+priv fn check_markers(markers: Vec<Marker>) fails { Refused } {
+    if markers.len() > MAX_MARKERS { fail invalid("a sequence can have at most $MAX_MARKERS markers") }
+    for m in markers {
+        check_id(m.id)?
+        if m.at_ms < 0 || m.at_ms > MAX_DURATION { fail invalid("marker time is out of range") }
+        if m.label.char_count() > 200 { fail invalid("a marker can have at most 200 characters") }
+        check_color("color", m.color, false)?
+    }
+    for i in 1..markers.len() {
+        if markers[i - 1].at_ms > markers[i].at_ms { fail invalid("markers must be sorted by time") }
+    }
+}
+
+/// Asset paths come from project files and from other users, so they must stay inside the folder.
+pub fn is_safe_relative_path(path: str) -> bool {
+    if path.len() == 0 || path.len() > 1024 { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == ':' || b == 0 { return false }
+    }
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn check_asset(asset: Asset) fails { Refused } {
+    check_id(asset.id)?
+    check_name(asset.name)?
+    if !is_safe_relative_path(asset.path) { fail invalid("the media path must stay inside the project folder") }
+    if asset.duration_ms < 0 || asset.duration_ms > MAX_DURATION { fail invalid("media duration is out of range") }
+    check_facecam(asset.facecam)?
+    check_hidden(asset.hidden_areas)?
+}
+
+priv fn check_facecam(facecam: Option<Facecam>) fails { Refused } {
+    let .Some(f) = facecam else { return }
+    let wide = f.width >= SMALLEST_FACECAM && f.left.to_u64() + f.width.to_u64() <= 10_000
+    let high = f.height >= SMALLEST_FACECAM && f.top.to_u64() + f.height.to_u64() <= 10_000
+    if !wide || !high { fail invalid("the facecam has to be inside the picture and not too small") }
+}
+
+priv fn check_hidden(areas: Vec<HiddenArea>) fails { Refused } {
+    let points: u64 = 0
+    for area in areas { points += area.path.len() }
+    if points > MAX_HIDDEN_POINTS { fail invalid("the hidden areas of this file move too much to be stored") }
+    // How many there are changes at these moments. An area is still there at its last one.
+    let changes: Vec<(i64, i64)> = Vec.with_capacity(areas.len() * 2)
+    for i in 0..areas.len() {
+        check_id(areas[i].id)?
+        for n in 0..i {
+            if areas[n].id == areas[i].id { fail invalid("hidden area id ${areas[i].id} is already used") }
+        }
+        if areas[i].name.char_count() > 200 {
+            fail invalid("the name of a hidden area can have at most 200 characters")
+        }
+        let count = areas[i].path.len()
+        if count == 0 { fail invalid("a hidden area needs a position") }
+        for n in 1..count {
+            if areas[i].path[n - 1].at[0] >= areas[i].path[n].at[0] {
+                fail invalid("the positions of a hidden area must be sorted by time")
+            }
+        }
+        for spot in areas[i].path { check_spot(spot)? }
+        if count == 1 {
+            changes.push((0, 1))
+        } else {
+            changes.push((areas[i].path[0].at[0], 1))
+            changes.push((areas[i].path[count - 1].at[0] + 1, -1))
+        }
+    }
+    changes.sort_unstable()
+    let now: i64 = 0
+    for (_, change) in changes {
+        now += change
+        if now > MAX_HIDDEN {
+            fail invalid("at most $MAX_HIDDEN areas can be hidden at the same moment; blur the whole picture instead")
+        }
+    }
+}
+
+priv fn check_spot(spot: Spot) fails { Refused } {
+    let at = spot.at[0]
+    let x = spot.at[1]
+    let y = spot.at[2]
+    let width = spot.at[3]
+    let height = spot.at[4]
+    let low: i64 = -10_000
+    let inside = x >= low && x <= 20_000 && y >= low && y <= 20_000
+    let sized = width >= 1 && width <= 20_000 && height >= 1 && height <= 20_000
+    if at < 0 || at > MAX_DURATION || !inside || !sized {
+        fail invalid("a position of a hidden area is out of range")
+    }
+}
+
+priv fn check_skill(skill: Skill) fails { Refused } {
+    let ok = skill.name.len() >= 1 && skill.name.len() <= 64
+    for word in skill.name.split("-") {
+        if word == "" { ok = false }
+        for i in 0..word.len() {
+            let b = word.byte(i)
+            if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b)) { ok = false }
+        }
+    }
+    if !ok { fail invalid("a skill name must be lowercase words joined by hyphens") }
+    if is_blank(skill.description) || skill.description.char_count() > MAX_SKILL_DESCRIPTION {
+        fail invalid("a skill description must have 1 to $MAX_SKILL_DESCRIPTION characters")
+    }
+    if is_blank(skill.instructions) || skill.instructions.char_count() > MAX_SKILL_INSTRUCTIONS {
+        fail invalid("skill instructions must have 1 to $MAX_SKILL_INSTRUCTIONS characters")
+    }
+}
+
+priv fn test_project() -> Project {
+    let asset = Asset {
+        id: "vid", name: "a.mp4", path: "a.mp4", kind: .Video, duration_ms: 60_000, has_audio: true
+    }
+    let clips: Vec<Clip> = Vec.from_fn(3, { i =>
+        Clip {
+            id: "c$i"
+            start_ms: i.to_i64() * 2000
+            duration_ms: 2000
+            content: .Media { media: MediaProps { asset_id: "vid", source_in_ms: 500 } }
+        }
+    })
+    let video = Track { id: "video", name: "Video", kind: .Visual, clips }
+    let sound = Track { id: "sound", name: "Sound", kind: .Audio }
+    Project {
+        schema_version: 1
+        id: "prj"
+        name: "Test"
+        kind: .Horizontal
+        assets: [asset]
+        sequences: [Sequence { id: "seq", name: "Main", width: 1920, height: 1080, fps: 30, tracks: [video, sound] }]
+    }
+}
+
+priv fn why_refused(p: Project, command: Command) -> str {
+    let copy = p.clone()
+    try {
+        copy.apply(command)?
+        "it was accepted"
+    } catch {
+        Refused { why } => why
+    }
+}
+
+test "every edit is undone by its inverse" {
+    let p = test_project().checked()?
+    let commands: Vec<Command> = [
+        .RenameProject { name: "Other" }
+        .SetTransform { clip_id: "c1", patch: TransformPatch { rotation: .Some(30.0), x: .Some(0.25) } }
+        .SplitClip { clip_id: "c1", at_ms: 2700, new_clip_id: "c9" }
+        .RemoveClip { clip_id: "c0", ripple: true }
+        .MoveClip { clip_id: "c0", start_ms: 7000, track_id: .Some("sound") }
+        .TrimClip { clip_id: "c1", start_ms: 2500, duration_ms: 1000 }
+        .SetSpeed { clip_id: "c0", speed: 2.0, duration_ms: .None }
+        .AddMarker { sequence_id: "seq", marker: Marker { id: "m", at_ms: 5 } }
+        .MoveTrack { track_id: "video", index: 1 }
+        .RemoveTrack { track_id: "video" }
+        .SaveSkill { skill: Skill { name: "my-style", description: "d", instructions: "i" } }
+    ]
+    for command in commands {
+        let edited = p.clone()
+        let inverse = edited.apply(command)?
+        assert edited != p
+        let _ = edited.apply(inverse)?
+        assert edited == p
+    }
+}
+
+test "closing the gap moves the later clips" {
+    let p = test_project()
+    let _ = p.apply(.RemoveClip { clip_id: "c0", ripple: true })?
+    assert p.sequences[0].tracks[0].clips[0].start_ms == 0
+    assert p.sequences[0].tracks[0].clips[1].start_ms == 2000
+}
+
+test "the right half of a split continues in the file" {
+    let p = test_project()
+    let _ = p.apply(.SetSpeed { clip_id: "c2", speed: 2.0, duration_ms: .Some(2000) })?
+    let _ = p.apply(.SplitClip { clip_id: "c2", at_ms: 4500, new_clip_id: "c9" })?
+    let .Media(m) = p.sequences[0].tracks[0].clips[3].content else { assert false; return }
+    assert m.source_in_ms == 1500
+}
+
+test "a batch that fails changes nothing" {
+    let p = test_project()
+    let batch = Command.Batch {
+        label: "Both"
+        commands: [.RenameProject { name: "Other" }, .RemoveClip { clip_id: "gone", ripple: false }]
+    }
+    assert why_refused(p, batch) == "clip not found: gone"
+    try { p.apply(batch)? } catch { Refused { .. } => .RenameProject { name: "" } }
+    assert p == test_project()
+}
+
+test "a refused edit says why" {
+    let p = test_project()
+    assert why_refused(p, .MoveClip { clip_id: "c0", start_ms: 2500, track_id: .None })
+        == "clip would overlap c1 (2000-4000 ms) on track \"Video\""
+    assert why_refused(p, .SetTransform { clip_id: "c0", patch: TransformPatch { scale: .Some(0.0) } })
+        == "scale must be between 0.01 and 20"
+    assert why_refused(p, .TrimClip { clip_id: "c2", start_ms: 4000, duration_ms: 70_000 })
+        == "the clip needs 70500 ms of a.mp4 but the file is only 60000 ms long"
+}
