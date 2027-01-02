@@ -1,0 +1,779 @@
+/// The project document: plain data that is stored as the same JSON as in the Rust version.
+namespace rustycut
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ProjectKind { Vertical, Horizontal }
+
+@derive(Eq, std.Json)
+pub struct Project {
+    pub schema_version: u32
+    pub id: str
+    pub name: str
+    pub kind: ProjectKind
+    pub assets: Vec<Asset> = []
+    /// The first sequence is the main video.
+    pub sequences: Vec<Sequence>
+    @std.Json(omit_empty)
+    pub skills: Vec<Skill> = []
+}
+
+@derive(Eq, std.Json)
+pub struct Skill {
+    pub name: str
+    pub description: str
+    pub instructions: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AssetKind { Video, Audio, Image, Lut }
+
+pub fn AssetKind.is_visible(k: AssetKind) -> bool { k is .Video | .Image }
+
+/// A media file inside the project folder.
+@derive(Eq, std.Json)
+pub struct Asset {
+    pub id: str = ""
+    pub name: str
+    pub path: str
+    pub kind: AssetKind
+    pub duration_ms: i64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub has_audio: bool = false
+    pub size_bytes: u64 = 0
+    pub color_space: str = ""
+    @std.Json(omit_empty)
+    pub transfer: str = ""
+    pub missing: bool = false
+    @std.Json(omit_empty)
+    pub hidden_areas: Vec<HiddenArea> = []
+    @std.Json(omit_empty)
+    pub facecam: Option<Facecam> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Facecam {
+    pub left: u32
+    pub top: u32
+    pub width: u32
+    pub height: u32
+    pub found_by: FoundBy = .Edges
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FoundBy { Edges, Face, Hand }
+
+pub const SMALLEST_FACECAM: u32 = 200
+
+@derive(Eq, std.Json)
+pub struct HiddenArea {
+    pub id: str = ""
+    @std.Json(omit_empty)
+    pub name: str = ""
+    pub path: Vec<Spot>
+}
+
+/// Milliseconds in the file, centre x, centre y, width and height.
+@derive(Copy, Eq)
+pub struct Spot { pub at: [i64; 5] }
+
+@derive(Eq, std.Json)
+pub struct Sequence {
+    pub id: str = ""
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub fps: u32
+    pub background: str = "#000000"
+    /// Bottom to top.
+    pub tracks: Vec<Track> = []
+    @std.Json(omit_empty)
+    pub markers: Vec<Marker> = []
+    @std.Json(omit_empty)
+    pub reel: Option<ReelInfo> = .None
+}
+
+pub fn Sequence.duration_ms(seq: Sequence) -> i64 {
+    let longest: i64 = 0
+    for track in seq.tracks {
+        for clip in track.clips { longest = std.num.max(longest, clip.end_ms()) }
+    }
+    longest
+}
+
+@derive(Eq, std.Json)
+pub struct Marker {
+    pub id: str = ""
+    pub at_ms: i64
+    pub label: str = ""
+    pub color: str = "#38bdf8"
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TrackKind { Visual, Audio }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TrackRole { Normal, Camera, Cut }
+
+@derive(Eq, std.Json)
+pub struct Track {
+    pub id: str = ""
+    pub name: str
+    pub kind: TrackKind
+    pub muted: bool = false
+    pub hidden: bool = false
+    pub locked: bool = false
+    @std.Json(omit_empty)
+    pub role: Option<TrackRole> = .None
+    /// Sorted by start time. Clips on one track never overlap.
+    pub clips: Vec<Clip> = []
+}
+
+/// The start closest to `wanted` where a clip of `duration` fits without overlapping.
+pub fn Track.free_start(track: Track, wanted: i64, duration: i64, ignore: str) -> i64 {
+    let wanted = std.num.max(wanted, 0)
+    let gap_start: i64 = 0
+    let best: i64 = std.i64.MAX
+    for i in 0..track.clips.len() + 1 {
+        let start: i64 = std.i64.MAX
+        let end: i64 = std.i64.MAX
+        if i < track.clips.len() {
+            if track.clips[i].id == ignore { continue }
+            start = track.clips[i].start_ms
+            end = track.clips[i].end_ms()
+        }
+        if start - gap_start >= duration {
+            let nearest = std.num.clamp(wanted, gap_start, start - duration)
+            if distance(nearest, wanted) < distance(best, wanted) { best = nearest }
+        }
+        gap_start = end
+    }
+    best
+}
+
+priv fn distance(a: i64, b: i64) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+/// Keeps the value that a patch replaces, which is the patch that undoes it.
+priv fn swap_field<T: std.Clone + std.Storable>(patch: Option<T>, mut target: T) -> Option<T> {
+    if patch is .Some(value) { .Some(std.mem.replace(mut target, value.clone())) } else { .None }
+}
+
+/// Placement of a clip on the canvas.
+@derive(Copy, Eq, std.Json)
+pub struct Transform {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub scale: f64 = 1.0
+    pub rotation: f64 = 0.0
+    pub opacity: f64 = 1.0
+    pub flip_h: bool = false
+    pub flip_v: bool = false
+    pub crop_left: f64 = 0.0
+    pub crop_right: f64 = 0.0
+    pub crop_top: f64 = 0.0
+    pub crop_bottom: f64 = 0.0
+}
+
+/// Only the fields that are present are changed.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TransformPatch {
+    @std.Json(omit_empty)
+    pub x: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub y: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub scale: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub rotation: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub opacity: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub flip_h: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub flip_v: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub crop_left: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub crop_right: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub crop_top: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub crop_bottom: Option<f64> = .None
+}
+
+/// Changes `target` and returns the patch that undoes it.
+pub fn TransformPatch.apply(p: TransformPatch, mut target: Transform) -> TransformPatch {
+    TransformPatch {
+        x: swap_field(p.x, mut target.x)
+        y: swap_field(p.y, mut target.y)
+        scale: swap_field(p.scale, mut target.scale)
+        rotation: swap_field(p.rotation, mut target.rotation)
+        opacity: swap_field(p.opacity, mut target.opacity)
+        flip_h: swap_field(p.flip_h, mut target.flip_h)
+        flip_v: swap_field(p.flip_v, mut target.flip_v)
+        crop_left: swap_field(p.crop_left, mut target.crop_left)
+        crop_right: swap_field(p.crop_right, mut target.crop_right)
+        crop_top: swap_field(p.crop_top, mut target.crop_top)
+        crop_bottom: swap_field(p.crop_bottom, mut target.crop_bottom)
+    }
+}
+
+/// Colour, blur and blending.
+@derive(Eq, std.Json)
+pub struct Effects {
+    pub brightness: f64 = 1.0
+    pub contrast: f64 = 1.0
+    pub saturation: f64 = 1.0
+    pub hue: f64 = 0.0
+    pub blur: f64 = 0.0
+    pub temperature: f64 = 0.0
+    pub tint: f64 = 0.0
+    pub shadows: f64 = 0.0
+    pub highlights: f64 = 0.0
+    pub fade: f64 = 0.0
+    pub sharpen: f64 = 0.0
+    pub vignette: f64 = 0.0
+    pub curves: Curves = Curves {}
+    pub wheels: Wheels = Wheels {}
+    pub lut: str = ""
+    pub lut_strength: f64 = 1.0
+    pub blend: BlendMode = .Normal
+}
+
+/// Only the fields that are present are changed.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EffectsPatch {
+    @std.Json(omit_empty)
+    pub brightness: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub contrast: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub saturation: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub hue: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub blur: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub temperature: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub tint: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub shadows: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub highlights: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub fade: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub sharpen: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub vignette: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub curves: Option<Curves> = .None
+    @std.Json(omit_empty)
+    pub wheels: Option<Wheels> = .None
+    @std.Json(omit_empty)
+    pub lut: Option<str> = .None
+    @std.Json(omit_empty)
+    pub lut_strength: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub blend: Option<BlendMode> = .None
+}
+
+/// Changes `target` and returns the patch that undoes it.
+pub fn EffectsPatch.apply(p: EffectsPatch, mut target: Effects) -> EffectsPatch {
+    EffectsPatch {
+        brightness: swap_field(p.brightness, mut target.brightness)
+        contrast: swap_field(p.contrast, mut target.contrast)
+        saturation: swap_field(p.saturation, mut target.saturation)
+        hue: swap_field(p.hue, mut target.hue)
+        blur: swap_field(p.blur, mut target.blur)
+        temperature: swap_field(p.temperature, mut target.temperature)
+        tint: swap_field(p.tint, mut target.tint)
+        shadows: swap_field(p.shadows, mut target.shadows)
+        highlights: swap_field(p.highlights, mut target.highlights)
+        fade: swap_field(p.fade, mut target.fade)
+        sharpen: swap_field(p.sharpen, mut target.sharpen)
+        vignette: swap_field(p.vignette, mut target.vignette)
+        curves: swap_field(p.curves, mut target.curves)
+        wheels: swap_field(p.wheels, mut target.wheels)
+        lut: swap_field(p.lut, mut target.lut)
+        lut_strength: swap_field(p.lut_strength, mut target.lut_strength)
+        blend: swap_field(p.blend, mut target.blend)
+    }
+}
+
+/// Sound of a clip.
+@derive(Copy, Eq, std.Json)
+pub struct AudioProps {
+    pub volume: f64 = 1.0
+    pub muted: bool = false
+    pub fade_in_ms: i64 = 0
+    pub fade_out_ms: i64 = 0
+}
+
+/// Only the fields that are present are changed.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AudioPatch {
+    @std.Json(omit_empty)
+    pub volume: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub muted: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub fade_in_ms: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub fade_out_ms: Option<i64> = .None
+}
+
+/// Changes `target` and returns the patch that undoes it.
+pub fn AudioPatch.apply(p: AudioPatch, mut target: AudioProps) -> AudioPatch {
+    AudioPatch {
+        volume: swap_field(p.volume, mut target.volume)
+        muted: swap_field(p.muted, mut target.muted)
+        fade_in_ms: swap_field(p.fade_in_ms, mut target.fade_in_ms)
+        fade_out_ms: swap_field(p.fade_out_ms, mut target.fade_out_ms)
+    }
+}
+
+/// Text on screen.
+@derive(Eq, std.Json)
+pub struct TextProps {
+    pub text: str = "Text"
+    pub font: Font = .Poppins
+    pub size: f64 = 96.0
+    pub color: str = "#ffffff"
+    pub background: str = ""
+    pub stroke_color: str = "#000000"
+    pub stroke_width: f64 = 0.0
+    pub shadow: bool = false
+    pub align: Align = .Center
+    pub line_height: f64 = 1.2
+    pub letter_spacing: f64 = 0.0
+    pub uppercase: bool = false
+    pub animation: TextAnimation = .None
+    pub animation_ms: i64 = 800
+    pub highlight_color: str = ""
+}
+
+/// Only the fields that are present are changed.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TextPatch {
+    @std.Json(omit_empty)
+    pub text: Option<str> = .None
+    @std.Json(omit_empty)
+    pub font: Option<Font> = .None
+    @std.Json(omit_empty)
+    pub size: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub color: Option<str> = .None
+    @std.Json(omit_empty)
+    pub background: Option<str> = .None
+    @std.Json(omit_empty)
+    pub stroke_color: Option<str> = .None
+    @std.Json(omit_empty)
+    pub stroke_width: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub shadow: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub align: Option<Align> = .None
+    @std.Json(omit_empty)
+    pub line_height: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub letter_spacing: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub uppercase: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub animation: Option<TextAnimation> = .None
+    @std.Json(omit_empty)
+    pub animation_ms: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub highlight_color: Option<str> = .None
+}
+
+/// Changes `target` and returns the patch that undoes it.
+pub fn TextPatch.apply(p: TextPatch, mut target: TextProps) -> TextPatch {
+    TextPatch {
+        text: swap_field(p.text, mut target.text)
+        font: swap_field(p.font, mut target.font)
+        size: swap_field(p.size, mut target.size)
+        color: swap_field(p.color, mut target.color)
+        background: swap_field(p.background, mut target.background)
+        stroke_color: swap_field(p.stroke_color, mut target.stroke_color)
+        stroke_width: swap_field(p.stroke_width, mut target.stroke_width)
+        shadow: swap_field(p.shadow, mut target.shadow)
+        align: swap_field(p.align, mut target.align)
+        line_height: swap_field(p.line_height, mut target.line_height)
+        letter_spacing: swap_field(p.letter_spacing, mut target.letter_spacing)
+        uppercase: swap_field(p.uppercase, mut target.uppercase)
+        animation: swap_field(p.animation, mut target.animation)
+        animation_ms: swap_field(p.animation_ms, mut target.animation_ms)
+        highlight_color: swap_field(p.highlight_color, mut target.highlight_color)
+    }
+}
+
+/// A drawn shape.
+@derive(Eq, std.Json)
+pub struct ShapeProps {
+    pub shape: ShapeKind = .Rectangle
+    pub width: f64 = 480.0
+    pub height: f64 = 270.0
+    pub fill: str = "#ec4899"
+    pub stroke_color: str = ""
+    pub stroke_width: f64 = 0.0
+    pub corner_radius: f64 = 0.0
+}
+
+/// Only the fields that are present are changed.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShapePatch {
+    @std.Json(omit_empty)
+    pub shape: Option<ShapeKind> = .None
+    @std.Json(omit_empty)
+    pub width: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub height: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub fill: Option<str> = .None
+    @std.Json(omit_empty)
+    pub stroke_color: Option<str> = .None
+    @std.Json(omit_empty)
+    pub stroke_width: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub corner_radius: Option<f64> = .None
+}
+
+/// Changes `target` and returns the patch that undoes it.
+pub fn ShapePatch.apply(p: ShapePatch, mut target: ShapeProps) -> ShapePatch {
+    ShapePatch {
+        shape: swap_field(p.shape, mut target.shape)
+        width: swap_field(p.width, mut target.width)
+        height: swap_field(p.height, mut target.height)
+        fill: swap_field(p.fill, mut target.fill)
+        stroke_color: swap_field(p.stroke_color, mut target.stroke_color)
+        stroke_width: swap_field(p.stroke_width, mut target.stroke_width)
+        corner_radius: swap_field(p.corner_radius, mut target.corner_radius)
+    }
+}
+
+/// How a media clip reads its source file.
+@derive(Eq, std.Json)
+pub struct MediaProps {
+    pub asset_id: str = ""
+    pub source_in_ms: i64 = 0
+    pub speed: f64 = 1.0
+    pub fit: Fit = .Contain
+}
+
+/// Only the fields that are present are changed.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MediaPatch {
+    @std.Json(omit_empty)
+    pub asset_id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub source_in_ms: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub speed: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub fit: Option<Fit> = .None
+}
+
+/// Changes `target` and returns the patch that undoes it.
+pub fn MediaPatch.apply(p: MediaPatch, mut target: MediaProps) -> MediaPatch {
+    MediaPatch {
+        asset_id: swap_field(p.asset_id, mut target.asset_id)
+        source_in_ms: swap_field(p.source_in_ms, mut target.source_in_ms)
+        speed: swap_field(p.speed, mut target.speed)
+        fit: swap_field(p.fit, mut target.fit)
+    }
+}
+
+/// Points of brightness curves, both values from 0 to 1 and sorted.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Curves {
+    @std.Json(omit_empty)
+    pub master: Vec<Point> = []
+    @std.Json(omit_empty)
+    pub red: Vec<Point> = []
+    @std.Json(omit_empty)
+    pub green: Vec<Point> = []
+    @std.Json(omit_empty)
+    pub blue: Vec<Point> = []
+}
+
+@derive(Copy, Eq)
+pub struct Point { pub x: f64, pub y: f64 }
+
+/// Change of red, green and blue.
+@derive(Copy, Eq)
+pub struct Wheel { pub at: [f64; 3] = [0.0, 0.0, 0.0] }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Wheels {
+    pub lift: Wheel = Wheel {}
+    pub gamma: Wheel = Wheel {}
+    pub gain: Wheel = Wheel {}
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Font { Poppins, Anton, BebasNeue, Pacifico, Bangers, ArchivoBlack, DmSerifDisplay, SpaceMono }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TextAnimation { None, Typewriter, Fade, Rise, Spoken }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Align { Left, Center, Right }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ShapeKind { Rectangle, Ellipse, Triangle, Diamond, Hexagon, Star, Heart, Arrow, SpeechBubble }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum BlendMode { Normal, Multiply, Screen, Overlay, HardLight, Darken, Lighten, Add, Difference }
+
+/// Makes one colour of a video or image transparent.
+@derive(Eq, std.Json)
+pub struct ChromaKey {
+    pub color: str = "#00b140"
+    pub tolerance: f64 = 0.5
+    pub softness: f64 = 0.2
+    pub spill: f64 = 0.8
+}
+
+/// Shows only the part of a clip that lies inside a shape.
+@derive(Copy, Eq, std.Json)
+pub struct Mask {
+    pub shape: ShapeKind = .Rectangle
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+    pub rotation: f64 = 0.0
+    pub corner_radius: f64 = 0.0
+    pub feather: f64 = 0.0
+    pub invert: bool = false
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Fit { Contain, Cover }
+
+@derive(Eq, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum ClipContent {
+    Media {
+        @std.Json(flatten)
+        media: MediaProps
+    }
+    Text {
+        @std.Json(flatten)
+        text: TextProps
+    }
+    Shape {
+        @std.Json(flatten)
+        shape: ShapeProps
+    }
+    Adjustment
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TransitionKind {
+    Fade, SlideLeft, SlideRight, SlideUp, SlideDown, Zoom
+    WipeLeft, WipeRight, WipeUp, WipeDown, Circle, Spin, Pop
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Transition {
+    pub kind: TransitionKind
+    pub duration_ms: i64
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum KeyframeProperty {
+    X, Y, Scale, Rotation, Opacity, Volume, Brightness, Contrast, Saturation, Hue, Blur
+    Temperature, Tint, Shadows, Highlights, Fade, LutStrength, Speed
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Easing { Linear, EaseInOut, EaseIn, EaseOut, Back, Hold }
+
+@derive(Copy, Eq, std.Json)
+pub struct Keyframe {
+    pub property: KeyframeProperty
+    /// Relative to the start of the clip.
+    pub at_ms: i64
+    pub value: f64
+    pub easing: Easing = .EaseInOut
+}
+
+@derive(Eq, std.Json)
+pub struct Clip {
+    pub id: str = ""
+    pub start_ms: i64
+    pub duration_ms: i64
+    pub content: ClipContent
+    pub transform: Transform = Transform {}
+    pub effects: Effects = Effects {}
+    @std.Json(omit_empty)
+    pub key: Option<ChromaKey> = .None
+    @std.Json(omit_empty)
+    pub mask: Option<Mask> = .None
+    @std.Json(omit_empty)
+    pub look_area: Option<Mask> = .None
+    pub audio: AudioProps = AudioProps {}
+    pub fade_in_ms: i64 = 0
+    pub fade_out_ms: i64 = 0
+    @std.Json(omit_empty)
+    pub transition: Option<Transition> = .None
+    @std.Json(omit_empty)
+    pub exit: Option<Transition> = .None
+    @std.Json(omit_empty)
+    pub keyframes: Vec<Keyframe> = []
+}
+
+pub fn Clip.end_ms(c: Clip) -> i64 { c.start_ms + c.duration_ms }
+
+/// How fast a clip plays without keyframes.
+pub fn Clip.speed(c: Clip) -> f64 {
+    if c.content is .Media(m) { m.speed } else { 1.0 }
+}
+
+/// Whether the clip shows a file or gets its look from it.
+pub fn Clip.uses(c: Clip, asset_id: str) -> bool {
+    if c.effects.lut == asset_id { return true }
+    if c.content is .Media(m) { m.asset_id == asset_id } else { false }
+}
+
+@derive(Eq, std.Json)
+pub struct ReelInfo {
+    pub source_asset_id: str
+    pub source_start_ms: i64
+    pub source_end_ms: i64
+    pub score: ViralityScore
+}
+
+@derive(Eq, std.Json)
+pub struct ViralityScore {
+    pub total: u32
+    @std.Json(omit_empty)
+    pub content: Option<u32> = .None
+    pub hook: u32
+    pub energy: u32
+    pub pace: u32
+    pub completeness: u32
+    pub length: u32
+    pub reasons: Vec<str> = []
+}
+
+priv fn put_mark(mut out: [u8], mut at: u64, mark: u8) {
+    if at < out.len() { out[at] = mark }
+    at += 1
+}
+
+priv fn take_mark(bytes: [u8], mut at: u64, mark: u8) fails { std.json.Bad } {
+    let p = std.json.skip_ws(bytes, at)
+    if p >= bytes.len() || bytes[p] != mark {
+        fail std.json.Bad { at: p, expected: "a list with a fixed number of values", found: .Other }
+    }
+    at = p + 1
+}
+
+priv fn put_list<T: std.Json>(values: [T], mut out: [u8], mut at: u64) {
+    put_mark(mut out, mut at, '[')
+    for i in 0..values.len() {
+        if i > 0 { put_mark(mut out, mut at, ',') }
+        std.Json.to_json(values[i], mut out, mut at)
+    }
+    put_mark(mut out, mut at, ']')
+}
+
+priv fn take_list<T: std.Json>(bytes: [u8], mut at: u64, mut values: [T]) fails { std.json.Bad } {
+    take_mark(bytes, mut at, '[')?
+    for i in 0..values.len() {
+        if i > 0 { take_mark(bytes, mut at, ',')? }
+        values[i] = std.Json.from_json_at(bytes, mut at, 1)?
+    }
+    take_mark(bytes, mut at, ']')?
+}
+
+priv fn missing_list() -> std.json.Bad {
+    std.json.Bad { at: 0, expected: "a list", found: .Missing }
+}
+
+impl std.Json for Point {
+    fn to_json(p: Self, mut out: [u8], mut at: u64) {
+        let values: [f64; 2] = [p.x, p.y]
+        put_list(values, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Point fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Point fails { std.json.Bad } {
+        let values: [f64; 2] = [0.0, 0.0]
+        take_list(bytes, mut at, mut values)?
+        Point { x: values[0], y: values[1] }
+    }
+    fn absent() -> Point fails { std.json.Bad } { fail missing_list() }
+}
+
+impl std.Json for Wheel {
+    fn to_json(w: Self, mut out: [u8], mut at: u64) { put_list(w.at, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Wheel fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Wheel fails { std.json.Bad } {
+        let values: [f64; 3] = [0.0, 0.0, 0.0]
+        take_list(bytes, mut at, mut values)?
+        Wheel { at: values }
+    }
+    fn absent() -> Wheel fails { std.json.Bad } { fail missing_list() }
+}
+
+impl std.Json for Spot {
+    fn to_json(s: Self, mut out: [u8], mut at: u64) { put_list(s.at, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Spot fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Spot fails { std.json.Bad } {
+        let values: [i64; 5] = [0, 0, 0, 0, 0]
+        take_list(bytes, mut at, mut values)?
+        Spot { at: values }
+    }
+    fn absent() -> Spot fails { std.json.Bad } { fail missing_list() }
+}
+
+test "a clip reads and writes the same JSON as the Rust version" {
+    let text = b"{\"id\":\"a\",\"start_ms\":0,\"duration_ms\":2000,\"content\":{\"type\":\"text\",\"text\":\"Hi\",\"font\":\"bebas_neue\"}}"
+    let clip: Clip = std.json.decode_bytes(text)?
+    assert clip.end_ms() == 2000
+    let again = std.json.encode(clip)
+    assert again.starts_with("{\"id\":\"a\",\"start_ms\":0,\"duration_ms\":2000,\"content\":{\"type\":\"text\",\"text\":\"Hi\",\"font\":\"bebas_neue\",\"size\":96.0,")
+    assert !again.contains("keyframes")
+}
+
+test "a patch returns what it replaced" {
+    let t = Transform { x: 0.25 }
+    let undo = TransformPatch { x: .Some(0.5) }.apply(mut t)
+    assert t.x == 0.5
+    assert undo == TransformPatch { x: .Some(0.25) }
+}
