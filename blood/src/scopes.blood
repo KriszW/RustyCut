@@ -1,0 +1,199 @@
+/// Measures brightness and colours of a picture, the way colourists look at them.
+namespace rustycut
+
+/// Red, green, blue and alpha of every pixel, from top to bottom.
+pub struct Picture {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub enum Scope {
+    /// Brightness from bottom to top, at the place where it is in the picture.
+    Waveform
+    /// The same for red, green and blue next to each other.
+    Parade
+    /// Colours as directions, and how strong they are as the distance from the centre.
+    Vectorscope
+    /// How often each brightness of red, green and blue occurs.
+    Histogram
+}
+
+const SCOPE_HEIGHT: u64 = 128
+const SCOPE_COLUMNS: u64 = 192
+/// Each stands for the same number of values, or some would get more than others.
+const BARS: u64 = 128
+/// How the measurements of red, green and blue are shown.
+const INKS: [[f64; 3]; 3] = [[1.0, 0.35, 0.35], [0.35, 0.9, 0.45], [0.4, 0.6, 1.0]]
+
+priv fn brightness(r: u8, g: u8, b: u8) -> f64 {
+    (0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()) / 255.0
+}
+
+/// Counts, and turns them into light: a few pixels are already visible, many do not get too bright.
+priv struct Paper {
+    width: u64
+    height: u64
+    counts: Vec<[f64; 3]>
+}
+
+priv fn Paper.new(width: u64, height: u64) -> Paper {
+    Paper { width, height, counts: Vec.filled(width * height, [0.0, 0.0, 0.0]) }
+}
+
+/// `x` goes from 0 to 1 and `y` from 0 at the bottom to 1.
+priv fn Paper.dot(mut p: Paper, x: f64, y: f64, ink: [f64; 3]) {
+    let column = std.num.min((x * p.width.to_f64()).to_u64(), p.width - 1)
+    let row = ((1.0 - y.clamp(0.0, 1.0)) * (p.height - 1).to_f64()).round().to_u64()
+    let at = row * p.width + column
+    for c in 0..3 { p.counts[at][c] += ink[c] }
+}
+
+/// `usual` is a count that is already well visible.
+priv fn Paper.develop(p: Paper, usual: f64) -> Picture {
+    let pixels: Vec<u8> = Vec.with_capacity(p.counts.len() * 4)
+    for count in p.counts {
+        for c in 0..3 { pixels.push((255.0 * (1.0 - (-count[c] / usual).exp())).round().to_u8()) }
+        pixels.push(255)
+    }
+    Picture { width: p.width, height: p.height, pixels }
+}
+
+pub fn draw_scope(scope: Scope, picture: Picture) -> Picture {
+    let count = picture.pixels.len() / 4
+    let width = picture.width
+    let wide = width.to_f64()
+    let pixels = picture.pixels.view_of()
+    // An even picture would have so many pixels at every place.
+    let average = count.to_f64() / (SCOPE_COLUMNS * SCOPE_HEIGHT).to_f64()
+    match scope {
+        .Waveform => {
+            let paper = Paper.new(SCOPE_COLUMNS, SCOPE_HEIGHT)
+            for i in 0..count {
+                let x = (i % width).to_f64() / wide
+                let light = brightness(pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2])
+                paper.dot(x, light, [0.9, 1.0, 0.95])
+            }
+            paper.develop(average * 2.0)
+        }
+        .Parade => {
+            let paper = Paper.new(SCOPE_COLUMNS, SCOPE_HEIGHT)
+            for i in 0..count {
+                let x = (i % width).to_f64() / wide
+                for c in 0..3 {
+                    // A small gap keeps them apart.
+                    let place = (c.to_f64() + 0.02 + x * 0.96) / 3.0
+                    paper.dot(place, pixels[i * 4 + c].to_f64() / 255.0, INKS[c])
+                }
+            }
+            paper.develop(average * 6.0)
+        }
+        .Vectorscope => {
+            let paper = Paper.new(SCOPE_HEIGHT, SCOPE_HEIGHT)
+            for i in 0..count {
+                let y = brightness(pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2])
+                let blue = (pixels[i * 4 + 2].to_f64() / 255.0 - y) / 1.8556
+                let red = (pixels[i * 4].to_f64() / 255.0 - y) / 1.5748
+                // Every dot has the colour it stands for.
+                let ink = [
+                    (0.55 + 1.5748 * red).clamp(0.15, 1.0),
+                    (0.55 - 0.1873 * blue - 0.4681 * red).clamp(0.15, 1.0),
+                    (0.55 + 1.8556 * blue).clamp(0.15, 1.0),
+                ]
+                paper.dot(0.5 + blue, 0.5 + red, ink)
+            }
+            paper.develop(count.to_f64() / (SCOPE_HEIGHT * SCOPE_HEIGHT).to_f64() * 2.0)
+        }
+        .Histogram => histogram(pixels)
+    }
+}
+
+priv fn histogram(pixels: [u8]) -> Picture {
+    let counts: [[u64; 128]; 3] = [[0; 128]; 3]
+    for i in 0..pixels.len() / 4 {
+        for c in 0..3 { counts[c][pixels[i * 4 + c].to_u64() * BARS / 256] += 1 }
+    }
+    // Large even areas must not push everything else to the bottom.
+    let all: Vec<u64> = []
+    for c in 0..3 {
+        for n in counts[c] { all.push(n) }
+    }
+    all.sort_unstable()
+    let most = std.num.max(all[all.len() * 98 / 100], 1).to_f64()
+    let out: Vec<u8> = Vec.with_capacity(BARS * SCOPE_HEIGHT * 4)
+    for row in 0..SCOPE_HEIGHT {
+        let level = (SCOPE_HEIGHT - row).to_f64() / SCOPE_HEIGHT.to_f64()
+        for column in 0..BARS {
+            let color: [f64; 3] = [0.0, 0.0, 0.0]
+            for c in 0..3 {
+                if counts[c][column].to_f64() / most >= level {
+                    for i in 0..3 { color[i] = (color[i] + INKS[c][i] * 0.75).min(1.0) }
+                }
+            }
+            for c in 0..3 { out.push((color[c] * 255.0).to_u8()) }
+            out.push(255)
+        }
+    }
+    Picture { width: BARS, height: SCOPE_HEIGHT, pixels: out }
+}
+
+priv fn stripes(colors: Vec<[u8; 3]>) -> Picture {
+    let pixels: Vec<u8> = []
+    for _row in 0..32 {
+        for color in colors {
+            for _i in 0..64 {
+                for c in 0..3 { pixels.push(color[c]) }
+                pixels.push(255)
+            }
+        }
+    }
+    Picture { width: colors.len() * 64, height: 32, pixels }
+}
+
+/// The brightest place, as fractions from the left and from the bottom.
+priv fn brightest(p: Picture, from: f64, to: f64) -> (f64, f64) {
+    let best: u64 = 0
+    let most: u64 = 0
+    for i in 0..p.width * p.height {
+        let x = (i % p.width).to_f64() / p.width.to_f64()
+        if x < from || x >= to { continue }
+        let light = p.pixels[i * 4].to_u64() + p.pixels[i * 4 + 1].to_u64() + p.pixels[i * 4 + 2].to_u64()
+        if light >= most {
+            most = light
+            best = i
+        }
+    }
+    let x = (best % p.width).to_f64() / p.width.to_f64()
+    (x, 1.0 - (best / p.width).to_f64() / (p.height - 1).to_f64())
+}
+
+test "brightness is shown where it is" {
+    let waveform = draw_scope(.Waveform, stripes([[0, 0, 0], [128, 128, 128], [255, 255, 255]]))
+    let parade = draw_scope(.Parade, stripes([[255, 128, 0]]))
+    for i in 0..3 {
+        let from = i.to_f64() / 3.0
+        let to = (i + 1).to_f64() / 3.0
+        let level = i.to_f64() / 2.0
+        assert (brightest(waveform, from, to).1 - level).abs() < 0.02
+        assert (brightest(parade, from, to).1 - (1.0 - level)).abs() < 0.02
+    }
+}
+
+test "colours point in their direction and grey is in the centre" {
+    let grey = brightest(draw_scope(.Vectorscope, stripes([[90, 90, 90]])), 0.0, 1.0)
+    assert (grey.0 - 0.5).hypot(grey.1 - 0.5) < 0.02
+    let red = brightest(draw_scope(.Vectorscope, stripes([[255, 0, 0]])), 0.0, 1.0)
+    assert red.1 > 0.95 && red.0 < 0.5
+    let weak = brightest(draw_scope(.Vectorscope, stripes([[150, 110, 110]])), 0.0, 1.0)
+    assert weak.1 > 0.52 && weak.1 < red.1
+}
+
+test "the histogram shows which values occur" {
+    let scope = draw_scope(.Histogram, stripes([[255, 0, 0]]))
+    let bottom = (scope.height - 1) * scope.width * 4
+    let last = bottom + (scope.width - 1) * 4
+    assert scope.pixels[last] > scope.pixels[last + 1]
+    assert scope.pixels[bottom + 1] > 100
+    assert scope.pixels[bottom + (scope.width - 1) / 2 * 4] == 0
+}

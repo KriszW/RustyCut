@@ -1,0 +1,219 @@
+/// Reads `.cube` files: tables that say what every colour turns into.
+namespace rustycut
+
+/// What went wrong, in words for the user.
+pub struct Refused { pub why: str }
+
+/// Tables with more steps than this are not used by anybody and would need a lot of memory.
+const MOST_STEPS: u64 = 129
+/// One-dimensional tables are turned into ordinary ones with this many steps.
+const FROM_CURVES: u64 = 65
+
+@derive(Eq)
+pub struct Lut {
+    /// Steps per colour.
+    pub size: u64
+    /// Red changes fastest, then green, then blue.
+    pub colors: Vec<[f32; 3]>
+}
+
+priv struct Domain { from: [f32; 3], to: [f32; 3] }
+
+/// Where a value from 0 to 1 is in the table, also from 0 to 1.
+priv fn Domain.place(d: Domain, c: u64, v: f32) -> f32 {
+    ((v - d.from[c]) / (d.to[c] - d.from[c])).clamp(0.0, 1.0)
+}
+
+priv fn cube_numbers(text: str) -> Option<[f32; 3]> {
+    let values: Vec<f32> = []
+    for word in text.words_views() {
+        let v = std.num.parse_f32(word) catch { _ => return .None }
+        if !v.is_finite() { return .None }
+        values.push(v)
+    }
+    if values.len() != 3 { return .None }
+    .Some([values[0], values[1], values[2]])
+}
+
+priv fn cube_line(n: u64) -> Refused { Refused { why: "line ${n + 1} is not valid" } }
+
+/// The failure says what is wrong with the file.
+pub fn Lut.parse(text: str) -> Lut fails { Refused } {
+    let cube: u64 = 0
+    let curves: u64 = 0
+    let domain = Domain { from: [0.0, 0.0, 0.0], to: [1.0, 1.0, 1.0] }
+    let colors: Vec<[f32; 3]> = []
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let lines = text.lines_views()
+    for n in 0..lines.len() {
+        let raw = lines[n]
+        let line = raw[(if n == 0 { start } else { 0 })..raw.len()].trim_view()
+        if line.is_empty() || line.byte(0) == '#' { continue }
+        let (from, to) = line.next_word(0)
+        let word: view str = line[from..to]
+        let rest: view str = line[to..line.len()]
+        match word {
+            "TITLE" => {}
+            "LUT_3D_SIZE" => {
+                cube = std.num.parse_u64(rest.trim_view()) catch { _ => fail cube_line(n) }
+            }
+            "LUT_1D_SIZE" => {
+                curves = std.num.parse_u64(rest.trim_view()) catch { _ => fail cube_line(n) }
+            }
+            "DOMAIN_MIN" => {
+                let .Some(v) = cube_numbers(rest) else { fail cube_line(n) }
+                domain.from = v
+            }
+            "DOMAIN_MAX" => {
+                let .Some(v) = cube_numbers(rest) else { fail cube_line(n) }
+                domain.to = v
+            }
+            "LUT_3D_INPUT_RANGE" | "LUT_1D_INPUT_RANGE" => {
+                let range = rest.words_views()
+                if range.len() != 2 { fail cube_line(n) }
+                let a = std.num.parse_f32(range[0]) catch { _ => fail cube_line(n) }
+                let b = std.num.parse_f32(range[1]) catch { _ => fail cube_line(n) }
+                domain = Domain { from: [a, a, a], to: [b, b, b] }
+            }
+            _ => {
+                // Programs add settings of their own.
+                let c = word.byte(0)
+                let named = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                if !named {
+                    let .Some(v) = cube_numbers(line) else { fail cube_line(n) }
+                    colors.push(v)
+                }
+            }
+        }
+    }
+    let whole = true
+    for c in 0..3 {
+        if domain.from[c] != 0.0 || domain.to[c] != 1.0 { whole = false }
+        if domain.to[c] - domain.from[c] < 1e-6 { fail Refused { why: "the range of the table is empty" } }
+    }
+    if curves >= 2 && curves <= 65536 && cube == 0 {
+        if colors.len() != curves {
+            fail Refused { why: "$curves lines were announced, not ${colors.len()}" }
+        }
+        return Lut.from_fn(FROM_CURVES, { c =>
+            [
+                curve_value(colors, domain, 0, c[0]),
+                curve_value(colors, domain, 1, c[1]),
+                curve_value(colors, domain, 2, c[2]),
+            ]
+        })
+    }
+    if cube < 2 || cube > MOST_STEPS {
+        fail Refused { why: "this is not a colour table with 2 to 129 steps" }
+    }
+    let expected = cube * cube * cube
+    if colors.len() != expected {
+        fail Refused { why: "$expected colours were announced, not ${colors.len()}" }
+    }
+    let lut = Lut { size: cube, colors }
+    if whole { return lut }
+    Lut.from_fn(cube, { c =>
+        lut.at([domain.place(0, c[0]), domain.place(1, c[1]), domain.place(2, c[2])])
+    })
+}
+
+priv fn curve_value(colors: Vec<[f32; 3]>, domain: Domain, c: u64, v: f32) -> f32 {
+    let steps = colors.len()
+    let x = domain.place(c, v) * (steps - 1).to_f32()
+    let i = std.num.min(x.to_u64(), steps - 2)
+    colors[i][c] + (colors[i + 1][c] - colors[i][c]) * (x - i.to_f32())
+}
+
+pub fn Lut.from_fn(size: u64, color: [f32; 3] -> [f32; 3]) -> Lut {
+    let most = (size - 1).to_f32()
+    let colors: Vec<[f32; 3]> = Vec.with_capacity(size * size * size)
+    for b in 0..size {
+        for g in 0..size {
+            for r in 0..size {
+                colors.push(color([r.to_f32() / most, g.to_f32() / most, b.to_f32() / most]))
+            }
+        }
+    }
+    Lut { size, colors }
+}
+
+/// What a colour turns into, mixed from the eight closest entries.
+pub fn Lut.at(lut: Lut, rgb: [f32; 3]) -> [f32; 3] {
+    let n = lut.size
+    let low: [u64; 3] = [0, 0, 0]
+    let part: [f32; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let x = rgb[c].clamp(0.0, 1.0) * (n - 1).to_f32()
+        low[c] = std.num.min(x.to_u64(), n - 2)
+        part[c] = x - low[c].to_f32()
+    }
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    for corner in 0..8 {
+        let r = corner & 1
+        let g = (corner >> 1) & 1
+        let b = corner >> 2
+        let share_r = if r == 1 { part[0] } else { 1.0 - part[0] }
+        let share_g = if g == 1 { part[1] } else { 1.0 - part[1] }
+        let share_b = if b == 1 { part[2] } else { 1.0 - part[2] }
+        let weight = share_r * share_g * share_b
+        let color = lut.colors[low[0] + r + n * (low[1] + g + n * (low[2] + b))]
+        for c in 0..3 { sum[c] += weight * color[c] }
+    }
+    sum
+}
+
+/// Only a part of the change, from 0 to 1.
+pub fn Lut.weaker(lut: Lut, strength: f64) -> Lut {
+    let result = Lut.from_fn(lut.size, { c => c })
+    let share = strength.to_f32()
+    for i in 0..result.colors.len() {
+        let own = result.colors[i]
+        let full = lut.colors[i]
+        for c in 0..3 { own[c] += (full[c] - own[c]) * share }
+        result.colors[i] = own
+    }
+    result
+}
+
+/// The content of a `.cube` file.
+pub fn Lut.text(lut: Lut) -> str {
+    let text = "LUT_3D_SIZE ${lut.size}\n"
+    for color in lut.colors {
+        text.push_f32_ties_even(color[0], 6)
+        text.push(" ")
+        text.push_f32_ties_even(color[1], 6)
+        text.push(" ")
+        text.push_f32_ties_even(color[2], 6)
+        text.push("\n")
+    }
+    text
+}
+
+const SWAP_CUBE: str = "\u{feff}TITLE \"Swap\"\r\n# made by hand\r\nLUT_3D_SIZE 2\r\n\r\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"
+
+test "files of different programs are understood" {
+    let lut = Lut.parse(SWAP_CUBE)?
+    assert lut.at([1.0, 0.0, 0.25]) == [0.25f32, 0.0, 1.0]
+    assert Lut.parse(lut.text())? == lut
+    assert lut.weaker(0.5).at([1.0, 0.0, 0.0]) == [0.5f32, 0.0, 0.5]
+    let low = SWAP_CUBE.replace("LUT_3D_SIZE 2", "LUT_3D_SIZE 2\nDOMAIN_MAX 2 2 2")
+    assert Lut.parse(low)?.at([1.0, 0.0, 0.0]) == [0.0f32, 0.0, 0.5]
+    let negative = Lut.parse("LUT_1D_SIZE 3\nLUT_1D_INPUT_RANGE 0.0 1.0\n1 1 0\n0.5 0.5 0.5\n0 0 1\n")?
+    let color = negative.at([0.25, 1.0, 0.25])
+    assert (color[0] - 0.75).abs() < 1e-5 && color[1] == 0.0
+    assert (color[2] - 0.25).abs() < 1e-5
+}
+
+test "broken files are refused with a reason" {
+    for (text, reason) in [
+        ("", "not a colour table"),
+        ("LUT_3D_SIZE 2\n0 0 0\n", "8 colours were announced, not 1"),
+        ("LUT_3D_SIZE 2\n0 0 zero\n", "line 2"),
+        ("LUT_3D_SIZE 100000\n", "not a colour table"),
+        ("LUT_1D_SIZE 2\n0 0 0\n", "2 lines were announced"),
+        ("LUT_3D_SIZE 2\nDOMAIN_MAX 0 0 0\n", "range"),
+    ] {
+        let said = try { Lut.parse(text)?.text() } catch { Refused { why } => why }
+        assert said.contains(reason)
+    }
+}
