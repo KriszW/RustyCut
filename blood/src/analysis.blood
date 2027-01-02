@@ -11,7 +11,7 @@ pub struct Analysis {
 }
 
 /// Something that was said.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Segment {
     pub start_ms: i64
     pub end_ms: i64
