@@ -7,6 +7,8 @@
 //! cargo run --release -p rustycut --features compare --example compare -- bench DIR REPEATS
 //! ```
 
+mod edits;
+
 use crate::analysis::{Analysis, Segment, beats, captions};
 use crate::hdr::Hdr;
 use crate::look::Grade;
@@ -221,6 +223,8 @@ fn work(name: &str, i: &Inputs) -> Output {
 }
 
 const FRAMES: usize = 90;
+/// How many random edits are made.
+const SESSION: usize = 20_000;
 
 /// Where the object is in a picture.
 fn object(n: usize, count: usize) -> (f64, f64) {
@@ -237,6 +241,12 @@ impl Random {
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 40) as f64 / (1u64 << 23) as f64 - 1.0
+    }
+
+    /// A whole number below `n`.
+    fn below(&mut self, n: u64) -> u64 {
+        self.next();
+        (self.0 >> 8) % n
     }
 }
 
@@ -406,6 +416,10 @@ fn create(dir: &Path) {
         }
     }
     write("frames.rgb", frames);
+
+    for size in edits::SIZES {
+        write(&format!("project_{size}.json"), edits::create(size));
+    }
 }
 
 /// Runs the program. Only the folder comes from the user, so a mistake may end it.
@@ -423,6 +437,14 @@ pub fn main() {
                 let file = results.join(format!("{name}.{}", output.extension()));
                 std::fs::write(file, output.bytes()).expect("the result is written");
             }
+            let write = |name: &str, text: String| {
+                std::fs::write(results.join(name), text).expect("the result is written");
+            };
+            for size in edits::SIZES {
+                let report = edits::Edits::read(Path::new(dir), size).report();
+                write(&format!("edits of {size} clips.txt"), report);
+            }
+            write("a session of random edits.txt", edits::session(SESSION));
         }
         ["bench", dir, repeats, ref only @ ..] => {
             let inputs = Inputs::read(Path::new(dir));
@@ -437,6 +459,21 @@ pub fn main() {
                     drop(output);
                 }
                 println!();
+            }
+            for (i, size) in edits::SIZES.into_iter().enumerate() {
+                let mut edits = edits::Edits::read(Path::new(dir), size);
+                for (name, times) in edits::WORK {
+                    let name = format!("{name}, {size} clips");
+                    if !wanted(&name) {
+                        continue;
+                    }
+                    print!("{name}");
+                    for _ in 0..repeats {
+                        let work = name.split(',').next().unwrap_or_default();
+                        print!("\t{}", edits.time(work, times[i]) / times[i] as u128);
+                    }
+                    println!();
+                }
             }
         }
         _ => {
