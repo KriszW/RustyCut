@@ -1,0 +1,391 @@
+/// Finds out from the sound how recordings of the same event belong together, for example those of
+/// two cameras or of a camera and a separate microphone.
+///
+/// The recordings can sound very different. So first only the moments are compared in which each
+/// range of pitches gets louder. In music with an even beat they fit at many positions, therefore
+/// the best ones are checked with the waves themselves.
+namespace rustycut
+
+const SYNC_RATE: u64 = 8000
+const SYNC_WINDOW: u64 = 512
+/// 10 ms.
+const HOP: u64 = 80
+const BANDS: u64 = 14
+/// Recordings have to share at least this many steps.
+const SHORTEST: u64 = 200
+/// How far a position has to stand out from all others to be right without the check, in standard
+/// deviations. By chance they reach about 5.
+const CERTAIN: f64 = 9.0
+/// How many positions are checked, how much sound is compared for that, and how far it may be off.
+const CANDIDATES: u64 = 40
+const PIECE: u64 = 16384
+const PIECES: u64 = 8
+const SYNC_REACH: i64 = 320
+/// The clocks of two devices differ a little, so pieces that are far apart would not agree.
+const CHECKED: i64 = 480000
+/// How well a piece has to fit, in standard deviations.
+const SAME: f64 = 9.0
+/// The least for all pieces together.
+const EVIDENCE: f64 = 30.0
+
+pub struct Sound {
+    samples: Vec<i16>
+    /// When each range of pitches gets louder.
+    bands: Vec<Vec<f32>>
+}
+
+@derive(Copy)
+priv struct Complex { re: f64 = 0.0, im: f64 = 0.0 }
+
+/// The fast Fourier transform for one length, which has to be a power of two.
+priv struct Fourier { turns: Vec<Complex> }
+
+priv fn Fourier.new(n: u64) -> Fourier {
+    Fourier {
+        turns: Vec.from_fn(n / 2, { i =>
+            let (im, re) = (-std.f64.TAU * i.to_f64() / n.to_f64()).sin_cos()
+            Complex { re, im }
+        })
+    }
+}
+
+priv fn Fourier.run(f: Fourier, mut v: Vec<Complex>) {
+    let n = v.len()
+    assert n == f.turns.len() * 2
+    let shift = 64 - n.trailing_zeros()
+    for i in 0..n {
+        let j = i.reverse_bits() >> shift
+        if i < j { v.swap(i, j) }
+    }
+    let half: u64 = 1
+    while half < n {
+        let step = n / (2 * half)
+        let block: u64 = 0
+        while block < n {
+            for i in 0..half {
+                let t = f.turns[i * step]
+                let a = v[block + i]
+                let b = v[block + half + i]
+                let re = b.re * t.re - b.im * t.im
+                let im = b.re * t.im + b.im * t.re
+                v[block + half + i] = Complex { re: a.re - re, im: a.im - im }
+                v[block + i] = Complex { re: a.re + re, im: a.im + im }
+            }
+            block += 2 * half
+        }
+        half *= 2
+    }
+}
+
+/// The transforms of two real signals that were transformed as one complex signal.
+priv fn both(v: Vec<Complex>, k: u64) -> (Complex, Complex) {
+    let p = v[k]
+    let q = v[(v.len() - k) % v.len()]
+    (
+        Complex { re: (p.re + q.re) / 2.0, im: (p.im - q.im) / 2.0 },
+        Complex { re: (p.im + q.im) / 2.0, im: (q.re - p.re) / 2.0 },
+    )
+}
+
+/// The first number of the transform that belongs to each range, from 150 to 3800 Hz.
+priv fn band_edges() -> Vec<u64> {
+    Vec.from_fn(BANDS + 1, { i =>
+        let hertz = 150.0 * (3800.0f64 / 150.0).pow(i.to_f64() / BANDS.to_f64())
+        (hertz * SYNC_WINDOW.to_f64() / SYNC_RATE.to_f64()).round().to_u64()
+    })
+}
+
+/// Samples at 8000 Hz.
+pub fn Sound.of(move samples: Vec<i16>) -> Sound {
+    let window: Vec<f64> = Vec.from_fn(SYNC_WINDOW, { i =>
+        (0.5 - 0.5 * (std.f64.TAU * i.to_f64() / SYNC_WINDOW.to_f64()).cos()) / 32768.0
+    })
+    let edges = band_edges()
+    let fourier = Fourier.new(SYNC_WINDOW)
+    let bands: Vec<Vec<f32>> = Vec.from_fn(BANDS, { _ => Vec.new() })
+    let v: Vec<Complex> = Vec.filled(SYNC_WINDOW, Complex {})
+    let from: u64 = 0
+    // Two steps at a time, because one transform is enough for both.
+    while from + SYNC_WINDOW + HOP <= samples.len() {
+        for i in 0..SYNC_WINDOW {
+            v[i] = Complex {
+                re: samples[from + i].to_f64() * window[i]
+                im: samples[from + HOP + i].to_f64() * window[i]
+            }
+        }
+        fourier.run(mut v)
+        for n in 0..BANDS {
+            let first = 0.0
+            let second = 0.0
+            for k in edges[n]..edges[n + 1] {
+                let (a, b) = both(v, k)
+                first += a.re * a.re + a.im * a.im
+                second += b.re * b.re + b.im * b.im
+            }
+            bands[n].push(first.to_f32())
+            bands[n].push(second.to_f32())
+        }
+        from += 2 * HOP
+    }
+    for n in 0..BANDS { bands[n] = onsets(bands[n]) }
+    Sound { samples, bands }
+}
+
+/// Turns the strength of a range of pitches into how much it grows, with an average of 0 and a
+/// deviation of 1.
+priv fn onsets(band: Vec<f32>) -> Vec<f32> {
+    let count = band.len()
+    let n = std.num.max(count, 1).to_f64()
+    let sum = 0.0
+    for v in band { sum += v.to_f64() }
+    // What is much quieter than the rest is only noise.
+    let floor = (sum / n * 0.01).max(1e-12)
+    let loudness: Vec<f64> = Vec.from_fn(count, { i => (band[i].to_f64() + floor).ln() })
+    let grown: Vec<f64> = Vec.from_fn(count, { i =>
+        (loudness[i] - loudness[if i > 3 { i - 3 } else { 0 }]).max(0.0)
+    })
+    let sum = 0.0
+    for g in grown { sum += g }
+    let mean = sum / n
+    let squares = 0.0
+    for g in grown { squares += (g - mean) * (g - mean) }
+    let deviation = (squares / n).sqrt()
+    let k = if deviation > 1e-6 { 1.0 / deviation } else { 0.0 }
+    // One bang must not outweigh everything else.
+    Vec.from_fn(count, { i => ((grown[i] - mean) * k).min(5.0).to_f32() })
+}
+
+priv fn piece_of(v: Vec<i16>, at: i64) -> Vec<f64> {
+    let from = at.to_u64()
+    Vec.from_fn(PIECE, { i => v[from + i].to_f64() })
+}
+
+priv fn squares_of(v: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for s in v { sum += s * s }
+    sum
+}
+
+/// Larger numbers first.
+priv fn falling(a: (f64, i64), b: (f64, i64)) -> std.Ordering {
+    if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal }
+}
+
+/// How well two recordings fit if `b` begins about `lag` samples after `a`, and where exactly.
+/// Mostly the phases are compared, because every microphone changes the loudness of each pitch.
+priv fn check_waves(fourier: Fourier, a: Vec<i16>, b: Vec<i16>, lag: i64) -> Option<(f64, f64)> {
+    let length = PIECE.to_i64()
+    let from = std.num.max(lag, 0)
+    let to = std.num.min(a.len().to_i64(), lag + b.len().to_i64())
+    let extra = std.num.max(to - from - CHECKED, 0) / 2
+    let count = (to - from - 2 * extra) / length
+    let pieces: Vec<(f64, i64)> = []
+    for n in 0..count {
+        let at = from + extra + n * length
+        let quieter = squares_of(piece_of(a, at)).min(squares_of(piece_of(b, at - lag)))
+        if quieter > 0.0 { pieces.push((quieter, at)) }
+    }
+    pieces.sort_by({ x, y => falling(x, y) })
+    pieces.truncate(PIECES)
+    let low = 150 * PIECE / SYNC_RATE
+    let high = 3800 * PIECE / SYNC_RATE
+    let fits: Vec<(f64, i64)> = []
+    for (_, at) in pieces {
+        let x = piece_of(a, at)
+        let y = piece_of(b, at - lag)
+        let v: Vec<Complex> = Vec.from_fn(PIECE, { i => Complex { re: x[i], im: y[i] } })
+        fourier.run(mut v)
+        let sum_a = 0.0
+        let sum_b = 0.0
+        for k in low..high {
+            let (p, q) = both(v, k)
+            sum_a += p.re.hypot(p.im)
+            sum_b += q.re.hypot(q.im)
+        }
+        let mean_a = sum_a / (high - low).to_f64()
+        let mean_b = sum_b / (high - low).to_f64()
+        let phases: Vec<Complex> = Vec.filled(PIECE, Complex {})
+        let weights = 0.0
+        for k in low..high {
+            let (p, q) = both(v, k)
+            // What is quieter than the rest is mostly noise and counts less.
+            let size = (p.re.hypot(p.im) + mean_a) * (q.re.hypot(q.im) + mean_b)
+            // Conjugated, so that another forward transform is the inverse.
+            let c = Complex { re: (p.re * q.re + p.im * q.im) / size, im: (p.re * q.im - p.im * q.re) / size }
+            phases[k] = c
+            weights += c.re * c.re + c.im * c.im
+        }
+        fourier.run(mut phases)
+        let deviation = (weights / 2.0).sqrt()
+        let best = -SYNC_REACH
+        let most = std.f64.NEG_INFINITY
+        for t in -SYNC_REACH..SYNC_REACH + 1 {
+            let fit = phases[(if t < 0 { t + length } else { t }).to_u64()].re / deviation
+            if fit >= most {
+                most = fit
+                best = t
+            }
+        }
+        fits.push((most, best))
+        // The loudest pieces come first. If they do not fit, the others will not either.
+        if fits.len() == 2 && fits[0].0 < SAME && fits[1].0 < SAME { return .None }
+    }
+    if fits.is_empty() { return .None }
+    fits.sort_by({ x, y => falling(x, y) })
+    let best = fits[0].1
+    fits.retain({ f => f.0 >= SAME && (f.1 - best).abs() <= 24 })
+    // Two single clicks always look the same. Several pieces are only right together.
+    let sum = 0.0
+    for (fit, _) in fits { sum += fit }
+    if sum < EVIDENCE || fits.len() < 2 || fits.len() * 2 < pieces.len() { return .None }
+    let at = 0.0
+    for (fit, t) in fits { at += fit * t.to_f64() }
+    .Some((sum, lag.to_f64() + at / sum))
+}
+
+/// How two recordings fit for every number of steps that `b` can begin after `a`.
+priv struct Lags {
+    sum: Vec<Complex>
+    a: i64
+    b: i64
+}
+
+priv fn Lags.overlap(l: Lags, lag: i64) -> i64 { std.num.min(l.a, lag + l.b) - std.num.max(lag, 0) }
+
+/// A long overlap is worth more.
+priv fn Lags.fit(l: Lags, lag: i64) -> f64 {
+    let n = l.sum.len()
+    let at = if lag < 0 { (lag + n.to_i64()).to_u64() } else { lag.to_u64() }
+    let shared = std.num.max(l.overlap(lag), 1).to_f64() * BANDS.to_f64()
+    l.sum[at].re / n.to_f64() / shared.sqrt()
+}
+
+/// Where in `a` the recording `b` begins, in milliseconds. It is negative if `b` began earlier.
+/// Nothing if they do not seem to be recordings of the same event.
+pub fn offset(a: Sound, b: Sound) -> Option<f64> {
+    let na = a.bands[0].len()
+    let nb = b.bands[0].len()
+    // Short recordings may lie completely within the other one, but they must not only touch.
+    let shared = std.num.max(std.num.min(std.num.min(SHORTEST, na * 3 / 4), nb * 3 / 4), 50)
+    if na < shared || nb < shared { return .None }
+    let n: u64 = 1
+    while n < na + nb { n *= 2 }
+    let fourier = Fourier.new(n)
+    let sum: Vec<Complex> = Vec.filled(n, Complex {})
+    let v: Vec<Complex> = Vec.filled(n, Complex {})
+    for band in 0..BANDS {
+        for i in 0..n { v[i] = Complex {} }
+        for i in 0..na { v[i].re = a.bands[band][i].to_f64() }
+        for i in 0..nb { v[i].im = b.bands[band][i].to_f64() }
+        fourier.run(mut v)
+        for k in 0..n {
+            let (x, y) = both(v, k)
+            // Conjugated, so that another forward transform is the inverse.
+            sum[k].re += x.re * y.re + x.im * y.im
+            sum[k].im -= x.im * y.re - x.re * y.im
+        }
+    }
+    fourier.run(mut sum)
+
+    let lags = Lags { sum, a: na.to_i64(), b: nb.to_i64() }
+    let from = shared.to_i64() - lags.b
+    let to = lags.a - shared.to_i64()
+    let tops: Vec<(f64, i64)> = []
+    for lag in from..to + 1 {
+        let f = lags.fit(lag)
+        if f >= lags.fit(lag - 1) && f > lags.fit(lag + 1) { tops.push((f, lag)) }
+    }
+    tops.sort_by({ x, y => falling(x, y) })
+    // In music with an even beat, a short overlap fits worse than many wrong ones that are longer.
+    let short: Vec<(f64, i64)> = tops.clone()
+    for i in 0..short.len() { short[i].0 = short[i].0 / lags.overlap(short[i].1).to_f64().sqrt() }
+    short.sort_by({ x, y => falling(x, y) })
+    let candidates: Vec<i64> = []
+    for i in 0..std.num.min(tops.len(), CANDIDATES) { candidates.push(tops[i].1) }
+    for i in 0..std.num.min(short.len(), CANDIDATES) { candidates.push(short[i].1) }
+    candidates.sort()
+    candidates.dedup()
+    // An echo can fit as well as the sound itself, but not in both ways.
+    let fourier = Fourier.new(PIECE)
+    let found: Option<(f64, f64)> = .None
+    for lag in candidates {
+        if check_waves(fourier, a.samples, b.samples, lag * HOP.to_i64()) is .Some(checked) {
+            let fit = checked.0 * lags.fit(lag)
+            let better = if found is .Some(f) { fit >= f.0 } else { true }
+            if better { found = .Some((fit, checked.1)) }
+        }
+    }
+    if found is .Some(f) { return .Some(f.1 * 1000.0 / SYNC_RATE.to_f64()) }
+    // The microphones may have been too far apart for that.
+    if tops.is_empty() { return .None }
+    let squares = 0.0
+    for lag in from..to + 1 {
+        let f = lags.fit(lag)
+        squares += f * f
+    }
+    let spread = (squares / (to + 1 - from).to_f64()).sqrt()
+    if tops[0].0 < CERTAIN * spread.max(1.0) { return .None }
+    .Some(tops[0].1.to_f64() * HOP.to_f64() * 1000.0 / SYNC_RATE.to_f64())
+}
+
+priv struct Noise { state: u64 }
+
+priv fn Noise.next(mut r: Noise) -> f32 {
+    r.state = r.state ^ (r.state << 13)
+    r.state = r.state ^ (r.state >> 7)
+    r.state = r.state ^ (r.state << 17)
+    (r.state >> 40).to_f32() / 8388608.0 - 1.0
+}
+
+/// Somebody "speaks": noises of different pitch, length and loudness.
+priv fn test_event(seconds: u64, seed: u64) -> Vec<f32> {
+    let r = Noise { state: seed }
+    let out: Vec<f32> = []
+    while out.len() < seconds * SYNC_RATE {
+        let length = 400 + (r.next().abs() * 2000.0).to_u64()
+        let pitch = 200.0 + r.next().abs() * 2500.0
+        let loud = r.next().abs()
+        for i in 0..length {
+            let fade = 1.0 - i.to_f32() / length.to_f32()
+            let tone = (i.to_f32() * pitch * std.f32.TAU / SYNC_RATE.to_f32()).sin()
+            out.push((tone * 0.7 + r.next() * 0.3) * fade * fade * loud * loud)
+        }
+    }
+    out
+}
+
+/// What a microphone with noise and an echo makes of it.
+priv fn test_recorded(event: Vec<f32>, from_ms: u64, to_ms: u64, noise: f32, echo: u64, seed: u64) -> Sound {
+    let r = Noise { state: seed }
+    let samples: Vec<i16> = []
+    for i in from_ms * 8..to_ms * 8 {
+        let heard = event[i] * 0.3 + r.next() * noise
+        if echo > 0 {
+            let dull = (event[i] + event[if i > 0 { i - 1 } else { 0 }] + event[if i > 1 { i - 2 } else { 0 }]) / 3.0
+            let back: f32 = if i >= echo { event[i - echo] } else { 0.0 }
+            heard = dull * 0.3 + back * 0.15 + r.next() * noise
+        }
+        samples.push((heard * 32767.0).to_i16())
+    }
+    Sound.of(move samples)
+}
+
+test "recordings of the same event are matched" {
+    let event = test_event(40, 5)
+    let near = test_recorded(event, 0, 30000, 0.002, 0, 77)
+    for (from, to) in [(12345u64, 38000u64), (3000, 9000), (22010, 40000)] {
+        let far = test_recorded(event, from, to, 0.02, 900, 78 + from)
+        assert ((offset(near, far) ?? 1e9) - from.to_f64()).abs() < 1.0
+        assert ((offset(far, near) ?? 1e9) + from.to_f64()).abs() < 1.0
+    }
+}
+
+test "other recordings are not matched" {
+    let speech = test_recorded(test_event(30, 5), 0, 30000, 0.002, 0, 77)
+    for seed in 6..8 {
+        assert offset(speech, test_recorded(test_event(20, seed), 0, 20000, 0.002, 0, 78)) is .None
+    }
+    let silence = test_recorded(Vec.filled(20 * SYNC_RATE, 0.0), 0, 20000, 0.0, 0, 79)
+    assert offset(speech, silence) is .None
+    assert offset(silence, silence) is .None
+}

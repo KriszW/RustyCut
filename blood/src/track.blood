@@ -1,0 +1,358 @@
+/// Finds out how something in a video moves, so that other clips can follow it.
+///
+/// A small picture of the object is searched in every frame near the place where it was before. It
+/// slowly adapts, because objects turn and the light changes. If the object is hidden, the search
+/// gets wider until it comes back.
+namespace rustycut
+
+/// The object is compared at so many places in each direction, whatever its size.
+const GRID: u64 = 20
+/// Below this likeness the object is not where it was expected. 1 would be the same picture.
+const LOST: f64 = 0.55
+/// From this likeness on, the picture of the object adapts to how it looks now.
+const SURE: f64 = 0.8
+
+/// Small pictures of a video with red, green and blue bytes.
+pub struct Frames {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+priv fn Frames.size(f: Frames) -> u64 { f.width * f.height * 3 }
+
+pub fn Frames.count(f: Frames) -> u64 { f.pixels.len() / std.num.max(f.size(), 1) }
+
+/// Where the object is in a frame, in pixels.
+@derive(Copy, Eq)
+pub struct Place {
+    pub x: f64
+    pub y: f64
+    /// Size compared with the first frame.
+    pub scale: f64
+}
+
+/// Size of the picture, and of the object in the first frame.
+@derive(Copy)
+priv struct Search {
+    width: u64
+    height: u64
+    object_width: f64
+    object_height: f64
+}
+
+priv fn grid_offset(i: u64) -> f64 { (i.to_f64() + 0.5) / GRID.to_f64() - 0.5 }
+
+/// The object as brightness of three colours at the places of the grid, without its average.
+priv fn Search.look(s: Search, frame: [u8], place: Place) -> Vec<f32> {
+    let w = s.width
+    let h = s.height
+    let look: Vec<f32> = Vec.with_capacity(GRID * GRID * 3)
+    for row in 0..GRID {
+        let y = place.y + grid_offset(row) * s.object_height * place.scale - 0.5
+        let y = y.clamp(0.0, (h - 1).to_f64())
+        let y0 = y.to_u64()
+        let dy = y.fract().to_f32()
+        let y1 = std.num.min(y0 + 1, h - 1)
+        for column in 0..GRID {
+            let x = place.x + grid_offset(column) * s.object_width * place.scale - 0.5
+            let x = x.clamp(0.0, (w - 1).to_f64())
+            let x0 = x.to_u64()
+            let dx = x.fract().to_f32()
+            let x1 = std.num.min(x0 + 1, w - 1)
+            for c in 0..3 {
+                let a = frame[(y0 * w + x0) * 3 + c].to_f32()
+                let b = frame[(y0 * w + x1) * 3 + c].to_f32()
+                let d = frame[(y1 * w + x0) * 3 + c].to_f32()
+                let e = frame[(y1 * w + x1) * 3 + c].to_f32()
+                let top = a * (1.0 - dx) + b * dx
+                let bottom = d * (1.0 - dx) + e * dx
+                look.push(top * (1.0 - dy) + bottom * dy)
+            }
+        }
+    }
+    even_out(mut look)
+    look
+}
+
+/// Something close by is more likely than something similar far away.
+priv fn Search.around(s: Search, frame: [u8], wanted: Vec<f32>, expected: Place, center: Place, reach: f64, step: f64, mut best: (f64, Place)) -> Place {
+    let steps = (reach / step).ceil().to_i64()
+    for j in -steps..steps + 1 {
+        for i in -steps..steps + 1 {
+            let place = Place { x: center.x + i.to_f64() * step, y: center.y + j.to_f64() * step, scale: center.scale }
+            let away = (place.x - expected.x).hypot(place.y - expected.y) / reach.max(8.0)
+            let rated = likeness(wanted, s.look(frame, place)) - 0.04 * away.min(2.0)
+            if rated > best.0 { best = (rated, place) }
+        }
+    }
+    best.1
+}
+
+/// The best place within `reach` pixels of the expected one.
+priv fn Search.find(s: Search, frame: [u8], wanted: Vec<f32>, expected: Place, reach: f64) -> (f64, Place) {
+    let best: (f64, Place) = (std.f64.MIN, expected)
+    let coarse = (s.object_width.min(s.object_height) * expected.scale / 8.0).clamp(1.5, 5.0)
+    let center = s.around(frame, wanted, expected, expected, reach, coarse, mut best)
+    for part in [2.0f64, 5.0, 12.0] {
+        let step = coarse / part
+        center = s.around(frame, wanted, expected, center, step * 2.0, step, mut best)
+    }
+    let found = (likeness(wanted, s.look(frame, center)), center)
+    for factor in [0.94f64, 0.97, 1.03, 1.06] {
+        let place = Place { scale: (center.scale * factor).clamp(0.2, 5.0), ..center }
+        let rated = likeness(wanted, s.look(frame, place))
+        if rated > found.0 + 0.003 { found = (rated, place) }
+    }
+    found
+}
+
+/// Without the average and with length 1, so that light and contrast do not matter.
+priv fn even_out(mut look: Vec<f32>) {
+    let n = look.len()
+    for c in 0..3 {
+        let sum: f32 = 0.0
+        let i = c
+        while i < n {
+            sum += look[i]
+            i += 3
+        }
+        let mean = sum / (GRID * GRID).to_f32()
+        i = c
+        while i < n {
+            look[i] -= mean
+            i += 3
+        }
+    }
+    let squares: f32 = 0.0
+    for v in look { squares += v * v }
+    let length = squares.sqrt().max(1e-3)
+    for v in mut look { v /= length }
+}
+
+priv fn likeness(a: Vec<f32>, b: Vec<f32>) -> f64 {
+    let sum: f32 = 0.0
+    for i in 0..std.num.min(a.len(), b.len()) { sum += a[i] * b[i] }
+    sum.to_f64()
+}
+
+/// Follows an object from frame `from` to the end and back to the beginning. Frames in which it was
+/// not found are filled in.
+pub fn follow(frames: Frames, from: u64, x: f64, y: f64, width: f64, height: f64) -> Vec<Place> fails { Refused } {
+    let count = frames.count()
+    if from >= count { fail Refused { why: "there is no picture at this moment" } }
+    let search = Search { width: frames.width, height: frames.height, object_width: width, object_height: height }
+    let size = frames.size()
+    let pixels = frames.pixels.view_of()
+    let start = Place { x, y, scale: 1.0 }
+    let first = search.look(pixels[from * size..(from + 1) * size], start)
+    let contrast: f32 = 0.0
+    for v in first { contrast += v.abs() }
+    if contrast < 1.0 {
+        fail Refused { why: "there is nothing to recognise in this area; choose one with more details" }
+    }
+    let found: Vec<Option<Place>> = Vec.filled(count, .None)
+    found[from] = .Some(start)
+    for backwards in [false, true] {
+        let last = start
+        let speed_x = 0.0
+        let speed_y = 0.0
+        let wanted = first.clone()
+        let missed: u64 = 0
+        for i in 1..(if backwards { from + 1 } else { count - from }) {
+            let n = if backwards { from - i } else { from + i }
+            let expected = Place { x: last.x + speed_x, y: last.y + speed_y, scale: last.scale }
+            let widest = std.num.max(frames.width, frames.height).to_f64() / 2.0
+            let object = width.max(height) * last.scale
+            let reach = (object * 0.35 + 6.0) * (1.0 + missed.to_f64() * 0.35)
+            let reach = reach.clamp(8.0, widest.max(8.0))
+            let frame = pixels[n * size..(n + 1) * size]
+            let (likely, place) = search.find(frame, wanted, expected, reach)
+            let inside = place.x >= 0.0 && place.x <= frames.width.to_f64() && place.y >= 0.0 && place.y <= frames.height.to_f64()
+            if likely < LOST || !inside {
+                missed += 1
+                speed_x *= 0.8
+                speed_y *= 0.8
+                if missed < 6 { last = expected }
+                continue
+            }
+            if missed == 0 {
+                speed_x = speed_x * 0.4 + (place.x - last.x) * 0.6
+                speed_y = speed_y * 0.4 + (place.y - last.y) * 0.6
+            } else {
+                speed_x = 0.0
+                speed_y = 0.0
+            }
+            missed = 0
+            last = place
+            found[n] = .Some(place)
+            if likely > SURE {
+                let now = search.look(frame, place)
+                // The first picture is never forgotten completely, or it would drift away.
+                for k in 0..wanted.len() { wanted[k] = wanted[k] * 0.88 + now[k] * 0.1 + first[k] * 0.02 }
+                even_out(mut wanted)
+            }
+        }
+    }
+    let seen: u64 = 0
+    for p in found {
+        if p is .Some(_) { seen += 1 }
+    }
+    if count > 4 && seen < count / 10 {
+        fail Refused { why: "the object was not found again; try a larger area or another moment" }
+    }
+    steadied(filled_places(found))
+}
+
+/// Straight lines between the frames in which the object was found.
+priv fn filled_places(found: Vec<Option<Place>>) -> Vec<Place> {
+    let known: Vec<(u64, Place)> = []
+    for i in 0..found.len() {
+        if found[i] is .Some(p) { known.push((i, p)) }
+    }
+    Vec.from_fn(found.len(), { n =>
+        let after = known.view_of().partition_point({ k => k.0 < n })
+        if after == 0 || after == known.len() {
+            known[std.num.min(after, known.len() - 1)].1
+        } else {
+            let a = known[after - 1]
+            let b = known[after]
+            let part = (n - a.0).to_f64() / (b.0 - a.0).to_f64()
+            Place {
+                x: a.1.x + (b.1.x - a.1.x) * part
+                y: a.1.y + (b.1.y - a.1.y) * part
+                scale: a.1.scale + (b.1.scale - a.1.scale) * part
+            }
+        }
+    })
+}
+
+/// Takes out the trembling that comes from searching in small pictures.
+priv fn steadied(places: Vec<Place>) -> Vec<Place> {
+    let weights: [f64; 3] = [0.4, 0.24, 0.06]
+    let last = places.len().to_i64() - 1
+    Vec.from_fn(places.len(), { i =>
+        let n = i.to_i64()
+        let x = 0.0
+        let y = 0.0
+        for side in 1..3 {
+            let a = places[std.num.clamp(n - side.to_i64(), 0, last).to_u64()]
+            let b = places[std.num.clamp(n + side.to_i64(), 0, last).to_u64()]
+            x += weights[side] * (a.x + b.x)
+            y += weights[side] * (a.y + b.y)
+        }
+        // The size changes slowly and is harder to measure.
+        let scale = 0.0
+        let six: i64 = 6
+        for k in -six..six + 1 { scale += places[std.num.clamp(n + k, 0, last).to_u64()].scale }
+        Place { x: weights[0] * places[i].x + x, y: weights[0] * places[i].y + y, scale: scale / 13.0 }
+    })
+}
+
+/// Leaves out moments that are on a straight line between others, see Ramer, Douglas and Peucker.
+/// Returns the indices of those that are needed.
+pub fn needed(values: Vec<f64>, tolerance: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = values.len()
+    if n == 0 { return out }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    let open: Vec<(u64, u64)> = [(0, n - 1)]
+    while open.len() > 0 {
+        let (a, b) = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        keep[a] = true
+        keep[b] = true
+        let worst = a
+        let most = -1.0
+        for i in a + 1..b {
+            let part = (i - a).to_f64() / (b - a).to_f64()
+            let off = (values[i] - (values[a] + (values[b] - values[a]) * part)).abs()
+            if off >= most {
+                most = off
+                worst = i
+            }
+        }
+        if most > tolerance {
+            open.push((a, worst))
+            open.push((worst, b))
+        }
+    }
+    for i in 0..n {
+        if keep[i] { out.push(i) }
+    }
+    out
+}
+
+priv fn test_random(i: f64, j: f64, seed: f64) -> f64 {
+    let v = (i * 12.9898 + j * 78.233 + seed).sin() * 43758.545
+    v - v.floor()
+}
+
+/// A pattern that looks different everywhere.
+priv fn test_pattern(x: f64, y: f64, seed: f64) -> f64 {
+    let x = x / 5.0 + 1000.0
+    let y = y / 5.0 + 1000.0
+    let i = x.floor()
+    let j = y.floor()
+    let u = x - i
+    let v = y - j
+    let top = test_random(i, j, seed) * (1.0 - u) + test_random(i + 1.0, j, seed) * u
+    let bottom = test_random(i, j + 1.0, seed) * (1.0 - u) + test_random(i + 1.0, j + 1.0, seed) * u
+    30.0 + 200.0 * (top * (1.0 - v) + bottom * v)
+}
+
+priv fn test_path(n: u64) -> Place {
+    let t = n.to_f64() / 60.0
+    Place { x: 50.0 + 130.0 * t, y: 68.0 + 35.0 * (t * 5.0).sin(), scale: 1.0 + 0.4 * t }
+}
+
+test "an object is followed although it changes and disappears" {
+    let pixels: Vec<u8> = []
+    for n in 0..60 {
+        let p = test_path(n)
+        let light = 1.0 - 0.3 * n.to_f64() / 60.0
+        for y in 0..136 {
+            for x in 0..240 {
+                let dx = x.to_f64() + 0.5 - p.x
+                let dy = y.to_f64() + 0.5 - p.y
+                let on = dx.hypot(dy) < 14.0 * p.scale && (n < 34 || n >= 40)
+                for c in 0..3 {
+                    let v = if on {
+                        test_pattern(dx / p.scale, dy / p.scale, 40.0 + c.to_f64() * 37.7)
+                    } else {
+                        test_pattern(x.to_f64() + n.to_f64() * 0.7, y.to_f64(), c.to_f64() * 37.7) * 0.8 + 20.0
+                    }
+                    pixels.push((v * light).to_u8())
+                }
+            }
+        }
+    }
+    let frames = Frames { width: 240, height: 136, pixels }
+    for from in [0u64, 25] {
+        let start = test_path(from)
+        let found = follow(frames, from, start.x, start.y, 26.0 * start.scale, 26.0 * start.scale)?
+        for n in 0..found.len() {
+            let want = test_path(n)
+            // While it is hidden, a straight line has to do.
+            let most = if n >= 32 && n < 42 { 9.0 } else { 1.8 }
+            assert (found[n].x - want.x).hypot(found[n].y - want.y) < most
+            assert (found[n].scale * start.scale / want.scale - 1.0).abs() < 0.12
+        }
+    }
+}
+
+test "an area without details is refused" {
+    let frames = Frames { width: 240, height: 136, pixels: Vec.filled(240 * 136 * 3 * 5, 90) }
+    let said = try {
+        let _ = follow(frames, 0, 60.0, 60.0, 20.0, 20.0)?
+        "found"
+    } catch { Refused { why } => why }
+    assert said.contains("more details")
+}
+
+test "only moments with a change of direction are needed" {
+    let values: Vec<f64> = Vec.from_fn(41, { i => (i.to_f64() - 20.0).abs() })
+    assert needed(values, 0.01) == [0u64, 20, 40]
+    assert needed([1.0], 0.01) == [0u64]
+    assert needed([], 0.01).is_empty()
+}

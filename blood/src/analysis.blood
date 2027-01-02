@@ -1,0 +1,300 @@
+/// Measurements that smart editing and reels are based on.
+namespace rustycut
+
+pub const WINDOW_MS: i64 = 50
+const BEAT_WINDOW_MS: i64 = 10
+
+pub struct Analysis {
+    /// Loudness in decibels for every 50 ms. Empty without sound.
+    pub loudness: Vec<f32> = []
+    pub transcript: Vec<Segment> = []
+}
+
+/// Something that was said.
+@derive(Eq)
+pub struct Segment {
+    pub start_ms: i64
+    pub end_ms: i64
+    pub text: str
+}
+
+@derive(Copy, Eq)
+pub struct Span { pub start: i64, pub end: i64 }
+
+pub fn Span.duration(s: Span) -> i64 { s.end - s.start }
+
+/// What is said, split where sentences end. The times are moved into the pauses, because speech
+/// recognition is often half a second off and cuts would hit a word.
+pub fn Analysis.sentences(a: Analysis) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for s in a.transcript {
+        let words = s.text.words_views()
+        let groups: Vec<(u64, u64)> = []
+        let from: u64 = 0
+        for i in 0..words.len() {
+            if ends_sentence(words[i]) || i + 1 == words.len() {
+                groups.push((from, i + 1))
+                from = i + 1
+            }
+        }
+        divided(s, words, groups, mut out)
+    }
+    let earliest: i64 = 0
+    for i in 0..out.len() {
+        let start = std.num.max(a.pause_near(out[i].start_ms), earliest)
+        let end = a.pause_near(out[i].end_ms)
+        if start < end {
+            out[i].start_ms = start
+            out[i].end_ms = end
+        }
+        earliest = out[i].end_ms
+    }
+    out
+}
+
+priv fn window_middle(i: u64) -> i64 { i.to_i64() * WINDOW_MS + WINDOW_MS / 2 }
+
+/// The quietest moment close to another one. The further away, the quieter it has to be.
+priv fn Analysis.pause_near(a: Analysis, at: i64) -> i64 {
+    let last = a.loudness.len()
+    let from = std.num.max((at - 600) / WINDOW_MS, 0).to_u64()
+    let to = std.num.min(std.num.max((at + 600) / WINDOW_MS, 0).to_u64(), last)
+    let best = at
+    let least = std.f64.INFINITY
+    for i in from..to {
+        // Silence is not better than a quiet room.
+        let sum: f32 = 0.0
+        let first = if i > 0 { i - 1 } else { 0 }
+        let end = std.num.min(i + 2, last)
+        for n in first..end { sum += a.loudness[n].max(-50.0) }
+        let away = (window_middle(i) - at).abs().to_f64() / WINDOW_MS.to_f64()
+        let cost = sum.to_f64() / (end - first).to_f64() + away
+        if cost < least {
+            least = cost
+            best = window_middle(i)
+        }
+    }
+    if (best - at).abs() <= WINDOW_MS { at } else { best }
+}
+
+/// Parts that contain sound, with a little room left around them.
+pub fn Analysis.sounding(a: Analysis, duration: i64, min_silence: i64, padding: i64) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    if a.loudness.is_empty() { return spans }
+    let sorted = a.loudness.clone()
+    std.slice.sort_f32_stable(mut sorted)
+    // Measured against the loud parts so that quiet recordings work too.
+    let last = (sorted.len() - 1).to_f64()
+    let loud = sorted[(last * 0.95).to_u64()]
+    let quiet = sorted[(last * 0.05).to_u64()]
+    let threshold = (loud - 26.0).clamp(-60.0, -28.0)
+    // In a noisy room not even the pauses are that quiet. Music has no pauses, but what is quiet
+    // in it is much closer to what is loud.
+    if quiet > threshold - 3.0 && loud - quiet > 15.0 { threshold = quiet + (loud - quiet) * 0.25 }
+    for i in 0..a.loudness.len() {
+        if a.loudness[i] < threshold { continue }
+        let start = i.to_i64() * WINDOW_MS
+        let end = start + WINDOW_MS
+        let n = spans.len()
+        if n > 0 && start - spans[n - 1].end < min_silence {
+            spans[n - 1].end = end
+        } else {
+            spans.push(Span { start, end })
+        }
+    }
+    // A single click is not worth keeping.
+    spans.retain({ s => s.duration() >= 150 })
+    for s in mut spans {
+        s.start = std.num.max(s.start - padding, 0)
+        s.end = std.num.min(s.end + padding, duration)
+    }
+    spans.retain({ s => s.duration() > 0 })
+    spans
+}
+
+priv fn decibels(rms: f32) -> f32 { (20.0 * rms.max(1e-5).log10()).max(-90.0) }
+
+priv fn correlation(rises: Vec<f32>, lag: u64) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..rises.len() - lag { sum += rises[i] * rises[i + lag] }
+    sum
+}
+
+priv fn smooth_correlation(rises: Vec<f32>, lag: u64) -> f32 {
+    correlation(rises, lag - 1) + 2.0 * correlation(rises, lag) + correlation(rises, lag + 1)
+}
+
+/// Prefers the expected position when nothing stands out.
+priv fn peak_near(rises: Vec<f32>, at: u64) -> u64 {
+    let best = at
+    let most = std.f32.NEG_INFINITY
+    for i in (if at > 3 { at - 3 } else { 0 })..std.num.min(at + 4, rises.len()) {
+        let away = if i > at { i - at } else { at - i }
+        let weight = rises[i] - 1e-6 * away.to_f32()
+        if weight >= most {
+            most = weight
+            best = i
+        }
+    }
+    best
+}
+
+/// Finds a steady beat by matching a pulse train against rises in bass energy.
+pub fn beats(bass: Vec<f32>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if bass.len() < 301 { return out }
+    let rises: Vec<f32> = Vec.from_fn(bass.len() - 1, { i =>
+        (decibels(bass[i + 1]) - decibels(bass[i])).max(0.0) * bass[i + 1]
+    })
+    let total: f32 = 0.0
+    let zero: f32 = 0.0
+    for v in rises {
+        total += v
+        zero += v * v
+    }
+    if total <= 0.0 { return out }
+    // 70 to 180 beats per minute.
+    let shortest = (60000 / 180 / BEAT_WINDOW_MS).to_u64()
+    let longest = (60000 / 70 / BEAT_WINDOW_MS).to_u64()
+    let period = shortest
+    for lag in shortest + 1..longest + 1 {
+        if smooth_correlation(rises, lag) >= smooth_correlation(rises, period) { period = lag }
+    }
+    if smooth_correlation(rises, period) < zero * 0.15 { return out }
+    let phase: u64 = 0
+    for p in 1..period {
+        if pulse_sum(rises, p, period) >= pulse_sum(rises, phase, period) { phase = p }
+    }
+    let at = peak_near(rises, phase)
+    while at < rises.len() {
+        out.push((at.to_i64() + 1) * BEAT_WINDOW_MS)
+        // Following the peaks keeps up with music that is not perfectly steady.
+        at = std.num.max(peak_near(rises, at + period), at + 1)
+    }
+    out
+}
+
+priv fn pulse_sum(rises: Vec<f32>, from: u64, period: u64) -> f32 {
+    let sum: f32 = 0.0
+    let i = from
+    while i < rises.len() {
+        sum += rises[i]
+        i += period
+    }
+    sum
+}
+
+/// Splits what was said into short captions of about the same length, so that no word is left over
+/// at the end.
+pub fn captions(transcript: Vec<Segment>, most_words: u64) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for s in transcript {
+        let words = s.text.words_views()
+        let groups: Vec<(u64, u64)> = []
+        let left = (words.len() + most_words - 1) / most_words
+        let from: u64 = 0
+        while left > 0 {
+            let to = from + (words.len() - from + left - 1) / left
+            groups.push((from, to))
+            from = to
+            left -= 1
+        }
+        divided(s, words, groups, mut out)
+    }
+    out
+}
+
+/// Splits a segment into groups of words. Their times are estimated from the length of the words.
+priv fn divided(s: Segment, words: Vec<view str>, groups: Vec<(u64, u64)>, mut out: Vec<Segment>) {
+    let total: u64 = 0
+    for w in words { total += w.char_count() + 1 }
+    let long = (s.end_ms - s.start_ms).to_f64()
+    let done: u64 = 0
+    for (from, to) in groups {
+        let start_ms = s.start_ms + (long * done.to_f64() / total.to_f64()).to_i64()
+        let text = ""
+        for i in from..to {
+            done += words[i].char_count() + 1
+            if i > from { text.push(" ") }
+            text.push(words[i])
+        }
+        let end_ms = s.start_ms + (long * done.to_f64() / total.to_f64()).to_i64()
+        out.push(Segment { start_ms, end_ms, text })
+    }
+}
+
+priv fn ends_sentence(text: str) -> bool {
+    let end = text.len()
+    let more = true
+    while more {
+        more = false
+        for quote in ["\"", "”", "’", "»", ")"] {
+            if end >= quote.len() && text.matches_at(end - quote.len(), quote) {
+                end -= quote.len()
+                more = true
+            }
+        }
+    }
+    for mark in [".", "?", "!", "…", "。", "？", "！"] {
+        if end >= mark.len() && text.matches_at(end - mark.len(), mark) { return true }
+    }
+    false
+}
+
+priv fn test_loudness(parts: Vec<(u64, f32)>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for (count, db) in parts {
+        for _i in 0..count { out.push(db) }
+    }
+    out
+}
+
+test "finds sound between silences" {
+    let loudness = test_loudness([(20, -80.0), (20, -20.0), (4, -80.0), (6, -22.0), (30, -80.0), (10, -18.0), (10, -80.0)])
+    let spans = Analysis { loudness }.sounding(5000, 500, 100)
+    assert spans == [Span { start: 900, end: 2600 }, Span { start: 3900, end: 4600 }]
+}
+
+test "finds pauses in a noisy room but not in music" {
+    for (pause, parts) in [(-37.0f32, 2u64), (-28.0, 1)] {
+        let loudness = test_loudness([(40, -16.0), (20, pause), (40, -16.0)])
+        assert Analysis { loudness }.sounding(5000, 500, 0).len() == parts
+    }
+}
+
+test "finds a 120 bpm beat" {
+    let bass: Vec<f32> = Vec.filled(2000, 0.001)
+    let beat: u64 = 30
+    while beat < 2000 {
+        for i in 0..4 {
+            if beat + i < 2000 { bass[beat + i] = 0.8 - 0.2 * i.to_f32() }
+        }
+        beat += 50
+    }
+    let found = beats(bass)
+    assert found[0] == 300
+    for i in 1..found.len() { assert found[i] - found[i - 1] == 500 }
+    assert beats(Vec.filled(2000, 0.1)).is_empty()
+}
+
+test "captions leave no word alone at the end" {
+    let said = Segment { start_ms: 0, end_ms: 2000, text: "and at night the whole Earth lights up" }
+    let found = captions([said], 7)
+    assert found.len() == 2
+    assert found[0].text == "and at night the" && found[1].text == "whole Earth lights up"
+    assert found[0].end_ms == found[1].start_ms && found[1].end_ms == 2000
+}
+
+test "sentences end in the pauses" {
+    let text = "This is one. Here is two, which “goes on.” End"
+    let a = Analysis {
+        loudness: test_loudness([(40, -20.0), (6, -45.0), (74, -20.0)])
+        transcript: [Segment { start_ms: 0, end_ms: 6000, text }]
+    }
+    let found = a.sentences()
+    assert found.len() == 3
+    // Speech recognition would have cut at 1659 ms.
+    assert found[0].end_ms == 2075 && found[1].start_ms == 2075
+    assert found[1].end_ms == 5489 && found[2].end_ms == 6000
+    assert found[1].text == "Here is two, which “goes on.”"
+}

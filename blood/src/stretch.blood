@@ -1,0 +1,175 @@
+/// Plays sound faster and slower without changing its pitch, also if the speed changes all the time.
+///
+/// The sound is cut into short pieces that overlap. Each is taken from where the sound should be at
+/// that moment, or a few milliseconds beside it, where it continues the previous piece best.
+namespace rustycut
+
+/// Samples per second.
+pub const SAMPLE_RATE: u64 = 48000
+/// Half the length of a piece, in samples.
+const HALF: u64 = 960
+/// How far beside its place a piece may be taken from.
+const STRETCH_REACH: i64 = 600
+/// So many bytes are read at once.
+const READ_SIZE: u64 = 8192
+
+/// The part of the sound that is needed at the moment.
+priv struct Window {
+    /// Position of the first sample in the buffer.
+    start: i64 = 0
+    samples: Vec<[f32; 2]> = []
+    /// Bytes that were read from the sound.
+    read: u64 = 0
+}
+
+/// Makes sure that everything between two positions is there, if the sound is so long.
+priv fn Window.move_to(mut w: Window, sound: [u8], start: i64, end: i64) {
+    while w.read < sound.len() && w.start + w.samples.len().to_i64() < end {
+        let upto = std.num.min(w.read + READ_SIZE, sound.len())
+        for i in 0..(upto - w.read) / 8 {
+            let at = w.read + i * 8
+            let left = std.f32.from_bits(std.bytes.load_u32_le(sound, at))
+            let right = std.f32.from_bits(std.bytes.load_u32_le(sound, at + 4))
+            w.samples.push([left, right])
+        }
+        w.read = upto
+    }
+    // What is over is thrown away now and then.
+    let count = w.samples.len()
+    let old = std.num.clamp(start - w.start, 0, count.to_i64()).to_u64()
+    if old > 65536 {
+        w.samples.copy_within(0, old, count - old)
+        w.samples.truncate(count - old)
+        w.start += old.to_i64()
+    }
+}
+
+/// Silence outside of the sound.
+priv fn Window.at(w: Window, position: i64) -> [f32; 2] {
+    let i = position - w.start
+    if i < 0 || i >= w.samples.len().to_i64() { return [0.0, 0.0] }
+    w.samples[i.to_u64()]
+}
+
+priv fn Window.mono(w: Window, position: i64) -> f32 {
+    let sample = w.at(position)
+    sample[0] + sample[1]
+}
+
+/// How well a piece from `position` continues the sound at `natural`.
+priv fn Window.likeness(w: Window, natural: Vec<f32>, position: i64, step: u64) -> f32 {
+    let product: f32 = 0.0
+    let energy: f32 = 1e-6
+    let i: u64 = 0
+    while i < HALF {
+        let v = w.mono(position + i.to_i64())
+        product += natural[i] * v
+        energy += v * v
+        i += step
+    }
+    product / energy.sqrt()
+}
+
+/// The best of the offsets from `from` to `to`.
+priv fn Window.best(w: Window, natural: Vec<f32>, place: i64, from: i64, to: i64, by: i64, step: u64) -> i64 {
+    let best: i64 = 0
+    let most = std.f32.NEG_INFINITY
+    let offset = from
+    while offset <= to {
+        let like = w.likeness(natural, place + offset, step)
+        if like >= most {
+            most = like
+            best = offset
+        }
+        offset += by
+    }
+    best
+}
+
+/// Takes stereo samples as 32-bit numbers and returns `length` of them. `source_at` says which moment
+/// of the incoming sound belongs to a moment of the result, both in seconds. It may never go back.
+pub fn stretch(sound: [u8], length: u64, source_at: f64 -> f64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(length * 8)
+    let window = Window {}
+    let fade: Vec<f32> = Vec.from_fn(HALF, { i =>
+        let x = (i.to_f32() + 0.5) / HALF.to_f32()
+        let s = (x * std.f32.HALF_PI).sin()
+        s * s
+    })
+    // The second half of the previous piece.
+    let previous: Vec<[f32; 2]> = Vec.filled(HALF, [0.0, 0.0])
+    let half = HALF.to_i64()
+    let rate = SAMPLE_RATE.to_f64()
+    let natural_at: i64 = 0
+    let written: u64 = 0
+    let n: u64 = 0
+    while written < length {
+        // Every piece is centred on its moment.
+        let place = (source_at((n * HALF).to_f64() / rate) * rate).round().to_i64() - half
+        let natural = if n == 0 { place } else { natural_at }
+        let first = std.num.min(place, natural) - STRETCH_REACH
+        let last = std.num.max(place, natural) + STRETCH_REACH + 2 * half
+        window.move_to(sound, first, last)
+        let start = place
+        if natural != place {
+            let wanted: Vec<f32> = Vec.from_fn(HALF, { i => window.mono(natural + i.to_i64()) })
+            let about = window.best(wanted, place, -STRETCH_REACH, STRETCH_REACH, 6, 6)
+            let from = std.num.max(about - 5, -STRETCH_REACH)
+            let to = std.num.min(about + 5, STRETCH_REACH)
+            start = place + window.best(wanted, place, from, to, 1, 2)
+        }
+        if n > 0 {
+            let count = std.num.min(HALF, length - written)
+            for i in 0..count {
+                let new = window.at(start + i.to_i64())
+                for c in 0..2 {
+                    let mixed = previous[i][c] * (1.0 - fade[i]) + new[c] * fade[i]
+                    out.push_u32_le(mixed.to_bits())
+                }
+            }
+            written += count
+        }
+        for i in 0..HALF { previous[i] = window.at(start + half + i.to_i64()) }
+        natural_at = start + half
+        n += 1
+    }
+    out
+}
+
+priv fn test_tone(seconds: u64) -> Vec<f32> {
+    Vec.from_fn(seconds * SAMPLE_RATE, { i =>
+        (i.to_f64() / SAMPLE_RATE.to_f64() * 440.0 * std.f64.TAU).sin().to_f32()
+    })
+}
+
+priv fn test_stretched(sound: Vec<f32>, length: u64, source_at: f64 -> f64) -> Vec<f32> {
+    let bytes = std.bytes.Bytes.new()
+    for v in sound {
+        bytes.push_u32_le(v.to_bits())
+        bytes.push_u32_le(v.to_bits())
+    }
+    let out = stretch(bytes.view_of(), length, { t => source_at(t) })
+    Vec.from_fn(length, { i => std.f32.from_bits(std.bytes.load_u32_le(out.view_of(), i * 8)) })
+}
+
+test "normal speed changes nothing" {
+    let sound = test_tone(1)
+    let same = test_stretched(sound, sound.len(), { t => t })
+    for i in 0..sound.len() { assert (same[i] - sound[i]).abs() < 1e-4 }
+}
+
+test "the pitch stays while the speed changes" {
+    // From half to twice the speed.
+    let result = test_stretched(test_tone(4), 2 * SAMPLE_RATE, { t => 0.5 * t + 0.375 * t * t })
+    for part in 0..(result.len() - 4800) / 9600 {
+        let from = 4800 + part * 9600
+        let crossings: u64 = 0
+        let loud: f32 = 0.0
+        for i in from..from + 9600 {
+            loud += result[i] * result[i]
+            if i > from && result[i - 1] <= 0.0 && result[i] > 0.0 { crossings += 1 }
+        }
+        assert (crossings.to_f64() / 0.2 - 440.0).abs() < 12.0
+        assert ((loud / 9600.0).sqrt() - 0.707).abs() < 0.04
+    }
+}
