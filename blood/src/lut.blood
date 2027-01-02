@@ -17,6 +17,7 @@ pub struct Lut {
     pub colors: Vec<[f32; 3]>
 }
 
+@derive(Copy)
 priv struct Domain { from: [f32; 3], to: [f32; 3] }
 
 /// Where a value from 0 to 1 is in the table, also from 0 to 1.
@@ -27,7 +28,7 @@ priv fn Domain.place(d: Domain, c: u64, v: f32) -> f32 {
 priv fn cube_numbers(text: str) -> Option<[f32; 3]> {
     let values: Vec<f32> = []
     for word in text.words_views() {
-        let v = std.num.parse_f32(word) catch { _ => return .None }
+        let v = std.num.parse_f32(word) catch { std.Malformed { .. } => return .None }
         if !v.is_finite() { return .None }
         values.push(v)
     }

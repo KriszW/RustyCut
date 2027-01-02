@@ -290,12 +290,12 @@ priv fn test_random(i: f64, j: f64, seed: f64) -> f64 {
 
 /// A pattern that looks different everywhere.
 priv fn test_pattern(x: f64, y: f64, seed: f64) -> f64 {
-    let x = x / 5.0 + 1000.0
-    let y = y / 5.0 + 1000.0
-    let i = x.floor()
-    let j = y.floor()
-    let u = x - i
-    let v = y - j
+    let column = x / 5.0 + 1000.0
+    let row = y / 5.0 + 1000.0
+    let i = column.floor()
+    let j = row.floor()
+    let u = column - i
+    let v = row - j
     let top = test_random(i, j, seed) * (1.0 - u) + test_random(i + 1.0, j, seed) * u
     let bottom = test_random(i, j + 1.0, seed) * (1.0 - u) + test_random(i + 1.0, j + 1.0, seed) * u
     30.0 + 200.0 * (top * (1.0 - v) + bottom * v)

@@ -204,7 +204,7 @@ priv fn work(name: str, i: Inputs) -> Output fails { Refused } {
 
 priv fn write_output(results: str, name: str, move output: Output) needs { std.sys.Fs } fails { std.sys.IoError } {
     match output {
-        .Bytes(b) => std.sys.Fs.write("$results/$name.bytes", b.clone())?
+        .Bytes(b) => std.sys.Fs.write("$results/$name.bytes", b)?
         .Text(t) => std.sys.Fs.write("$results/$name.txt", std.bytes.of_str(t))?
         .Floats(f) => {
             let bytes = std.bytes.Bytes.with_capacity(f.len() * 8)

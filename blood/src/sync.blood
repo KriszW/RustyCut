@@ -60,19 +60,17 @@ priv fn Fourier.run(f: Fourier, mut v: Vec<Complex>) {
     let half: u64 = 1
     while half < n {
         let step = n / (2 * half)
-        let block: u64 = 0
-        while block < n {
+        std.slice.chunks_mut_each(mut v, 2 * half, { _, mut block =>
             for i in 0..half {
                 let t = f.turns[i * step]
-                let a = v[block + i]
-                let b = v[block + half + i]
+                let a = block[i]
+                let b = block[half + i]
                 let re = b.re * t.re - b.im * t.im
                 let im = b.re * t.im + b.im * t.re
-                v[block + half + i] = Complex { re: a.re - re, im: a.im - im }
-                v[block + i] = Complex { re: a.re + re, im: a.im + im }
+                block[half + i] = Complex { re: a.re - re, im: a.im - im }
+                block[i] = Complex { re: a.re + re, im: a.im + im }
             }
-            block += 2 * half
-        }
+        })
         half *= 2
     }
 }

@@ -135,8 +135,8 @@ pub struct Track {
 }
 
 /// The start closest to `wanted` where a clip of `duration` fits without overlapping.
-pub fn Track.free_start(track: Track, wanted: i64, duration: i64, ignore: str) -> i64 {
-    let wanted = std.num.max(wanted, 0)
+pub fn Track.free_start(track: Track, wanted_ms: i64, duration: i64, ignore: str) -> i64 {
+    let wanted = std.num.max(wanted_ms, 0)
     let gap_start: i64 = 0
     let best: i64 = std.i64.MAX
     for i in 0..track.clips.len() + 1 {
