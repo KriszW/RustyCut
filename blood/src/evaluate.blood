@@ -1,0 +1,377 @@
+/// Works out what is on the canvas at a given time.
+namespace rustycut
+
+/// A clip as it should be drawn at one moment.
+@derive(Eq)
+pub struct Layer {
+    pub clip_id: str
+    pub track_id: str
+    /// Centre offset as a fraction of the canvas.
+    pub x: f64
+    pub y: f64
+    pub scale: f64
+    pub rotation: f64
+    pub opacity: f64
+    /// Position in the source file for media clips.
+    pub source_ms: i64 = 0
+    /// Fractions of the clip that are covered from the top, right, bottom and left during a wipe.
+    pub covered: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// Radius of the visible circle, as a fraction of the distance from centre to corner.
+    pub circle: Option<f64> = .None
+}
+
+/// What a transition does to a clip. The amounts are those at the start of the transition, or at
+/// the end of the clip if it leaves.
+@derive(Copy, Eq)
+pub struct Movement {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// Degrees.
+    pub rotation: f64 = 0.0
+    pub scale: f64 = 1.0
+    pub overshoot: bool = false
+    pub fade: bool = false
+    /// Side from which the clip is covered: top, right, bottom or left.
+    pub cover: Option<u64> = .None
+    pub circle: bool = false
+}
+
+pub fn movement(kind: TransitionKind, leaving: bool) -> Movement {
+    // Something that enters to the left comes from the right, and leaves on the left.
+    let side = if leaving { -1.0f64 } else { 1.0f64 }
+    let turn: u64 = if leaving { 2 } else { 0 }
+    match kind {
+        .Fade => Movement { fade: true }
+        .SlideLeft => Movement { x: side }
+        .SlideRight => Movement { x: -side }
+        .SlideUp => Movement { y: side }
+        .SlideDown => Movement { y: -side }
+        .Zoom => Movement { scale: 0.6, fade: true }
+        .WipeLeft => Movement { cover: .Some((3 + turn) % 4) }
+        .WipeRight => Movement { cover: .Some((1 + turn) % 4) }
+        .WipeUp => Movement { cover: .Some(turn) }
+        .WipeDown => Movement { cover: .Some((2 + turn) % 4) }
+        .Circle => Movement { circle: true }
+        .Spin => Movement { rotation: -180.0 * side, scale: 0.3, fade: true }
+        .Pop => Movement { scale: 0.0, overshoot: true }
+    }
+}
+
+/// How long the last frame of clip `index` stays visible under the next clip's transition.
+pub fn tail_ms(track: Track, index: u64) -> i64 {
+    if index + 1 >= track.clips.len() { return 0 }
+    if track.clips[index + 1].start_ms != track.clips[index].end_ms() { return 0 }
+    if track.clips[index + 1].transition is .Some(t) {
+        std.num.min(t.duration_ms, track.clips[index + 1].duration_ms)
+    } else {
+        0
+    }
+}
+
+/// Progress after easing. Both go from 0 to 1.
+pub fn Easing.at(easing: Easing, progress: f64) -> f64 {
+    let p = progress.clamp(0.0, 1.0)
+    match easing {
+        .Linear => p
+        .EaseInOut => p * p * (3.0 - 2.0 * p)
+        .EaseIn => p * p
+        .EaseOut => p * (2.0 - p)
+        .Back => 1.0 + 2.7 * cube(p - 1.0) + 1.7 * square(p - 1.0)
+        .Hold => 0.0
+    }
+}
+
+/// The area under `Easing.at` from 0 to `p`, give or take a constant.
+priv fn Easing.sum(easing: Easing, p: f64) -> f64 {
+    match easing {
+        .Linear => p * p / 2.0
+        .EaseInOut => cube(p) - square(square(p)) / 2.0
+        .EaseIn => cube(p) / 3.0
+        .EaseOut => p * p - cube(p) / 3.0
+        .Back => p + 2.7 / 4.0 * square(square(p - 1.0)) + 1.7 / 3.0 * cube(p - 1.0)
+        .Hold => 0.0
+    }
+}
+
+priv fn square(x: f64) -> f64 { x * x }
+
+priv fn cube(x: f64) -> f64 { x * x * x }
+
+/// How many milliseconds of the file a clip plays from its start until `local_ms`. It is the area
+/// under the curve of its speed. Before the start it is negative.
+pub fn played(clip: Clip, local_ms: f64) -> f64 {
+    if local_ms < 0.0 { return -area(clip, local_ms, 0.0) }
+    area(clip, 0.0, local_ms)
+}
+
+/// The other way round: when a clip has played so much of the file.
+pub fn local_at(clip: Clip, played_ms: f64) -> f64 {
+    if !clip.is_moving(.Speed) { return played_ms / clip.speed() }
+    // The speed is between 0.1 and 10.
+    let low = (played_ms * 10.0).min(played_ms / 10.0)
+    let high = (played_ms * 10.0).max(played_ms / 10.0)
+    for _ in 0..60 {
+        let middle = (low + high) / 2.0
+        if played(clip, middle) < played_ms { low = middle } else { high = middle }
+    }
+    (low + high) / 2.0
+}
+
+pub fn Clip.is_moving(clip: Clip, property: KeyframeProperty) -> bool {
+    for k in clip.keyframes {
+        if k.property == property { return true }
+    }
+    false
+}
+
+priv fn area(clip: Clip, from: f64, to: f64) -> f64 {
+    let keys: Vec<Keyframe> = []
+    for k in clip.keyframes {
+        if k.property == .Speed { keys.push(k) }
+    }
+    if keys.is_empty() { return (to - from) * clip.speed() }
+    // Constant before the first and after the last keyframe.
+    let first = keys[0]
+    let last = keys[keys.len() - 1]
+    let before = to.min(first.at_ms.to_f64()) - from
+    let after = to - from.max(last.at_ms.to_f64())
+    let sum = before.max(0.0) * first.value + after.max(0.0) * last.value
+    for i in 1..keys.len() {
+        let start = keys[i - 1].at_ms.to_f64()
+        let end = keys[i].at_ms.to_f64()
+        let a = from.max(start)
+        let b = to.min(end)
+        if b <= a { continue }
+        let width = end - start
+        let p = (a - start) / width
+        let q = (b - start) / width
+        let easing = speed_easing(keys[i - 1].easing)
+        let change = keys[i].value - keys[i - 1].value
+        sum += width * (keys[i - 1].value * (q - p) + change * (easing.sum(q) - easing.sum(p)))
+    }
+    sum
+}
+
+/// A speed must not go too far, because it could become negative.
+priv fn speed_easing(easing: Easing) -> Easing {
+    if easing == .Back { .EaseOut } else { easing }
+}
+
+/// The value of an effect, or none if the property is not an effect.
+pub fn Effects.value(e: Effects, property: KeyframeProperty) -> Option<f64> {
+    match property {
+        .Brightness => .Some(e.brightness)
+        .Contrast => .Some(e.contrast)
+        .Saturation => .Some(e.saturation)
+        .Hue => .Some(e.hue)
+        .Blur => .Some(e.blur)
+        .Temperature => .Some(e.temperature)
+        .Tint => .Some(e.tint)
+        .Shadows => .Some(e.shadows)
+        .Highlights => .Some(e.highlights)
+        .Fade => .Some(e.fade)
+        .LutStrength => .Some(e.lut_strength)
+        .X | .Y | .Scale | .Rotation | .Opacity | .Volume | .Speed => .None
+    }
+}
+
+priv fn Effects.set(mut e: Effects, property: KeyframeProperty, value: f64) {
+    match property {
+        .Brightness => e.brightness = value
+        .Contrast => e.contrast = value
+        .Saturation => e.saturation = value
+        .Hue => e.hue = value
+        .Blur => e.blur = value
+        .Temperature => e.temperature = value
+        .Tint => e.tint = value
+        .Shadows => e.shadows = value
+        .Highlights => e.highlights = value
+        .Fade => e.fade = value
+        .LutStrength => e.lut_strength = value
+        .X | .Y | .Scale | .Rotation | .Opacity | .Volume | .Speed => {}
+    }
+}
+
+pub fn animated(clip: Clip, property: KeyframeProperty, local_ms: f64) -> f64 {
+    let fallback = match property {
+        .X => clip.transform.x
+        .Y => clip.transform.y
+        .Scale => clip.transform.scale
+        .Rotation => clip.transform.rotation
+        .Opacity => clip.transform.opacity
+        .Volume => clip.audio.volume
+        .Speed => clip.speed()
+        _ => clip.effects.value(property) ?? 0.0
+    }
+    let previous: Option<Keyframe> = .None
+    for key in clip.keyframes {
+        if key.property != property { continue }
+        if local_ms < key.at_ms.to_f64() {
+            let .Some(from) = previous else { return key.value }
+            let p = (local_ms - from.at_ms.to_f64()) / (key.at_ms - from.at_ms).to_f64()
+            let easing = if property == .Speed { speed_easing(from.easing) } else { from.easing }
+            return from.value + (key.value - from.value) * easing.at(p)
+        }
+        previous = .Some(key)
+    }
+    if previous is .Some(k) { k.value } else { fallback }
+}
+
+/// The effects of a clip `local_ms` after its start.
+pub fn effects_at(clip: Clip, local_ms: f64) -> Effects {
+    let effects = clip.effects.clone()
+    for key in clip.keyframes {
+        if clip.effects.value(key.property) is .Some(_) {
+            effects.set(key.property, animated(clip, key.property, local_ms))
+        }
+    }
+    effects
+}
+
+/// Adds a keyframe or changes the value of the one that is already there.
+pub fn set_keyframe(mut keys: Vec<Keyframe>, property: KeyframeProperty, at_ms: i64, value: f64) {
+    for i in 0..keys.len() {
+        if keys[i].property == property && keys[i].at_ms == at_ms {
+            keys[i].value = value
+            return
+        }
+    }
+    keys.push(Keyframe { property, at_ms, value })
+}
+
+/// Layers visible at `at_ms`, bottom first.
+pub fn layers_at(seq: Sequence, at_ms: i64) -> Vec<Layer> {
+    let layers: Vec<Layer> = []
+    for track in seq.tracks {
+        if track.hidden || track.kind == .Audio { continue }
+        for i in 0..track.clips.len() {
+            let end = track.clips[i].end_ms() + tail_ms(track, i)
+            if at_ms >= track.clips[i].start_ms && at_ms < end {
+                let local = (at_ms - track.clips[i].start_ms).to_f64()
+                layers.push(layer(track.id, track.clips[i], local))
+            }
+        }
+    }
+    layers
+}
+
+/// The placement of a clip `t` milliseconds after its start.
+pub fn layer(track_id: str, clip: Clip, t: f64) -> Layer {
+    let out = Layer {
+        clip_id: clip.id.clone()
+        track_id: track_id.clone()
+        x: animated(clip, .X, t)
+        y: animated(clip, .Y, t)
+        scale: animated(clip, .Scale, t)
+        rotation: animated(clip, .Rotation, t)
+        opacity: animated(clip, .Opacity, t)
+    }
+    // A transition is never longer than the clip itself.
+    if clip.transition is .Some(tr) {
+        out.move_by(clip, movement(tr.kind, false), t, std.num.min(tr.duration_ms, clip.duration_ms))
+    }
+    if clip.exit is .Some(tr) {
+        let left = clip.duration_ms.to_f64() - t
+        out.move_by(clip, movement(tr.kind, true), left, std.num.min(tr.duration_ms, clip.duration_ms))
+    }
+    if clip.fade_in_ms > 0 { out.opacity *= (t / clip.fade_in_ms.to_f64()).min(1.0) }
+    if clip.fade_out_ms > 0 {
+        let remaining = clip.duration_ms.to_f64() - t
+        out.opacity *= (remaining / clip.fade_out_ms.to_f64()).clamp(0.0, 1.0)
+    }
+    if clip.content is .Media(m) {
+        let inside = t.min((clip.duration_ms - 1).to_f64()).max(0.0)
+        out.source_ms = m.source_in_ms + played(clip, inside).to_i64()
+    }
+    out
+}
+
+priv fn Layer.move_by(mut out: Layer, clip: Clip, m: Movement, time: f64, duration: i64) {
+    let p = (time / duration.to_f64()).clamp(0.0, 1.0)
+    let left = 1.0 - Easing.EaseInOut.at(p)
+    out.x += m.x * left
+    out.y += m.y * left
+    out.rotation += m.rotation * left
+    let grown = if m.overshoot { Easing.Back.at(p) } else { 1.0 - left }
+    out.scale *= m.scale + (1.0 - m.scale) * grown
+    if m.fade { out.opacity *= p }
+    if m.cover is .Some(side) {
+        // The picture is mirrored after it is covered.
+        let mirrored = if side % 2 == 0 { clip.transform.flip_v } else { clip.transform.flip_h }
+        let shown = if mirrored { (side + 2) % 4 } else { side }
+        out.covered[shown] = out.covered[shown].max(left)
+    }
+    if m.circle && left > 0.0 { out.circle = .Some((out.circle ?? 1.0).min(1.0 - left)) }
+}
+
+/// Volume of a clip at a moment inside it, including its fades.
+pub fn volume_at(clip: Clip, local_ms: i64) -> f64 {
+    if clip.audio.muted { return 0.0 }
+    let v = animated(clip, .Volume, local_ms.to_f64())
+    if clip.audio.fade_in_ms > 0 {
+        v *= (local_ms.to_f64() / clip.audio.fade_in_ms.to_f64()).clamp(0.0, 1.0)
+    }
+    if clip.audio.fade_out_ms > 0 {
+        let remaining = (clip.duration_ms - local_ms).to_f64()
+        v *= (remaining / clip.audio.fade_out_ms.to_f64()).clamp(0.0, 1.0)
+    }
+    v
+}
+
+priv fn moving_clip() -> Clip {
+    Clip {
+        id: "c"
+        start_ms: 0
+        duration_ms: 1000
+        content: .Media { media: MediaProps { asset_id: "v", source_in_ms: 100 } }
+    }
+}
+
+test "a keyframe animation eases and stays at its ends" {
+    let clip = moving_clip()
+    set_keyframe(mut clip.keyframes, .X, 0, 0.0)
+    set_keyframe(mut clip.keyframes, .X, 1000, 1.0)
+    assert animated(clip, .X, -5.0) == 0.0
+    assert animated(clip, .X, 500.0) == 0.5
+    assert animated(clip, .X, 250.0) == 0.15625
+    assert animated(clip, .X, 2000.0) == 1.0
+    assert animated(clip, .Y, 500.0) == 0.0
+}
+
+test "a clip that gets faster plays the area under its speed" {
+    let clip = moving_clip()
+    clip.keyframes = [
+        Keyframe { property: .Speed, at_ms: 0, value: 1.0, easing: .Linear }
+        Keyframe { property: .Speed, at_ms: 1000, value: 3.0, easing: .Linear }
+    ]
+    assert (played(clip, 1000.0) - 2000.0).abs() < 1e-9
+    assert (played(clip, 1500.0) - 3500.0).abs() < 1e-9
+    assert (local_at(clip, 2000.0) - 1000.0).abs() < 1e-6
+    assert layer("t", clip, 500.0).source_ms == 850
+}
+
+test "a transition moves, covers and fades" {
+    let clip = moving_clip()
+    clip.transition = .Some(Transition { kind: .SlideLeft, duration_ms: 400 })
+    assert layer("t", clip, 0.0).x == 1.0
+    assert layer("t", clip, 400.0).x == 0.0
+    clip.transition = .None
+    clip.exit = .Some(Transition { kind: .WipeLeft, duration_ms: 400 })
+    assert layer("t", clip, 1000.0).covered == [0.0, 1.0, 0.0, 0.0]
+    clip.transform.flip_h = true
+    assert layer("t", clip, 1000.0).covered == [0.0, 0.0, 0.0, 1.0]
+}
+
+test "the last frame stays under the transition of the next clip" {
+    let first = moving_clip()
+    let second = moving_clip()
+    second.id = "d"
+    second.start_ms = 1000
+    second.transition = .Some(Transition { kind: .Fade, duration_ms: 400 })
+    let track = Track { id: "t", name: "T", kind: .Visual, clips: [first, second] }
+    let seq = Sequence { name: "S", width: 1080, height: 1920, fps: 30, tracks: [track] }
+    assert layers_at(seq, 999).len() == 1
+    assert layers_at(seq, 1200).len() == 2
+    assert layers_at(seq, 1200)[1].opacity == 0.5
+    assert layers_at(seq, 1400).len() == 1
+}
