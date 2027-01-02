@@ -37,6 +37,9 @@ priv struct Inputs {
     frames: Frames
 }
 
+/// How many random edits are made.
+const SESSION: u64 = 20_000
+
 const COMPUTE: [str; 12] = [
     "colour a picture",
     "read a colour table",
@@ -211,18 +214,21 @@ priv fn write_output(results: str, name: str, move output: Output) needs { std.s
     }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, std.json.Bad } {
     if args.len() < 3 { fail Refused { why: "compare check DIR RESULTS | bench DIR REPEATS [NAME...]" } }
     let inputs = read_inputs(args[1])?
     if args[0] == "check" {
         for name in COMPUTE { write_output(args[2], name, work(name, inputs)?)? }
+        for size in SIZES {
+            let edits = Edits.open(args[1], size)?
+            write_output(args[2], "edits of $size clips", .Text(edits.report()?))?
+        }
+        write_output(args[2], "a session of random edits", .Text(session(SESSION)?))?
         return
     }
     let repeats = std.num.parse_u64(args[2])?
     for name in COMPUTE {
-        let wanted = args.len() == 3
-        for i in 3..args.len() { if name.contains(args[i]) { wanted = true } }
-        if !wanted { continue }
+        if !is_wanted(args, name) { continue }
         let line = name.clone()
         for _ in 0..repeats {
             let started = std.perf.now_ns()
@@ -233,6 +239,24 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Refused,
         }
         std.sys.Stdio.write_out("$line\n")?
     }
+    for i in 0..SIZES.len() {
+        let edits = Edits.open(args[1], SIZES[i])?
+        for w in edit_work() {
+            let line = "${w.name}, ${SIZES[i]} clips"
+            if !is_wanted(args, line) { continue }
+            for _ in 0..repeats {
+                let each = edits.time(w.name, w.times[i])? / w.times[i]
+                line.push("\t$each")
+            }
+            std.sys.Stdio.write_out("$line\n")?
+        }
+    }
+}
+
+priv fn is_wanted(args: Vec<str>, name: str) -> bool {
+    if args.len() == 3 { return true }
+    for i in 3..args.len() { if name.contains(args[i]) { return true } }
+    false
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -244,6 +268,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         std.sys.IoError { path, .. } => "cannot read or write $path",
         std.Malformed { .. } => "this is not valid",
         std.Overflow {} => "this number is too large",
+        std.NotFound {} => "this is not there",
         std.json.Bad { .. } => "a JSON file is not valid",
     }
     std.sys.Stdio.eprintln(why)

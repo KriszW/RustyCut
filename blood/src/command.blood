@@ -83,7 +83,7 @@ priv enum Source {
 
 /// Where a clip is: the sequence, the track and the place on it.
 @derive(Copy, Eq)
-priv struct At { s: u64, t: u64, c: u64 }
+pub struct At { s: u64, t: u64, c: u64 }
 
 priv fn invalid(why: str) -> Refused { Refused { why: why.clone() } }
 
@@ -589,7 +589,7 @@ priv fn Project.locate_track(p: Project, id: str) -> (u64, u64) fails { Refused 
     found
 }
 
-priv fn Project.find_clip(p: Project, id: str) -> Option<At> {
+pub fn Project.find_clip(p: Project, id: str) -> Option<At> {
     for s in 0..p.sequences.len() {
         for t in 0..p.sequences[s].tracks.len() {
             if p.sequences[s].tracks[t].clips.find_index({ c => c.id == id }) is .Some(c) {
