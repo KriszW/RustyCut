@@ -35,7 +35,7 @@ const EVIDENCE: f64 = 30.0;
 pub struct Sound {
     samples: Vec<i16>,
     /// When each range of pitches gets louder.
-    bands: Vec<Vec<f32>>,
+    pub(crate) bands: Vec<Vec<f32>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -119,7 +119,7 @@ fn edges() -> [usize; BANDS + 1] {
 
 impl Sound {
     /// Samples at 8000 Hz.
-    fn of(samples: Vec<i16>) -> Sound {
+    pub(crate) fn of(samples: Vec<i16>) -> Sound {
         let window: Vec<f64> = (0..WINDOW)
             .map(|i| (0.5 - 0.5 * (TAU * i as f64 / WINDOW as f64).cos()) / 32768.0)
             .collect();

@@ -8,6 +8,8 @@ publish = false
 
 [features]
 default = ["native"]
+# The Rust side of the comparison with the port to Blood.
+compare = ["native"]
 native = ["dep:base64", "dep:jpeg-encoder", "dep:libfacedetection_rs", "dep:pollster", "dep:resvg", "dep:tempfile", "dep:ureq", "dep:wgpu"]
 
 [dependencies]
@@ -32,6 +34,10 @@ uuid = { version = "1", features = ["v4", "js"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[example]]
+name = "compare"
+required-features = ["compare"]
 
 [[bench]]
 name = "editing"

@@ -29,6 +29,8 @@ pub mod assistant;
 mod changes;
 #[cfg(feature = "native")]
 pub mod clip_tools;
+#[cfg(feature = "compare")]
+pub mod compare;
 #[cfg(feature = "native")]
 mod document;
 #[cfg(feature = "native")]

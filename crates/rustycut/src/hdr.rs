@@ -65,6 +65,17 @@ impl Hdr {
             return Ok(file);
         }
         std::fs::create_dir_all(&dir).map_err(io_err(dir.display()))?;
+        let text = self.text();
+        // Another program can do the same right now, and nobody may read half of it.
+        let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(io_err(dir.display()))?;
+        std::io::Write::write_all(&mut temp, text.as_bytes()).map_err(io_err(file.display()))?;
+        temp.persist(&file)
+            .map_err(|e| Error::Io(file.display().to_string(), e.error))?;
+        Ok(file)
+    }
+
+    /// The table as the content of a file.
+    pub(crate) fn text(self) -> String {
         let mut text = format!("LUT_3D_SIZE {STEPS}\n");
         let value = |i: usize| i as f64 / (STEPS - 1) as f64;
         // Red changes the fastest.
@@ -73,12 +84,7 @@ impl Hdr {
             let [r, g, b] = self.convert([r, g, b]);
             let _ = writeln!(text, "{r:.5} {g:.5} {b:.5}");
         }
-        // Another program can do the same right now, and nobody may read half of it.
-        let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(io_err(dir.display()))?;
-        std::io::Write::write_all(&mut temp, text.as_bytes()).map_err(io_err(file.display()))?;
-        temp.persist(&file)
-            .map_err(|e| Error::Io(file.display().to_string(), e.error))?;
-        Ok(file)
+        text
     }
 
     /// One colour of the video, from 0 to 1, as it should be on a normal screen.
